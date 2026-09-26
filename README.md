@@ -12,9 +12,9 @@ Working on typed IR rather than the source text lets Nagami run real compiler-le
 - **Inlining and forward substitution** - inlines small helpers into their callers and single-use `let`s into their use site
 - **Control-flow restructuring** - rebuilds `for` loops from `loop`/`continuing` and `&&`/`||` from Naga's `if` chains, restores compound assignment and `++`/`--`, negates an empty `if` to keep only its `else`, drops `else` after a terminator, merges guarded early returns into one `select`
 - **Mangling and lexical minimization** - renames identifiers by frequency, adds type aliases when they pay for themselves, drops redundant type annotations from `var`, `const` and array constructors, binds a `let` only where that beats repeating the expression, spells literals in their shortest form (hex floats included), keeps only the parentheses precedence requires
-- **Float precision reduction** - caps decimal places or significant figures, overall or per float type (lossy, opt-in)
+- **Float precision reduction** - caps decimal places or significant figures, overall or per float type (lossy, opt-in, override-driven values stay exact)
 - **Preamble** - external declarations that take part in parsing and optimization but stay out of the output
-- **Library modules** - a shader fragment without entry points keeps all its declarations
+- **Library modules** - a shader fragment without entry points keeps its declarations, abstract-typed constants are folded into their uses and reported (give one a type to keep it)
 - **Name map** - original -> final identifier mapping for hosts that address shaders by source name
 
 ## Getting started
