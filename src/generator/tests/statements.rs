@@ -1,8 +1,3 @@
-//! Statement emission: `switch`, `continue`, `discard`, barriers, `loop` with
-//! `continuing`/`break_if`, for-loop reconstruction and init absorption,
-//! nested-loop ref counts, directives, and call-result inlining across
-//! control flow.
-
 use super::helpers::*;
 
 // MARK: switch statement
@@ -59,8 +54,6 @@ fn switch_u32_case_has_suffix() {
     assert_valid_wgsl(&out);
 }
 
-/// A literal selector must carry the case labels' suffix: `switch 0 { case 0u:
-/// ... }` is a naga selector/case type mismatch.
 #[test]
 fn switch_with_literal_u32_selector_matches_case_suffix() {
     let src = r#"
@@ -380,10 +373,8 @@ fn for_loop_no_update_clause() {
     assert_valid_wgsl(&out);
 }
 
-/// A top-level `for` init re-parsed from this emitter's own text is a
-/// declaration, not a store (naga lowers it so), and the loop may carry no
-/// update clause: the header still declares the local, so the text
-/// re-minifies to itself instead of `var i=0i;for(;i<5;)`.
+/// naga lowers a `for` init to a declaration, not a store; with no update clause the header must
+/// still declare it, or the text re-minifies to `var i=0i;for(;i<5;)`.
 #[test]
 fn for_header_declares_a_loop_confined_local_without_an_update_clause() {
     let src = r#"
@@ -407,9 +398,6 @@ fn for_header_declares_a_loop_confined_local_without_an_update_clause() {
     assert_eq!(again, out, "the emitter's text re-minifies to itself");
 }
 
-/// The header holds one declaration: the counter its `continuing` stores
-/// takes it, and a second local the loop alone references is declared
-/// ahead of the loop.
 #[test]
 fn for_header_takes_the_counter_over_another_loop_confined_local() {
     let src = r#"
@@ -430,9 +418,6 @@ fn for_header_takes_the_counter_over_another_loop_confined_local() {
     assert_valid_wgsl(&out);
 }
 
-/// Two for-shaped loops may share one guard handle (`let c=..;while(c){..}
-/// while(c){..}`): each header declares the local its own loop references,
-/// whatever the arena order of the locals.
 #[test]
 fn for_header_on_a_shared_guard_declares_its_own_loops_local() {
     let src = r#"
@@ -458,9 +443,6 @@ fn for_header_on_a_shared_guard_declares_its_own_loops_local() {
     assert_eq!(out.matches("for(var").count(), 2, "{out}");
 }
 
-/// A pre-loop `[Store, Loop]` init (a counter naga could not fold into the
-/// declaration) keeps the header: handing it to a loop-confined local is
-/// byte-neutral and detaches the counter tint's finiteness proof reads.
 #[test]
 fn for_header_keeps_the_stored_counter_over_a_loop_confined_local() {
     let src = r#"
@@ -481,9 +463,6 @@ fn for_header_keeps_the_stored_counter_over_a_loop_confined_local() {
     assert_valid_wgsl(&out);
 }
 
-/// Two loop-confined locals without an update clause: the header takes the
-/// one the guard reads, whatever their declaration order, so the emitter's
-/// own text re-minifies to itself.
 #[test]
 fn for_header_prefers_the_local_its_guard_reads() {
     let src = r#"
@@ -500,7 +479,7 @@ fn for_header_prefers_the_local_its_guard_reads() {
         "#;
     let out = compact(src);
     assert!(
-        out.contains("for(var b=1i;b>=0;)") && out.contains("var n=0i;"),
+        out.contains("for(var b=1;b>=0;)") && out.contains("var n=0;"),
         "the guard's local takes the header: {out}"
     );
     assert_valid_wgsl(&out);
@@ -511,9 +490,6 @@ fn for_header_prefers_the_local_its_guard_reads() {
     );
 }
 
-/// Two loop-confined locals the body whole-stores under a `true` guard: the
-/// header takes the one the body touches first, not the first declared, so
-/// the emitter's own text re-minifies to itself.
 #[test]
 fn for_header_prefers_the_local_the_loop_touches_first() {
     let src = r#"
@@ -531,7 +507,7 @@ fn for_header_prefers_the_local_the_loop_touches_first() {
         "#;
     let out = compact(src);
     assert!(
-        out.contains("for(var b=0i;true;)") && out.contains("var n=0i;"),
+        out.contains("for(var b=0;true;)") && out.contains("var n=0;"),
         "the first-touched local takes the header: {out}"
     );
     assert_valid_wgsl(&out);
@@ -821,10 +797,6 @@ fn call_before_store_not_inlined() {
 
 // MARK: Call result inlining across control flow / side effects
 
-// `find_inlineable_calls`: a side-effecting statement must not clear a
-// single-use Call result already consumed by an earlier Emit/Store/Return.
-
-/// The `if` clears `pending`; consumption by its condition must fire first.
 #[test]
 fn call_result_used_before_if_is_inlined() {
     let src = r#"
@@ -890,7 +862,6 @@ fn call_result_used_in_return_is_inlined() {
     assert_valid_wgsl(&out);
 }
 
-/// The binding preserves call-vs-store order for a possibly impure callee.
 #[test]
 fn call_result_with_nonlocal_store_before_use_not_inlined() {
     let src = r#"
@@ -910,8 +881,6 @@ fn call_result_with_nonlocal_store_before_use_not_inlined() {
     assert_valid_wgsl(&out);
 }
 
-/// Both callees write `buf[0]`, so the pure-function inliner cannot remove
-/// them and inlining `a_` past `b_` would be an observable reorder.
 #[test]
 fn call_result_with_intervening_call_not_inlined() {
     let src = r#"
@@ -934,7 +903,6 @@ fn call_result_with_intervening_call_not_inlined() {
     assert_valid_wgsl(&out);
 }
 
-/// The argument consumes the pending handle, so nesting the call is safe.
 #[test]
 fn call_result_used_as_next_call_argument_is_inlined() {
     let src = r#"
@@ -954,8 +922,7 @@ fn call_result_used_as_next_call_argument_is_inlined() {
     assert_valid_wgsl(&out);
 }
 
-/// Inlining would re-read `v` at the use site, after `v = v * 2`; the call
-/// text is identical either way, so assert on evaluation order.
+/// The call's text is the same either way; only its position shows the inline.
 #[test]
 fn call_arg_reading_local_not_inlined_across_store_to_that_local() {
     let src = r#"
@@ -982,8 +949,7 @@ fn call_arg_reading_local_not_inlined_across_store_to_that_local() {
     assert_valid_wgsl(&out);
 }
 
-/// The callee derefs `&d` at call time, so inlining past `d = d*2` reads the
-/// post-store value; only the call's position reveals it.
+/// The call's text is the same either way; only its position shows the inline.
 #[test]
 fn call_pointer_arg_not_inlined_across_store_to_pointee() {
     let src = r#"
@@ -1010,9 +976,6 @@ fn call_pointer_arg_not_inlined_across_store_to_pointee() {
     assert_valid_wgsl(&out);
 }
 
-/// The callee may write the pointee, so inlining past `let t = d;` would move
-/// the write after the read; the Store-interference check misses this, so
-/// pointer-to-local calls are un-inlineable outright.
 #[test]
 fn call_pointer_arg_not_inlined_across_later_read_of_pointee() {
     let src = r#"
@@ -1042,8 +1005,6 @@ fn call_pointer_arg_not_inlined_across_later_read_of_pointee() {
     assert_valid_wgsl(&out);
 }
 
-/// The interference check must stay precise: an argument that does not read
-/// the stored local still inlines across the store.
 #[test]
 fn call_arg_not_reading_stored_local_still_inlines_across_store() {
     let src = r#"
@@ -1066,9 +1027,6 @@ fn call_arg_not_reading_stored_local_still_inlines_across_store() {
     assert_valid_wgsl(&out);
 }
 
-/// Inlining relocates the call's write to the use site, where left-to-right
-/// evaluation reads `g` first (`11 - 1`, not `777 - 1`); only the call's own
-/// `let` preserves the order, so assert it is not folded into the store.
 #[test]
 fn call_writing_global_not_inlined_past_read_of_that_global() {
     let src = r#"
@@ -1096,7 +1054,6 @@ fn call_writing_global_not_inlined_past_read_of_that_global() {
     assert_valid_wgsl(&out);
 }
 
-/// The purity gate must not over-bind a pure callee.
 #[test]
 fn pure_call_still_inlines_at_single_use() {
     let src = r#"
@@ -1115,9 +1072,6 @@ fn pure_call_still_inlines_at_single_use() {
     assert_valid_wgsl(&out);
 }
 
-/// An impure call that is the whole RHS of the immediately-following store to
-/// a bare variable neither moves nor gains a sibling, so it inlines despite
-/// impurity (the `outv = atomicAdd(...)` idiom).
 #[test]
 fn impure_call_as_store_rhs_inlines_adjacently() {
     let src = r#"
@@ -1138,8 +1092,6 @@ fn impure_call_as_store_rhs_inlines_adjacently() {
     assert_valid_wgsl(&out);
 }
 
-/// An unread impure call cannot be DCE'd, so a dead `let x = ...;` would
-/// survive forever; the bare call must be emitted instead.
 #[test]
 fn discarded_impure_call_result_drops_dead_let() {
     let src = r#"
@@ -1163,8 +1115,6 @@ fn discarded_impure_call_result_drops_dead_let() {
     assert_valid_wgsl(&out);
 }
 
-/// With every other operand memory-free the call is the statement's sole
-/// memory access, so nothing can reorder across its side effect.
 #[test]
 fn impure_call_inlines_into_memfree_surround_expression() {
     let src = r#"
@@ -1187,7 +1137,6 @@ fn impure_call_inlines_into_memfree_surround_expression() {
     assert_valid_wgsl(&out);
 }
 
-/// The literal sibling leaves the call as the condition's sole memory access.
 #[test]
 fn impure_call_inlines_into_if_condition_with_literal_sibling() {
     let src = r#"
@@ -1210,10 +1159,6 @@ fn impure_call_inlines_into_if_condition_with_literal_sibling() {
     assert_valid_wgsl(&out);
 }
 
-/// A sibling load (`pre`, of the global `bump` writes) makes the surround
-/// memory-reading: inlining `pre + bump()` lets left-to-right evaluation
-/// reorder the read against the increment.  Fails the moment the
-/// memory-free-surround check admits a load sibling.
 #[test]
 fn impure_call_not_inlined_when_sibling_reads_memory() {
     let src = r#"
@@ -1237,9 +1182,6 @@ fn impure_call_not_inlined_when_sibling_reads_memory() {
     assert_valid_wgsl(&out);
 }
 
-/// Writes through a helper's pointer parameter into the caller's own local
-/// never escape, so the per-parameter effect analysis must rate the function
-/// pure.
 #[test]
 fn fn_using_param_writing_helper_on_own_local_is_pure() {
     let src = r#"
@@ -1264,8 +1206,6 @@ fn fn_using_param_writing_helper_on_own_local_is_pure() {
     assert_valid_wgsl(&out);
 }
 
-/// Passing `&global` to a pointer-writing helper is an escaping write; rating
-/// it "contained" would inline the call past the read and miscompile.
 #[test]
 fn fn_writing_global_via_helper_param_not_inlined_past_read() {
     let src = r#"
@@ -1299,7 +1239,6 @@ fn fn_writing_global_via_helper_param_not_inlined_past_read() {
 
 #[test]
 fn for_loop_no_double_braces() {
-    // naga wraps the for-body in a `Statement::Block`.
     let src = r#"
         fn f() -> f32 {
             var sum = 0f;
@@ -1436,8 +1375,6 @@ fn for_loop_no_absorb_from_break_if_loop() {
 
 #[test]
 fn for_loop_no_absorb_when_continuing_has_multiple_stmts() {
-    // `try_emit_for_loop` rejects a two-statement continuing, so absorption
-    // must not suppress the var.
     let src = r#"
         @group(0) @binding(0) var<storage, read_write> buf: array<f32, 64>;
         fn f() {
@@ -1462,8 +1399,6 @@ fn for_loop_no_absorb_when_continuing_has_multiple_stmts() {
 
 #[test]
 fn for_loop_no_absorb_when_no_if_break_guard() {
-    // `try_emit_for_loop` rejects a body that opens with a Call, so absorption
-    // must not suppress the var.
     let src = r#"
         @group(0) @binding(0) var<storage, read_write> buf: array<f32, 64>;
         fn side_effect() { buf[0] = 1.0; }
@@ -1676,8 +1611,6 @@ fn sequential_for_loops_independent() {
 
 // MARK: Mutated-load binding
 
-/// `t` is a `Load` of `x`; inlined as the bare name it reads `x` after `x = y`
-/// overwrote it, so both end up with the old `y`.
 #[test]
 fn swap_via_temp_load_must_bind() {
     let src = r#"
@@ -1700,8 +1633,6 @@ fn swap_via_temp_load_must_bind() {
     assert_valid_wgsl(&out);
 }
 
-/// `a = buf[0]` is used after `buf[0] = b` overwrites it, so it must bind; `b`
-/// is used before any write to `buf[1]` and stays inlined.
 #[test]
 fn array_element_swap_load_must_bind() {
     let src = r#"
@@ -1723,9 +1654,6 @@ fn array_element_swap_load_must_bind() {
     assert_valid_wgsl(&out);
 }
 
-/// A call stales a load only where its callee's summary writes: `h`
-/// touches neither `buf` nor a pointer argument, so the pre-call `buf[0]`
-/// read inlines past it; `w` writes `buf`, so the read binds.
 #[test]
 fn a_load_crosses_a_call_by_what_the_callee_writes() {
     let src = r#"
@@ -1761,8 +1689,6 @@ fn a_load_crosses_a_call_by_what_the_callee_writes() {
     assert_valid_wgsl(&out);
 }
 
-/// The callee writes through its pointer parameter, so the pointee's
-/// pre-call read binds while an unrelated local's read stays inline.
 #[test]
 fn a_load_crosses_a_call_by_the_pointers_the_callee_writes() {
     let src = r#"
@@ -1783,8 +1709,6 @@ fn a_load_crosses_a_call_by_the_pointers_the_callee_writes() {
     assert_valid_wgsl(&out);
 }
 
-/// A function-argument pointer's place is unresolved, so the analysis treats
-/// the `*p = 5` store as invalidating the `*p` snapshot.
 #[test]
 fn load_through_pointer_param_must_bind_across_write() {
     let src = r#"
@@ -1800,8 +1724,6 @@ fn load_through_pointer_param_must_bind_across_write() {
     assert_valid_wgsl(&out);
 }
 
-/// `*p` never reads a named local of this function, so a store to a local
-/// must not force it to bind.
 #[test]
 fn pointer_param_load_inlined_across_unrelated_local_store() {
     let src = r#"
@@ -1821,8 +1743,6 @@ fn pointer_param_load_inlined_across_unrelated_local_store() {
     assert_valid_wgsl(&out);
 }
 
-/// The caller may pass one target to both parameters, so a store through `q`
-/// may alias `*p`.
 #[test]
 fn pointer_param_load_bound_across_store_through_other_param() {
     let src = r#"
@@ -1844,9 +1764,6 @@ fn pointer_param_load_bound_across_store_through_other_param() {
 
 // MARK: pointer parameters as pointer operands
 
-/// A pointer parameter is already the pointer the builtins want; `&p` would
-/// be a pointer to a pointer.  A writable storage pointer spells its access
-/// mode, a read-only one keeps WGSL's default.
 #[test]
 fn pointer_parameters_are_pointer_operands_already() {
     let out = compact(
@@ -1877,15 +1794,11 @@ fn pointer_parameters_are_pointer_operands_already() {
 
 // MARK: Loop-invariant work stays ahead of the loop
 
-/// Split `out` at its first `for(`; `(before, from the loop on)`.
 fn around_for(out: &str) -> (&str, &str) {
     let at = out.find("for(").expect("for loop emitted");
     out.split_at(at)
 }
 
-/// Single-use forwarding would sink a uniform load, the arithmetic over
-/// it and a `normalize` into the loop; the platform compiler does not
-/// hoist them back, so `loop_sunk_work` binds each ahead of the loop.
 #[test]
 fn loop_invariant_global_load_and_arithmetic_are_bound_before_the_loop() {
     let src = r#"
@@ -1913,9 +1826,6 @@ fn loop_invariant_global_load_and_arithmetic_are_bound_before_the_loop() {
     assert_valid_wgsl(&out);
 }
 
-/// A pinned invariant read by the `for` update is bound ahead of the header,
-/// so the `for` shape survives: the must-bind decline in
-/// `for_loop_preload_inlining_is_safe` is for loads emitted INSIDE the loop.
 #[test]
 fn for_update_may_read_a_pre_loop_binding() {
     let src = r#"
@@ -1938,8 +1848,6 @@ fn for_update_may_read_a_pre_loop_binding() {
     assert_valid_wgsl(&out);
 }
 
-/// The commonest sink: a two-use `a*b` of named operands, which the byte
-/// rule leaves inline; reached from a loop it is pinned.
 #[test]
 fn two_use_cheap_invariant_reached_from_a_loop_is_pinned() {
     let src = r#"
@@ -1961,9 +1869,6 @@ fn two_use_cheap_invariant_reached_from_a_loop_is_pinned() {
     assert_valid_wgsl(&out);
 }
 
-/// An array or struct constructor materialises storage per evaluation;
-/// inside a loop it is rebuilt every iteration, so it is pinned like a
-/// fetch.  A vector constructor is not.
 #[test]
 fn loop_invariant_aggregate_constructor_is_bound_before_the_loop() {
     let src = r#"
@@ -1991,8 +1896,6 @@ fn loop_invariant_aggregate_constructor_is_bound_before_the_loop() {
     assert_valid_wgsl(&out);
 }
 
-/// A private variable is thread-local and register-promoted downstream:
-/// its load moves into the loop freely.
 #[test]
 fn private_global_load_is_not_pinned() {
     let src = r#"
@@ -2015,9 +1918,6 @@ fn private_global_load_is_not_pinned() {
     assert_valid_wgsl(&out);
 }
 
-/// End to end: a helper with a counted loop spliced into a loop keeps its
-/// counter's store adjacent to the loop, so the emitter spells `for(var`
-/// and the output re-minifies to itself.
 #[test]
 fn spliced_counter_is_absorbed_into_the_for_header() {
     let src = r#"

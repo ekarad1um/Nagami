@@ -1,7 +1,3 @@
-//! Annotation elision: `: T` on `const`/`var` when the initializer pins the
-//! type, the default storage access mode, default `@interpolate`, and the
-//! trailing void `return`.
-
 use super::helpers::*;
 
 // MARK: Const type elision
@@ -18,8 +14,7 @@ fn const_elides_type_for_compose_init() {
 
 #[test]
 fn const_keeps_type_for_abstract_literal_init() {
-    // `0.5` in a const init is AbstractFloat; whether naga concretizes it or
-    // the `:f32` stays, the output must validate.
+    // Only validity is pinned: the AbstractFloat `0.5` may concretize or keep its `:f32`.
     let out = compact("const C: f32 = 0.5;");
     assert_valid_wgsl(&out);
 }
@@ -304,8 +299,7 @@ fn global_splat_elides_const_type_annotation() {
 
 #[test]
 fn for_counter_and_scalar_use_literal_zero_init_end_to_end() {
-    // The full pipeline strips zero inits, so the counter reaches the
-    // bare-declaration path.
+    // The pipeline strips zero inits, so the counter reaches the bare-declaration path.
     let out = compact_with_passes(
         r#"
         @group(0) @binding(0) var<storage, read_write> buf: array<i32>;
@@ -320,8 +314,8 @@ fn for_counter_and_scalar_use_literal_zero_init_end_to_end() {
         Profile::Max,
     );
     assert!(
-        out.contains("= 0i"),
-        "i32 zero-init should use `= 0i`: {out}"
+        out.contains("= 0") && !out.contains("0i"),
+        "an i32 zero-init spells the bare zero: {out}"
     );
     assert!(out.contains("++"), "counter update should use `++`: {out}");
     assert!(!out.contains("+= 1"), "no `+= 1` should remain: {out}");
@@ -333,8 +327,7 @@ fn for_counter_and_scalar_use_literal_zero_init_end_to_end() {
 
 #[test]
 fn deferred_zero_accumulator_uses_type_form_end_to_end() {
-    // A first store of the zero value is dropped in favour of zero-init, and
-    // `: vec3f` beats `= vec3f(0)`.
+    // The zero first store drops to a zero-init, where `: vec3f` beats `= vec3f(0)`.
     let out = compact_with_passes(
         r#"
         @group(0) @binding(0) var<storage, read_write> buf: array<f32>;

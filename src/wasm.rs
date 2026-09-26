@@ -1,7 +1,5 @@
-//! `wasm-bindgen` binding: decodes a JS config object into [`Config`], runs
-//! [`crate::run`], and returns the parsed [`crate::json`] document; the TS
-//! wire types live in `TS_TYPES`.  Gated on wasm32 as well as the `wasm`
-//! feature because the wasm-bindgen ABI is a linker error on native.
+//! The `wasm-bindgen` binding of [`crate::run`], its TypeScript surface in `TS_TYPES`.  Gated on
+//! wasm32 besides the `wasm` feature: the wasm-bindgen ABI is a linker error on native.
 #![cfg(target_arch = "wasm32")]
 
 use wasm_bindgen::prelude::*;
@@ -14,9 +12,8 @@ extern "C" {
     fn console_error(msg: &str);
 }
 
-/// Panic text to `console.error`: under `panic = "abort"` the hook still runs
-/// first, so browsers see the message instead of `RuntimeError: unreachable`.
-/// Hand-rolled; `console_error_panic_hook` adds only mangled wasm frames.
+/// Panic text to `console.error`: the hook runs before the `panic = "abort"` trap, which alone
+/// shows `RuntimeError: unreachable`.  `console_error_panic_hook` would add only mangled frames.
 #[wasm_bindgen(start)]
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| console_error(&info.to_string())));
@@ -90,7 +87,7 @@ fn get_string_array(obj: &JsValue, key: &str) -> Result<Option<Vec<String>>, JsE
 fn require_u8(v: f64, key: &str) -> Result<u8, JsError> {
     if v.is_nan() || v < 0.0 || v > u8::MAX as f64 || v.fract() != 0.0 {
         return Err(JsError::new(&format!(
-            "\"{key}\" must be an integer in 0..255, got {v}"
+            "\"{key}\" must be an integer in 0..=255, got {v}"
         )));
     }
     Ok(v as u8)
@@ -164,7 +161,7 @@ fn parse_precision_mode(val: &JsValue, field_path: &str) -> Result<PrecisionMode
 }
 
 /// `floatPrecision`: one mode for every float kind, or per-type
-/// `{ f16 | f32 | f64 | abstractFloat }` slots.
+/// `{ f16 | f32 | f64 }` slots.
 fn parse_float_precision(config: &JsValue) -> Result<FloatPrecision, JsError> {
     let Some(val) = get_opt(config, "floatPrecision") else {
         return Ok(FloatPrecision::default());
@@ -174,15 +171,14 @@ fn parse_float_precision(config: &JsValue) -> Result<FloatPrecision, JsError> {
         let f16 = get_opt(&val, "f16");
         let f32 = get_opt(&val, "f32");
         let f64 = get_opt(&val, "f64");
-        let abs = get_opt(&val, "abstractFloat");
-        if f16.is_some() || f32.is_some() || f64.is_some() || abs.is_some() {
+        if f16.is_some() || f32.is_some() || f64.is_some() {
             // Uniform keys next to per-type ones would be silently dropped.
             if get_opt(&val, "decimalPlaces").is_some()
                 || get_opt(&val, "significantFigures").is_some()
                 || get_opt(&val, "sigFigs").is_some()
             {
                 return Err(JsError::new(
-                    "floatPrecision: cannot mix per-type keys (f16/f32/f64/abstractFloat) \
+                    "floatPrecision: cannot mix per-type keys (f16/f32/f64) \
                      with uniform keys (decimalPlaces/significantFigures/sigFigs) on the same object",
                 ));
             }
@@ -195,9 +191,6 @@ fn parse_float_precision(config: &JsValue) -> Result<FloatPrecision, JsError> {
             }
             if let Some(v) = f64 {
                 out.f64 = parse_precision_mode(&v, "floatPrecision.f64")?;
-            }
-            if let Some(v) = abs {
-                out.abstract_float = parse_precision_mode(&v, "floatPrecision.abstractFloat")?;
             }
             return Ok(out);
         }
@@ -214,8 +207,7 @@ fn parse_config(config: JsValue) -> Result<Config, JsError> {
     if config.is_undefined() || config.is_null() {
         return Ok(Config::default());
     }
-    // A string, number or array would read as an object with no fields and
-    // run the default profile in silence (`is_object` is true for arrays).
+    // Else a string, number or array (`is_object` holds for arrays) runs the defaults silently.
     if !config.is_object() || js_sys::Array::is_array(&config) {
         return Err(JsError::new("config must be an object"));
     }
@@ -283,16 +275,14 @@ fn js_error(err: &crate::error::Error) -> JsValue {
     js.into()
 }
 
-/// Minify `source` into the parsed [`crate::json`] document (TS `Output`).
-/// Errors are thrown JS `Error`s ([`js_error`]); a `JSON.parse` rejection
-/// (unreachable, the renderer emits valid JSON) propagates as its own
-/// `SyntaxError`, which keeps `JsValue`'s `Debug` glue out of the bundle.
+/// [`crate::run`] as the parsed [`crate::json`] document (TS `Output`), errors thrown
+/// ([`js_error`]).  A `JSON.parse` failure, unreachable, propagates as its own `SyntaxError`: an
+/// `expect` would link `JsValue`'s `Debug` glue.
 #[wasm_bindgen(skip_typescript)]
 pub fn run(source: &str, config: JsValue) -> Result<JsValue, JsValue> {
     let config = parse_config(config)?;
     let output = crate::run(source, &config).map_err(|e| js_error(&e))?;
 
-    // Shared with the CLI's `--format json`, so the TS interfaces cannot drift.
     js_sys::JSON::parse(&crate::json::render_output(&output))
 }
 
@@ -317,7 +307,6 @@ export type FloatPrecision =
         f16?: PrecisionMode;
         f32?: PrecisionMode;
         f64?: PrecisionMode;
-        abstractFloat?: PrecisionMode;
       };
 
 export interface Config {
@@ -328,6 +317,7 @@ export interface Config {
     mangle?: boolean;
     beautify?: boolean;
     indent?: number;
+    /** Lossy float-literal rounding; override defaults and override-expression sizes stay exact. */
     floatPrecision?: FloatPrecision;
     maxInlineNodeCount?: number;
     maxInlineCallSites?: number;
@@ -364,10 +354,12 @@ export interface Report {
     outputBytes: number;
     converged: boolean;
     sweeps: number;
-    /** naga's error when the output is the input lexically compacted only. */
+    /** Why the input shipped (compacted, or verbatim) in place of the optimized output. */
     bailout: string | null;
-    /** Why naga's emitter printed the module instead of nagami's generator (still IR-minified, larger). */
+    /** Why naga's writer printed the module instead of nagami's generator (still IR-minified, larger). */
     fallback: string | null;
+    /** Module-scope `const`s of the input missing from the output (naga folds every abstract-typed one into its uses), for a library or a preserve-listed name; a type keeps the constant. */
+    droppedConstants: string[];
     passReports: PassReport[];
 }
 

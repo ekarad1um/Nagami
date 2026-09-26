@@ -1,17 +1,11 @@
-//! Custom WGSL emitter behind [`generate`], an alternative to naga's WGSL
-//! backend that minifies aggressively (short identifiers, literal extraction,
-//! splat elision, single-use inlining).  The pipeline ([`crate::run`]) falls
-//! back to naga's emitter when this one errors or its output fails validation,
-//! so the custom path only optimises the happy case.  `syntax` holds grammar
-//! constants, `core` the `Generator` state and options, `literal_extract` the
-//! repeated-literal `const` extraction, `const_hazard` the tint
-//! const-expression guard, `expr_emit` / `stmt_emit` / `module_emit` one
-//! emitter per IR scope, and `price` the same emitter as a pass's cost model.
+//! The minifying WGSL emitter behind [`generate`]. [`crate::run`] falls back to naga's writer,
+//! then to the compacted input, when a render errors or fails the self-check.
 
 mod const_hazard;
 mod core;
 mod expr_emit;
 mod literal_extract;
+mod literal_site;
 mod module_emit;
 pub(crate) mod price;
 mod stmt_emit;
@@ -31,29 +25,19 @@ pub struct Emission {
     pub source: String,
     /// Wall-clock cost in microseconds; zero on wasm (no high-resolution clock).
     pub duration_us: u64,
-    /// Emitted struct / member names keyed by original struct name, for
-    /// host-addressable structs only; struct renaming lives here, the IR keeps
-    /// source names.
+    /// Emitted struct and member names by source struct name, host-addressable structs only: the
+    /// IR keeps source names, so struct renaming lives here.
     pub structs: std::collections::BTreeMap<String, crate::name_map::StructRename>,
     /// Constants this emission declared; a constant can survive the IR with
     /// every use folded away, so the name map filters through this.
     pub live_const_names: std::collections::HashSet<String>,
-    /// How often the text spells each renameable name, for the rename
-    /// that ranks by the text.
     pub(crate) name_weights: crate::passes::rename::Weights,
-    /// The type spellings the text holds, for the alias plan of the
-    /// render that ships (`GenerateOptions::type_uses`).
     pub(crate) type_uses: TypeUses,
-    /// The options the text was rendered under and what the spellings
-    /// decided, for a render that may ship this text again.
     pub(crate) options: GenerateOptions,
     pub(crate) type_plan: core::TypePlan,
-    /// What the render computed from the arenas, for a render of the
-    /// same arenas (`generate_after`).
     pub(crate) analyses: core::Analyses,
 }
 
-/// Wall clock of one emission; zero on wasm (no high-resolution clock).
 struct Timer(#[cfg(not(target_arch = "wasm32"))] Instant);
 
 impl Timer {
@@ -76,8 +60,6 @@ impl Timer {
     }
 }
 
-/// Emitted struct / member names keyed by originals; unnamed types are
-/// skipped, members missing from the rename table are identity.
 fn struct_name_table(
     module: &naga::Module,
     generator: &Generator,
@@ -88,7 +70,6 @@ fn struct_name_table(
         let naga::TypeInner::Struct { members, .. } = &ty.inner else {
             continue;
         };
-        // Dead structs get no declaration; naga-predeclared ones are not WGSL.
         if !generator.map_visible_structs.contains(ty_h) {
             continue;
         }
@@ -118,14 +99,12 @@ fn struct_name_table(
     structs
 }
 
-/// Emit minified WGSL for `module` with the custom generator.  On error the
-/// pipeline ([`crate::run`]) falls back to naga's emitter, except when a
-/// preamble is active.
+/// Minified WGSL for `module`, `info` its validation.
 ///
 /// # Errors
 ///
-/// [`Error::Emit`] when a construct cannot be rendered (an unsupported
-/// `ImageClass`, or IR that validates but fails emission).
+/// [`Error::Emit`] when a construct that validates has no spelling here (an unsupported
+/// `ImageClass`).
 pub fn generate(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,
@@ -135,10 +114,9 @@ pub fn generate(
     finish(Generator::new(module, info, options), timer)
 }
 
-/// [`generate`], given `prior`: an emission of a module with these arenas
-/// (the names may differ) under these options but for `type_uses`.  What
-/// a render computes from the arenas alone is the same, so this render
-/// takes it over instead of computing it again.
+/// [`generate`], taking over from `prior` what a render computes from the arenas alone. `prior`
+/// is an emission of a module with these arenas (names may differ) under these options but for
+/// `type_uses`; one under other options is ignored.
 pub fn generate_after(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,
@@ -150,11 +128,9 @@ pub fn generate_after(
     finish(generator, timer)
 }
 
-/// [`generate_after`] when `prior` is an emission of this module, names
-/// included, whose spellings `options` now carries.  A render is a
-/// function of the module, the info and the options, and the spellings
-/// decide the type plan alone, so `prior` is the text this render would
-/// produce whenever the plans agree, and ships again.
+/// [`generate_after`] when `prior` rendered this very module (names included) and `options`
+/// carries its type spellings: those decide the type plan alone, so where the plans agree
+/// `prior`'s text is this render's and ships again.
 pub fn generate_reusing(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,
@@ -174,9 +150,7 @@ pub fn generate_reusing(
     finish(generator, timer)
 }
 
-/// The generator of a render after `prior`: over `prior`'s analyses when
-/// the options agree but for `type_uses`, fresh otherwise; and `prior`
-/// itself when its text may still ship.
+/// Over `prior`'s analyses, `prior` handed back, when the options agree but for `type_uses`.
 fn generator_after<'a>(
     module: &'a naga::Module,
     info: &'a naga::valid::ModuleInfo,
@@ -198,7 +172,6 @@ fn generator_after<'a>(
     )
 }
 
-/// Render the module `generator` was built for.
 fn finish(mut generator: Generator<'_>, timer: Timer) -> Result<Emission, Error> {
     generator.generate_module()?;
     let module = generator.module;

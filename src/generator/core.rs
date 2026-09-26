@@ -1,9 +1,6 @@
-//! Generator state and per-function context: [`Generator`] owns the output
-//! buffer, the cached module-wide analyses (liveness, alias plan, per-function
-//! ref counts, layouts) and the precomputed format tokens; [`FunctionCtx`] is
-//! the per-function bundle threaded through the statement and expression
-//! emitters so bindings, deferred-variable flags and inline decisions stay
-//! coherent within one function.
+//! Generator state and construction: the options, names and type-alias plan, liveness, the
+//! nested-lane marks naga's evaluator needs (`flat_composes`), and `FunctionCtx`, the per-body
+//! state every statement and expression emitter threads.
 
 use rustc_hash::FxHashMap;
 use std::collections::HashSet;
@@ -20,8 +17,7 @@ use crate::passes::expr_util::{RefCount, is_library_module};
 
 // MARK: Options
 
-/// Caller-facing generator knobs, each resolved from a [`crate::config::Config`]
-/// entry by [`crate::run`]; changing a default is a public-surface change.
+/// Generator knobs; [`GenerateOptions::from_config`] fills those a [`crate::config::Config`] sets.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerateOptions {
     /// Emit human-readable output with indentation and newlines.
@@ -30,27 +26,22 @@ pub struct GenerateOptions {
     pub indent: u8,
     /// Rename struct types and struct members to short identifiers.
     pub mangle: bool,
-    /// Per-type precision caps applied to float literals; any non-`Full` mode
-    /// is lossy.
+    /// Per-type float literal rounding; any mode but `Full` is lossy.
     pub float_precision: FloatPrecision,
     /// Output buffer reservation, to amortise reallocation across emission.
     pub initial_capacity: usize,
     /// Struct type / member names exempt from mangling.
     pub preserve_symbols: HashSet<String>,
-    /// Struct member names kept verbatim (a preamble struct's, accessed by
-    /// the body).  Members are their own namespace, so unlike
-    /// `preserve_symbols` this never freezes a same-named function or local.
+    /// Struct member names kept verbatim (a preamble struct's, which the body reads). Members are
+    /// their own namespace, so unlike `preserve_symbols` no same-named function or local freezes.
     pub preserve_members: HashSet<String>,
     /// Names of preamble (external) declarations to exclude from output.
     pub preamble_names: HashSet<String>,
     /// Emit `alias` declarations for repeated types when that shortens output.
     pub type_alias: bool,
-    /// The type spellings a render of this module produced, which the
-    /// alias planner prices instead of its IR census: the census counts
-    /// constructors the text elides or spells bare (`vec3(`) and preamble-
-    /// owned declarations, and misses conversions (`vec3f(v)`), so it mints
-    /// aliases that lose and skips ones that pay.  The tail's rename renders
-    /// the module once already; its emission carries these.
+    /// A prior render's type spellings, which the alias planner prices instead of its IR census:
+    /// the census counts constructors the text elides or spells bare (`vec3(`) and preamble-owned
+    /// declarations and misses conversions (`vec3f(v)`), minting aliases that lose.
     pub type_uses: Option<TypeUses>,
 }
 
@@ -71,62 +62,78 @@ impl Default for GenerateOptions {
     }
 }
 
-/// The type spellings a render produced, per type handle: how many, and
-/// the bytes they take without an alias of their own (a constructor that
-/// may drop its suffix - `vec3(`, `array(` - counts as the shorter form,
-/// a scalar `var x=0i` tail as its literal), so an alias of `n` bytes
-/// saves `bytes - sites * n` at them.  A type spelled inside another's
-/// (`array<T,N>`, `ptr<_,T>`) is not a site of `T`: those spellings
-/// collapse into one declaration when the outer type takes an alias, so
-/// counting them would credit `T` for sites that may not survive; the
-/// under-count only forgoes an alias, never mints a losing one.
+/// Per type, how often a render spelled it, how many of those sites spelled its structure and
+/// the bytes the other sites take (an elidable constructor, `vec3(`, or a scalar's literal,
+/// `var x=0u`). A structural site costs the current spelling, which the aliases minted so far
+/// decide, so the plan prices it afresh; an alias of `n` bytes then saves what the sites spell
+/// less `sites * n`. A type nested in another's spelling (`array<T,N>`, `ptr<_,T>`) is a site of
+/// `T` wherever the outer spells its structure; an alias of the outer swallows those sites, which
+/// the render after it sees. One vector: a pricer clones the context this lives in.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TypeUses {
-    sites: Vec<u32>,
-    bytes: Vec<u32>,
+    uses: Vec<TypeUse>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct TypeUse {
+    sites: u32,
+    structural: u32,
+    other_bytes: u32,
 }
 
 impl TypeUses {
     pub(super) fn sized(types: usize) -> Self {
         Self {
-            sites: vec![0; types],
-            bytes: vec![0; types],
+            uses: vec![TypeUse::default(); types],
         }
     }
 
-    pub(super) fn note(&mut self, ty: naga::Handle<naga::Type>, len: u32) {
-        self.sites[ty.index()] += 1;
-        self.bytes[ty.index()] += len;
+    /// `structural`: the site spells the type's structure, at its current length.
+    pub(super) fn note(&mut self, ty: naga::Handle<naga::Type>, len: u32, structural: bool) {
+        let u = &mut self.uses[ty.index()];
+        u.sites += 1;
+        if structural {
+            u.structural += 1;
+        } else {
+            u.other_bytes += len;
+        }
     }
 
-    fn unnote(&mut self, index: usize, len: u32) {
-        self.sites[index] -= 1;
-        self.bytes[index] -= len;
+    fn unnote(&mut self, index: usize, len: u32, structural: bool) {
+        let u = &mut self.uses[index];
+        u.sites -= 1;
+        if structural {
+            u.structural -= 1;
+        } else {
+            u.other_bytes -= len;
+        }
     }
 
-    /// A function's counts, once its render settled.
+    /// A body's counts, once its render settled.
     pub(super) fn absorb(&mut self, other: &TypeUses) {
-        for (mine, theirs) in self.sites.iter_mut().zip(&other.sites) {
-            *mine += theirs;
-        }
-        for (mine, theirs) in self.bytes.iter_mut().zip(&other.bytes) {
-            *mine += theirs;
+        for (mine, theirs) in self.uses.iter_mut().zip(&other.uses) {
+            mine.sites += theirs.sites;
+            mine.structural += theirs.structural;
+            mine.other_bytes += theirs.other_bytes;
         }
     }
 
-    /// `(sites, bytes)` of `ty`; none for a type the counted render never
-    /// had (the counts are sized by the module they came from).
-    fn at(&self, ty: naga::Handle<naga::Type>) -> (usize, usize) {
-        let at = |v: &[u32]| v.get(ty.index()).copied().unwrap_or(0) as usize;
-        (at(&self.sites), at(&self.bytes))
+    /// `(sites, structural sites, the other sites' bytes)`; zeros past the type arena of the
+    /// module counted.
+    fn at(&self, ty: naga::Handle<naga::Type>) -> (usize, usize, usize) {
+        self.uses.get(ty.index()).map_or((0, 0, 0), |u| {
+            (
+                u.sites as usize,
+                u.structural as usize,
+                u.other_bytes as usize,
+            )
+        })
     }
 }
 
 impl GenerateOptions {
-    /// The options every emission of a compacted module shares; the
-    /// preamble-derived sets are the caller's.  One resolution of the
-    /// config, so the pricer's generator renders the text the shipped one
-    /// will.
+    /// The options every render of a module under `config` shares, so the pricer renders the
+    /// text that ships; the preamble-derived sets are the caller's to fill.
     pub fn from_config(config: &crate::config::Config) -> Self {
         Self {
             beautify: config.beautify,
@@ -140,11 +147,9 @@ impl GenerateOptions {
     }
 }
 
-/// What the type spellings decide in [`Generator::new`]: the alias
-/// declarations, the type names ranked by use and the member names minted
-/// after them.  Nothing else there reads the spellings, so two generators
-/// of one module under one set of options that agree here render the same
-/// text (`super::generate_reusing`).
+/// What the type spellings decide in [`Generator::new`] (the alias declarations, the type names
+/// ranked by use, the member names minted after them); nothing else there reads the spellings,
+/// so two generators of one module and options that agree here render the same text.
 #[derive(Debug, Default)]
 pub(crate) struct TypePlan {
     type_names: HandleMap<naga::Type, String>,
@@ -161,7 +166,6 @@ impl Generator<'_> {
         }
     }
 
-    /// Whether this generator decided `plan`.
     pub(super) fn plans_types_as(&self, plan: &TypePlan) -> bool {
         fn same<T, V: PartialEq>(a: &HandleMap<T, V>, b: &HandleMap<T, V>) -> bool {
             a.len() == b.len()
@@ -175,31 +179,21 @@ impl Generator<'_> {
     }
 }
 
-/// What a render computes from the arenas alone: per body, its local
-/// bitmaps, the type groups it may spell and the analyses its context is
-/// built from ([`FunctionAnalyses`], kept once the body rendered), and the
-/// literal census.  The rename sets names and nothing else, so the render
-/// that ships takes the tail's rename render's instead of computing them
-/// again (`super::generate_after`).
+/// What a render computes from the arenas alone: the rename changes names and nothing else, so
+/// the render that ships takes these over from the rename's render (`super::generate_after`).
 #[derive(Default)]
 pub(crate) struct Analyses {
-    /// Per-function `(deferrable, dead)` local bitmaps, indexed like
-    /// `ref_count_cache`; computed once so the live-type census, alias cost
-    /// model, literal extraction and emission cannot disagree.
+    /// Per-body `(deferrable, dead)` local bitmaps, indexed like `ref_count_cache`: one verdict
+    /// for the live-type census, the alias costs, literal extraction and emission.
     pub(super) defer: Vec<(Vec<bool>, Vec<bool>)>,
-    /// Per function, the type groups its body may spell
-    /// (`spelled_type_groups`).
     spelled_groups: Vec<HandleSet<naga::Type>>,
-    /// How often the text spells each literal, and whether ever bare
-    /// (`Generator::literal_census`); `None` until counted.
+    /// Per literal, `(spellings, ever bare)` (`Generator::literal_census`); `None` until counted.
     pub(super) literal_counts: Option<FxHashMap<LiteralExtractKey, (usize, bool)>>,
     /// Indexed like `ref_count_cache`; `None` until the body rendered.
     functions: Vec<Option<FunctionAnalyses>>,
 }
 
 impl Analyses {
-    /// What a render computes before the census, for one computing its
-    /// own.
     fn fresh(
         module: &naga::Module,
         info: &naga::valid::ModuleInfo,
@@ -237,14 +231,11 @@ impl Generator<'_> {
         std::mem::take(&mut self.analyses)
     }
 
-    /// The analyses `body`'s context is built from, if a render of these
-    /// arenas left them; taken, so each body is built once.
+    /// `body`'s analyses if a render of these arenas left them; taken, so each is built once.
     pub(super) fn take_function_analyses(&mut self, body: usize) -> Option<FunctionAnalyses> {
         self.analyses.functions.get_mut(body).and_then(Option::take)
     }
 
-    /// Keeps what `ctx` was built from, for a later render of these
-    /// arenas.
     pub(super) fn keep_function_analyses(&mut self, body: usize, ctx: FunctionCtx<'_, '_>) {
         if let Some(slot) = self.analyses.functions.get_mut(body) {
             *slot = Some(FunctionAnalyses::of(ctx));
@@ -254,24 +245,22 @@ impl Generator<'_> {
 
 // MARK: Cached analyses
 
-/// Per-function expression analysis, computed once and in lock-step by
-/// `compute_expression_ref_counts`: the census the literal extraction and
-/// [`FunctionAnalyses`] are built from, taken by the latter.
+/// One body's census (`compute_expression_ref_counts`), which literal extraction reads and
+/// [`FunctionAnalyses`] takes.
 #[derive(Default)]
 pub(super) struct FunctionExprInfo {
     pub(super) ref_counts: Vec<RefCount>,
     pub(super) live: Vec<bool>,
-    /// How many live consumers would wrap the expression's own text in
-    /// parentheses (`paren_uses_in`).
+    /// Live consumers that would parenthesise the expression's own text.
     pub(super) paren_uses: Vec<u16>,
 }
 
-/// The analyses one body's context is built from before any text
-/// (`Generator::function_analyses`): the [`FunctionCtx`] fields of these
-/// names, as built.  A function of the arenas, the types and the callees'
-/// effects, so a render of the same arenas under other names is built
-/// from the same.
+/// The [`FunctionCtx`] fields of these names as built, before any text: a function of the
+/// arenas, the types and the callees' effects, so a render under other names reuses them.
 pub(super) struct FunctionAnalyses {
+    pub(super) classes: std::rc::Rc<crate::analysis::Classes>,
+    pub(super) flat_composes: std::rc::Rc<[u8]>,
+    pub(super) const_operands: HandleSet<naga::Expression>,
     pub(super) ref_counts: Vec<RefCount>,
     pub(super) paren_uses: Vec<u16>,
     pub(super) twins: Twins,
@@ -281,9 +270,12 @@ pub(super) struct FunctionAnalyses {
 }
 
 impl FunctionAnalyses {
-    /// `ctx` as built, before any text; the render hands it back as passed.
+    /// `ctx` must be as built, before any text: the render hands back that one.
     fn of(ctx: FunctionCtx<'_, '_>) -> Self {
         Self {
+            classes: ctx.classes,
+            flat_composes: ctx.flat_composes,
+            const_operands: ctx.const_operands,
             ref_counts: ctx.ref_counts,
             paren_uses: ctx.paren_uses,
             twins: ctx.twins,
@@ -294,10 +286,139 @@ impl FunctionAnalyses {
     }
 }
 
+/// A [`flat_composes`] mark: the value reaches a swizzle or a vector index, which naga's
+/// evaluator computes over a nested `Compose` or `Splat` but not a nested zero vector: of
+/// `vec4(vec3f(),1)`, `.y` reads the `1` (not `0`), `.w` fails "Cannot access at the index" and
+/// `.zw` "swizzle component not present".
+pub(super) const FLAT_ACCESS: u8 = 1;
+/// A [`flat_composes`] mark: the value reaches a read of the raw components, wrong on any nested
+/// lane: `select` zips them with the condition's lanes (a nested one in an arm or the condition
+/// panics), a matrix product multiplies a column's (`InvalidVectorComposeLength`).
+pub(super) const FLAT_RAW: u8 = 2;
+
+/// What [`flat_composes`] asks of a handle's type: a vector, whose evaluated element naga
+/// flattens; a matrix, whose product reads raw columns; anything else.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shape {
+    Vector(naga::VectorSize),
+    Matrix,
+    Other,
+}
+
+impl Shape {
+    pub(super) fn of(inner: &naga::TypeInner) -> Self {
+        match inner {
+            naga::TypeInner::Vector { size, .. } => Self::Vector(*size),
+            naga::TypeInner::Matrix { .. } => Self::Matrix,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Per handle of `arena`, the marks ([`FLAT_ACCESS`], [`FLAT_RAW`]) of the evaluations that
+/// naga 30.0.1 gets wrong on a nested lane and a vector `Compose` there reaches, directly or
+/// through the operators, conversions, constructors and composite indexing that carry the
+/// nesting; a marked `Compose` spells scalar lanes. Only a const-expression cone
+/// ([`crate::analysis::ExprClass::CONST_CONE`], overrides included) is marked: naga evaluates it
+/// at parse or, reading an override, at pipeline creation, where a nested lane is a wrong value
+/// in wgpu, a failed pipeline, or an abort inside the self-check. `roots`, the module's `const`
+/// initializers (every read copies them), take both marks. A `let` cuts the chain where naga
+/// honours it (`Generator::binding_cuts`); the walk cannot see one, and over-marking only spells
+/// longer.
+pub(super) fn flat_composes(
+    arena: &naga::Arena<naga::Expression>,
+    classes: &crate::analysis::Classes,
+    roots: impl IntoIterator<Item = naga::Handle<naga::Expression>>,
+    shape: impl Fn(naga::Handle<naga::Expression>) -> Shape,
+) -> std::rc::Rc<[u8]> {
+    use naga::Expression as E;
+    let konst =
+        |h: naga::Handle<naga::Expression>| classes[h].any(crate::analysis::ExprClass::CONST_CONE);
+    let mut marked = vec![0u8; arena.len()];
+    for root in roots {
+        marked[root.index()] = FLAT_ACCESS | FLAT_RAW;
+    }
+    // Consumers follow their operands in an arena, so one reverse pass sees
+    // every consumer of a handle before the handle.
+    for (h, expr) in arena.iter().rev() {
+        if !konst(h) {
+            continue;
+        }
+        match *expr {
+            E::Select {
+                condition,
+                accept,
+                reject,
+            } => {
+                for operand in [condition, accept, reject] {
+                    marked[operand.index()] |= FLAT_RAW;
+                }
+            }
+            // The text elides an identity swizzle, so its reader reads the
+            // base as it stands.
+            E::Swizzle {
+                size,
+                vector,
+                pattern,
+            } => {
+                let identity = shape(vector) == Shape::Vector(size)
+                    && pattern[..size as usize]
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &c)| c as usize == i);
+                marked[vector.index()] |= if identity {
+                    marked[h.index()]
+                } else {
+                    FLAT_ACCESS
+                };
+            }
+            // naga flattens a nested lane it computes for a vector index but hands an aggregate's
+            // element (an array's, a struct's, a matrix column) back as it stands, so the
+            // reader's raw mark carries through to the aggregate.
+            E::AccessIndex { base, .. } | E::Access { base, .. } => {
+                let through = match shape(base) {
+                    Shape::Vector(_) => 0,
+                    _ => marked[h.index()] & FLAT_RAW,
+                };
+                marked[base.index()] |= FLAT_ACCESS | through;
+            }
+            E::Compose { .. } | E::Binary { .. } | E::Unary { .. } | E::As { .. } => {
+                let product = matches!(*expr, E::Binary {
+                    op: naga::BinaryOperator::Multiply,
+                    left,
+                    right,
+                } if shape(left) == Shape::Matrix || shape(right) == Shape::Matrix);
+                let mark = marked[h.index()] | if product { FLAT_RAW } else { 0 };
+                if mark != 0 {
+                    crate::ir::visit::visit_expression_children(expr, |operand| {
+                        marked[operand.index()] |= mark;
+                    });
+                }
+                // The text prints a vector's lanes in order (`vec4(t.x,t.y,t.z,t.w)`) as the
+                // vector itself, which the reader then reads as it stands.
+                if let E::Compose { ref components, .. } = *expr
+                    && let Some(&first) = components.first()
+                    && let E::AccessIndex { base, .. } = arena[first]
+                    && matches!(shape(base), Shape::Vector(n) if n as usize == components.len())
+                    && shape(h) == shape(base)
+                    && (0..).zip(components).all(|(index, &c)| {
+                        matches!(arena[c], E::AccessIndex { base: b, index: i } if b == base && i == index)
+                    })
+                {
+                    marked[base.index()] |= marked[h.index()];
+                }
+            }
+            _ => {}
+        }
+    }
+    arena
+        .iter()
+        .map(|(h, _)| if konst(h) { marked[h.index()] } else { 0 })
+        .collect()
+}
+
 // MARK: Generator state
 
-/// Emission state for one module; created per [`super::generate`] call and
-/// never reused.
 pub(super) struct Generator<'a> {
     pub(super) module: &'a naga::Module,
     pub(super) info: &'a naga::valid::ModuleInfo,
@@ -305,54 +426,39 @@ pub(super) struct Generator<'a> {
     pub(super) out: String,
     pub(super) indent_depth: u32,
     pub(super) type_names: HandleMap<naga::Type, String>,
-    /// Per struct type, a name per member; absent for a struct spelled as
-    /// the source has it.
+    /// Absent for a struct whose members keep their source names.
     pub(super) member_names: HandleMap<naga::Type, Vec<String>>,
     pub(super) constant_names: Vec<String>,
     pub(super) override_names: Vec<String>,
     pub(super) global_names: Vec<String>,
     pub(super) function_names: Vec<String>,
-    /// See [`super::syntax::ShadowedAliases`].
     pub(super) shadowed_type_aliases: super::syntax::ShadowedAliases,
     pub(super) extracted_literals: FxHashMap<LiteralExtractKey, String>,
     /// `(alias_name, type_string)` alias declarations awaiting emission.
     pub(super) type_alias_decls: Vec<(String, String)>,
-    /// Global-expression handle -> named constant whose `init` it is, filled
-    /// as constants are emitted so later ones reference earlier ones by name
-    /// instead of re-inlining the tree.
+    /// A named constant's `init` -> that constant, filled as constants emit, so a later one
+    /// names an earlier one instead of re-inlining its tree.
     pub(super) expr_to_const: HandleMap<naga::Expression, naga::Handle<naga::Constant>>,
-    /// Constants reachable from live code; dead ones are not emitted.
     pub(super) live_constants: HandleSet<naga::Constant>,
-    /// Types reachable from live code; dead struct declarations are not emitted.
     pub(super) live_types: HandleSet<naga::Type>,
     /// Struct types a host can address: live, not naga-predeclared,
     /// preamble-owned included (declared in the consumer's preamble text).
     pub(super) map_visible_structs: HandleSet<naga::Type>,
     /// Type layouts for reconstructing `@size` / `@align` on struct members.
     pub(super) layouter: naga::proc::Layouter,
-    /// `true` when `layouter` holds an entry for every type; indexing a missing
-    /// one panics, so layout-dependent emission must refuse on `false`.
+    /// `Layouter::update` stops at the first type it cannot lay out (an overflowing array, a type
+    /// cycle) and indexing a missing slot panics, so layout-dependent emission refuses on `false`.
     pub(super) layouter_complete: bool,
-    /// Per-function analyses indexed `[0..N)` for functions and `[N..N+E)` for
-    /// entry points.
+    /// Indexed by body: `module.functions`, then the entry points.
     pub(super) ref_count_cache: Vec<FunctionExprInfo>,
-    /// What this render computed from the arenas, or took over from a
-    /// render of the same arenas.
     pub(super) analyses: Analyses,
-    /// The static uses of each function's call graph, memoized as asked
-    /// for (`Self::pin_candidates`).
     static_uses: crate::interface::StaticUses<'a>,
-    /// Per-`module.functions` effect summary: keeps impure single-use calls
-    /// bound rather than inlined past a read of what they write, and tells
-    /// the forced-binding analysis which loads a call stales.
+    /// Each `module.functions` entry's effects, by which an impure single-use call stays bound
+    /// rather than inline past a read of what it writes, and a load a call stales binds.
     pub(super) fn_effects: Vec<crate::analysis::FnEffects>,
-    /// How often the text spells each renameable name, gathered as the
-    /// bodies render (`FunctionCtx::render_counts`), for the rename that
-    /// ranks by it.
+    /// How often the text spells each renameable name, for the rename's ranking.
     pub(super) name_weights: crate::passes::rename::Weights,
-    /// The type spellings this render produced (`FunctionCtx::type_uses`
-    /// absorbed as each body settles, the declarations counted here), for
-    /// the alias plan of the render that ships.
+    /// This render's type spellings: each body's once it settles, and the declarations'.
     pub(super) type_uses: TypeUses,
     /// Bytes of each type's spelling without an alias of its own (nested
     /// aliases as planned), what a site would cost were its alias dropped.
@@ -360,21 +466,21 @@ pub(super) struct Generator<'a> {
     /// The arena-first handle of each `TypeInner`, for a spelling that has
     /// the inner alone (a conversion's target, a splat's vector).
     pub(super) inner_to_first: FxHashMap<&'a naga::TypeInner, naga::Handle<naga::Type>>,
-    /// What the constructor could not spell (an override-expression array
-    /// size; nothing naga's front-end produces), returned by the render:
-    /// a fallible constructor would have every call site unpack a value of
-    /// this size out of a `Result`.
+    global_classes: std::rc::Rc<crate::analysis::Classes>,
+    global_flat_composes: std::rc::Rc<[u8]>,
+    /// Built on first use ([`Generator::const_tables`]).
+    const_tables: std::cell::OnceCell<crate::passes::const_fold::ConstTables>,
+    /// Why the constructor could not spell an anonymous override (nothing naga's front-end
+    /// produces), returned by the render: a fallible constructor would make every call site
+    /// unpack the whole generator from a `Result`.
     pub(super) unspelled: Option<Error>,
-    /// Format tokens fixed at construction from `options.beautify`, so the
-    /// hot path never branches per character.
+    /// Fixed at construction, so the hot path never branches on `beautify`.
     tok: &'static Tokens,
     indent_unit: &'static str,
 }
 
-/// The two spellings of every token `beautify` alone decides, so adding one
-/// is a field and two entries.  `indent_unit` is not here: its width comes
-/// from `options.indent`, which would force these tables to be built at run
-/// time.
+/// Every token `beautify` alone decides; `indent_unit` is not one (its width is `options.indent`,
+/// which would force run-time tables).
 struct Tokens {
     separator: &'static str,
     assign: &'static str,
@@ -425,8 +531,7 @@ static PRETTY_TOKENS: Tokens = Tokens {
 
 // MARK: Function context
 
-/// One `let`-or-inline decision the byte rule made: the value, its text as
-/// priced, the name length priced against, and the verdict.
+/// One byte-rule verdict: `len` is the value's text as priced, `name` the name length against it.
 #[derive(Clone, Copy)]
 pub(super) struct ByteDecision {
     pub(super) handle: naga::Handle<naga::Expression>,
@@ -435,110 +540,99 @@ pub(super) struct ByteDecision {
     pub(super) bound: bool,
 }
 
-/// Per-function emission context, threaded through every statement and
-/// expression emitter.  `Clone` so a pricer can render from a copy and keep
-/// its own state pristine.
+/// Per-body render state; `Clone` so a pricer renders from a copy, its own state untouched.
 #[derive(Clone)]
 pub(super) struct FunctionCtx<'a, 'm> {
     /// The enclosing function, or an empty one at module scope.
     pub(super) func: &'a naga::Function,
-    /// Arena every handle here indexes: the function's expressions, or
-    /// `module.global_expressions` at module scope.
+    /// The function's expressions, or `module.global_expressions` at module scope.
     pub(super) exprs: &'a naga::Arena<naga::Expression>,
     pub(super) types: ExprTypes<'a>,
-    /// `array<T,N>(..)` may drop to `array(..)` only in a function body: naga's
-    /// front-end rejects the elided form against a module-scope declaration
-    /// whose type resolves through an alias.
+    /// `array<T,N>(..)` drops to `array(..)` only in a body: naga's front-end rejects the elided
+    /// form in a module-scope declaration whose type resolves through an alias.
     pub(super) elide_array_ctor: bool,
-    /// A root whose own text must spell its concrete type: the initializer
-    /// of a declaration that prints no `: T` (an elided `vec2(42,43)` would
-    /// leave the constant abstract, a different type that naga drops from
-    /// the arena entirely), or the all-literal `Compose` operand of a
-    /// conversion that would convert its lanes differently as abstract
-    /// values (`compose_lane_keeps_suffix`).
+    /// A root whose own text must spell its concrete type: the initializer of a declaration that
+    /// prints no `: T` (an elided `vec2(42,43)` leaves the constant abstract, a type naga drops
+    /// from the arena), or an all-literal `Compose` under a conversion that would convert its
+    /// lanes differently as abstract values.
     pub(super) pinned_root: Option<naga::Handle<naga::Expression>>,
+    /// The [`crate::analysis::Classes`] of `exprs`, cone bits included.
+    pub(super) classes: std::rc::Rc<crate::analysis::Classes>,
+    /// [`flat_composes`] of `exprs`.
+    pub(super) flat_composes: std::rc::Rc<[u8]>,
+    pub(super) lane_memo: crate::passes::const_fold::LaneMemo,
+    /// The cones of the operands WGSL requires a const-expression for (a texture sample's
+    /// offset, a broadcast's lane index): never bound, a `let` being a runtime value.
+    pub(super) const_operands: HandleSet<naga::Expression>,
+    /// The guard cones `for` headers rendered inline: a derivative or a sample among them is not
+    /// pinned again in the body.
+    pub(super) for_header_values: HandleSet<naga::Expression>,
     pub(super) argument_names: Vec<String>,
     pub(super) local_names: HandleMap<naga::LocalVariable, String>,
     pub(super) expr_names: HandleMap<naga::Expression, String>,
-    /// Each later spelling of a value in scope, to its first
-    /// (`structural_twins`): it renders as the first's name once that has
-    /// one, and `ref_counts` / `paren_uses` of the first hold its uses.
+    /// Each later spelling of a value in scope -> its first, whose name it renders once named;
+    /// the first's `ref_counts` / `paren_uses` hold its uses.
     pub(super) twins: Twins,
     pub(super) ref_counts: Vec<RefCount>,
-    /// Of `ref_counts`, the uses that parenthesise an inlined text
-    /// (`FunctionExprInfo::paren_uses`).
+    /// Of `ref_counts`, the uses that parenthesise an inlined text.
     pub(super) paren_uses: Vec<u16>,
     pub(super) deferred_vars: Vec<bool>,
     pub(super) dead_vars: Vec<bool>,
-    /// Matrix / array locals passed by address to a call while their type
-    /// renders under a minted `alias`: their `var` declares `: ALIAS`.  naga
-    /// types an inferred matrix / array as the unnamed twin of the alias and
-    /// compares matrix / array pointer bases by HANDLE (scalar / vector ones
-    /// canonicalise, structs are always named), so `f(&b)` against
-    /// `ptr<function, ALIAS>` fails the re-parse.
+    /// Matrix / array locals passed by address while their type renders under a minted `alias`:
+    /// their `var` declares `: ALIAS`. naga's front-end types an inferred matrix / array as the
+    /// alias's unnamed twin and compares matrix / array pointer bases by handle (scalar / vector
+    /// ones canonicalise, structs are named), so it rejects `f(&b)` against `ptr<function, ALIAS>`.
     pub(super) typed_pointer_arg_locals: Vec<bool>,
     /// Per local, the guard of the `Loop` whose `for(var x=init;...)` header
     /// declares it (`find_for_loop_vars`); cleared once rendered.
     pub(super) for_loop_vars: Vec<Option<naga::Handle<naga::Expression>>>,
     pub(super) expr_name_counter: usize,
-    /// The name the next `let` takes and the counter past it, drawn once
-    /// per state of the names in use: a decision prices it before the
-    /// binding claims it, and a declined one prices the same name again.
+    /// The next `let` name and the counter past it, drawn once per state of the names in use: a
+    /// decision prices it before the binding claims it, and a declined one prices it again.
     pub(super) drawn_expr_name: Option<(String, usize)>,
-    /// Module-scope names shared across functions; not cloned per call.
     pub(super) module_names: &'m std::collections::HashSet<String>,
     /// Names claimed in this function: arguments, locals, expression bindings.
     pub(super) local_used_names: std::collections::HashSet<String>,
-    /// Call results inlinable at their use site: `ref_count == 1` and no
-    /// side-effecting statement between the `Call` and the use.
+    /// Call results that render at their single use rather than bind (`find_inlineable_calls`).
     pub(super) inlineable_calls: HandleSet<naga::Expression>,
     /// Expressions `let`-bound whatever the byte cost (`compute_must_bind`).
     pub(super) must_bind: HandleSet<naga::Expression>,
-    /// The pins the body may print, `_=N;` each: those of its function
-    /// whose global no callee's call graph reaches
-    /// (`Generator::pin_candidates`); which of them print is decided once
-    /// the body has rendered (`Generator::emit_pins`).
+    /// The pins (`_=N;`) the body may print (`Generator::pin_candidates`); which do is decided
+    /// once the body rendered.
     pub(super) pins: Vec<crate::pins::Pin>,
-    /// Memo for the rendered-depth cap (`0` = not computed).  Depths are
-    /// queried child-first in arena order, so a child bound after its entry was
-    /// taken can only make an ancestor's stored depth an overestimate, the safe
-    /// direction (at worst an extra `let`).
+    /// Memo for the rendered-depth cap (`0` = not computed). Depths are queried child-first in
+    /// arena order, so a child bound after its entry was taken only makes an ancestor's stored
+    /// depth an overestimate, the safe direction (at worst an extra `let`).
     pub(super) render_depth_memo: Vec<u16>,
-    /// True rendered depth of each stashed single-use call text, keyed by
-    /// `CallResult`: the result has no expression children (the arguments hang
-    /// off the `Call` statement), so without it a chain of stashed calls prices
-    /// as nested leaves and escapes the depth cap.
+    /// Rendered depth of each stashed single-use call text, by `CallResult`: the result has no
+    /// expression children (the arguments hang off the `Call`), so a chain of stashed calls
+    /// would price as nested leaves and escape the depth cap.
     pub(super) stashed_call_depth: HandleMap<naga::Expression, u16>,
-    /// How many times each expression has rendered at a use so far (its
-    /// text or its name) and how many of those a consumer would wrap in
-    /// parentheses: exactly what the text holds, since a rendering the text
-    /// drops (a pricing render of a value that inlines, the longer of two
-    /// constructor spellings) is undone through `count_journal` and a
-    /// `let`'s own rendering is never counted.
+    /// Renders of each expression at a use so far (its text or its name), and how many a
+    /// consumer would parenthesise: exactly what the text holds, since a rendering the text drops
+    /// (a pricing render of a value that inlines, the longer of two constructor spellings) is
+    /// undone through `count_journal` and a `let`'s own rendering is never counted.
     pub(super) render_counts: Vec<i32>,
     pub(super) paren_counts: Vec<i32>,
     /// Every count taken, in order, so a range of them can be undone;
     /// a type spelling (`note_type`) is a negative entry.
     pub(super) count_journal: Vec<i32>,
-    /// The type spellings this render produced, journaled like the counts.
+    /// This body's type spellings, journaled like the counts.
     pub(super) type_uses: TypeUses,
-    /// The counts a previous render of this function measured, which the
-    /// byte rule prices by instead of the census; `None` on the first.
+    /// The counts a previous render of this body produced, which the byte rule prices by instead
+    /// of the census; `None` on the first.
     pub(super) measured: Option<(Vec<i32>, Vec<i32>)>,
-    /// Every byte decision this render made, for the check against the
-    /// counts it produced.
+    /// Checked against the counts the render produced.
     pub(super) decisions: Vec<ByteDecision>,
-    /// Operands the `const_hazard` guard named, in emission order: a `let` it
-    /// emitted, or an `override` read routed through an open binding's name.
-    /// Pre-emitted, so usable from any block, and each name must leave
-    /// `expr_names` when its block closes.
+    /// Operands the `const_hazard` guard named, in emission order: a `let` it emitted, or an
+    /// `override` read routed through an open binding's name. Pre-emitted, so usable from any
+    /// block; each name leaves `expr_names` when its block closes.
     pub(super) const_hazard_bindings: Vec<naga::Handle<naga::Expression>>,
     /// The name the declaration prints, and the diagnostics' name.
     pub(super) display_name: String,
 }
 
-/// Where an expression's resolved type comes from: naga keeps function
-/// expressions in `FunctionInfo` and module-scope ones in `ModuleInfo`.
+/// naga types function expressions in `FunctionInfo`, module-scope ones in `ModuleInfo`.
 #[derive(Clone, Copy)]
 pub(super) enum ExprTypes<'a> {
     Function(&'a naga::valid::FunctionInfo),
@@ -577,9 +671,8 @@ impl<'a, 'm> FunctionCtx<'a, 'm> {
         }
     }
 
-    /// The next free `let` name and the counter past it; nothing claimed.
-    /// Valid until [`Self::next_expr_name`] claims it: the names in use
-    /// change nowhere else once the context is built.
+    /// The next free `let` name and the counter past it, unclaimed; valid until
+    /// [`Self::next_expr_name`] claims it, the only change to the names in use once built.
     fn draw_expr_name(&mut self) -> &(String, usize) {
         if self.drawn_expr_name.is_none() {
             let mut counter = self.expr_name_counter;
@@ -602,8 +695,7 @@ impl<'a, 'm> FunctionCtx<'a, 'm> {
         name
     }
 
-    /// Length of the name [`Self::next_expr_name`] would return, for
-    /// pricing a `let` before deciding on it.
+    /// Prices a `let` before deciding on it.
     pub(super) fn peek_expr_name_len(&mut self) -> usize {
         self.draw_expr_name().0.len()
     }
@@ -627,8 +719,8 @@ impl<'a, 'm> FunctionCtx<'a, 'm> {
         }
     }
 
-    /// The counts with each twin's folded into its first spelling's: what
-    /// the byte rule of that value is judged by.
+    /// The counts with each twin's folded into its first spelling's, which the value's byte rule
+    /// is judged by.
     pub(super) fn counts_by_value(&self) -> (Vec<i32>, Vec<i32>) {
         let mut renders = self.render_counts.clone();
         let mut parens = self.paren_counts.clone();
@@ -645,25 +737,26 @@ impl<'a, 'm> FunctionCtx<'a, 'm> {
         self.count_journal.push(Self::journal_entry(h, false));
     }
 
-    /// A consumer rendering `h` would wrap its text in parentheses (it may
-    /// be rendering the name instead).
+    /// A consumer rendering `h` would wrap its text in parentheses (it may render the name).
     pub(super) fn wrapped(&mut self, h: naga::Handle<naga::Expression>) {
         self.paren_counts[h.index()] += 1;
         self.count_journal.push(Self::journal_entry(h, true));
     }
 
-    /// The text spelled `ty`, `len` bytes without an alias of its own.
-    pub(super) fn note_type(&mut self, ty: naga::Handle<naga::Type>, len: usize) {
+    /// The text spelled `ty`, `len` bytes without an alias of its own, `structural` where that
+    /// is its full spelling.
+    pub(super) fn note_type(&mut self, ty: naga::Handle<naga::Type>, len: usize, structural: bool) {
         let len = u32::try_from(len).map_or(TYPE_LEN_CAP, |l| l.min(TYPE_LEN_CAP));
-        self.type_uses.note(ty, len);
-        let entry =
-            i32::try_from(ty.index() as u32 * (TYPE_LEN_CAP + 1) + len).expect("a type index");
+        self.type_uses.note(ty, len, structural);
+        let entry = i32::try_from(
+            (ty.index() as u32 * (TYPE_LEN_CAP + 1) + len) * 2 + u32::from(structural),
+        )
+        .expect("a type index");
         self.count_journal.push(-1 - entry);
     }
 
-    /// The journal's spelling of one count: the handle and which count,
-    /// never zero (a zero is an entry already undone) and never negative
-    /// (a type spelling).
+    /// One count's journal entry: the handle and which count, never zero (an entry undone) and
+    /// never negative (a type spelling).
     fn journal_entry(h: naga::Handle<naga::Expression>, paren: bool) -> i32 {
         let idx = i32::try_from(h.index()).expect("an arena index");
         idx * 2 + i32::from(paren) + 1
@@ -674,8 +767,7 @@ impl<'a, 'm> FunctionCtx<'a, 'm> {
         self.count_journal.len()
     }
 
-    /// Undo the counts taken since `mark`: the rendering they came from is
-    /// not in the text.
+    /// Undo the counts taken since `mark`, of a rendering the text dropped.
     pub(super) fn discard_since(&mut self, mark: usize) {
         self.discard_range(mark, self.count_journal.len());
         self.count_journal.truncate(mark);
@@ -691,8 +783,9 @@ impl<'a, 'm> FunctionCtx<'a, 'm> {
             }
             if entry < 0 {
                 let packed = (-1 - entry) as u32;
+                let (packed, structural) = (packed / 2, packed % 2 == 1);
                 let (idx, len) = (packed / (TYPE_LEN_CAP + 1), packed % (TYPE_LEN_CAP + 1));
-                self.type_uses.unnote(idx as usize, len);
+                self.type_uses.unnote(idx as usize, len, structural);
                 continue;
             }
             let idx = ((entry - 1) / 2) as usize;
@@ -704,7 +797,6 @@ impl<'a, 'm> FunctionCtx<'a, 'm> {
         }
     }
 
-    /// [`Self::wrapped`] for the two operands of a binary rendering.
     pub(super) fn wrapped_operands(
         &mut self,
         left: naga::Handle<naga::Expression>,
@@ -721,14 +813,12 @@ impl<'a, 'm> FunctionCtx<'a, 'm> {
     }
 }
 
-/// Every module-scope identifier as the output SPELLS it - renamed
-/// declarations, entry points, and the preserve / preamble list, whose pruned
-/// bindings are in no arena yet stand in the consumer's spliced text.  Not
-/// `name_gen::module_scope_names`, which censuses the IR's source names.
-///
-/// The three name decisions - which alias spellings are taken, and what a
-/// minted `alias` or `let` must dodge - all start here and chain on what
-/// each alone adds, so none can drift from the others.
+/// Every module-scope identifier as the output spells it: renamed declarations, entry points and
+/// `preserve_symbols`, a preamble's names among them (bound in the consumer's spliced text though
+/// pruned from every arena), where `name_gen::for_each_module_name` lists the IR's source names.
+/// Which alias spellings are taken and what a minted `alias`, `const` or `let` dodges all start
+/// here, so they cannot drift apart. `locals` adds the function locals, which shadow them.
+#[allow(clippy::too_many_arguments)]
 fn emitted_module_names<'a>(
     module: &'a naga::Module,
     options: &'a GenerateOptions,
@@ -737,43 +827,32 @@ fn emitted_module_names<'a>(
     override_names: &'a [String],
     global_names: &'a [String],
     function_names: &'a [String],
-) -> impl Iterator<Item = &'a str> + 'a {
-    type_names
-        .values()
-        .chain(constant_names)
-        .chain(override_names)
-        .chain(global_names)
-        .chain(function_names)
-        .chain(module.entry_points.iter().map(|ep| &ep.name))
-        .map(String::as_str)
-        .chain(options.preserve_symbols.iter().map(String::as_str))
-}
-
-/// [`emitted_module_names`] plus the function-locals that shadow them.
-fn emitted_names<'a>(
-    module: &'a naga::Module,
-    options: &'a GenerateOptions,
-    type_names: &'a HandleMap<naga::Type, String>,
-    constant_names: &'a [String],
-    override_names: &'a [String],
-    global_names: &'a [String],
-    function_names: &'a [String],
-) -> impl Iterator<Item = &'a str> + 'a {
-    emitted_module_names(
-        module,
-        options,
-        type_names,
-        constant_names,
-        override_names,
-        global_names,
-        function_names,
-    )
-    .chain(all_functions(module).flat_map(crate::name_gen::function_local_names))
+    locals: bool,
+    name: &mut dyn FnMut(&'a str),
+) {
+    for n in type_names.values() {
+        name(n);
+    }
+    for names in [constant_names, override_names, global_names, function_names] {
+        for n in names {
+            name(n);
+        }
+    }
+    for ep in &module.entry_points {
+        name(&ep.name);
+    }
+    for n in &options.preserve_symbols {
+        name(n);
+    }
+    if locals {
+        for function in all_functions(module) {
+            crate::name_gen::for_each_local_name(function, name);
+        }
+    }
 }
 
 impl<'a> Generator<'a> {
-    /// [`emitted_module_names`] over a constructed generator's own tables.
-    pub(super) fn emitted_module_names(&self) -> impl Iterator<Item = &str> + '_ {
+    pub(super) fn emitted_module_names(&self, name: &mut dyn FnMut(&str)) {
         emitted_module_names(
             self.module,
             &self.options,
@@ -782,13 +861,20 @@ impl<'a> Generator<'a> {
             &self.override_names,
             &self.global_names,
             &self.function_names,
-        )
+            false,
+            name,
+        );
     }
 }
 
 impl<'a> Generator<'a> {
-    /// Context for module-scope expressions: no locals, and
-    /// [`Generator::expr_to_const`]'s constants pre-bound to their names.
+    /// Where `const_fold`'s evaluator resolves a constant.
+    pub(super) fn const_tables(&self) -> &crate::passes::const_fold::ConstTables {
+        self.const_tables
+            .get_or_init(|| crate::passes::const_fold::ConstTables::new(self.module))
+    }
+
+    /// No locals, and [`Generator::expr_to_const`]'s constants bound to their names.
     pub(super) fn module_ctx(&self) -> FunctionCtx<'a, 'static> {
         let n = self.module.global_expressions.len();
         FunctionCtx {
@@ -797,6 +883,11 @@ impl<'a> Generator<'a> {
             types: ExprTypes::Module(self.info),
             elide_array_ctor: false,
             pinned_root: None,
+            classes: self.global_classes.clone(),
+            flat_composes: self.global_flat_composes.clone(),
+            lane_memo: Default::default(),
+            const_operands: HandleSet::default(),
+            for_header_values: HandleSet::default(),
             argument_names: Vec::new(),
             local_names: HandleMap::default(),
             expr_names: self
@@ -831,11 +922,9 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// The pins `func` may print: its own, less those a callee's call
-    /// graph reaches - a callee's text answers for every static use of its
-    /// call graph (its own pins print where its text does not mention the
-    /// global), so a caller needs no pin for one.  An IR fact, so the
-    /// pricer's render of one body and the module's agree on it.
+    /// `func`'s pins less those a callee's call graph reaches: a callee's text answers for every
+    /// static use of its call graph (its own pins print where its text does not mention the
+    /// global). An IR fact, so the pricer's render of a body and the module's agree.
     pub(super) fn pin_candidates(&mut self, func: &naga::Function) -> Vec<crate::pins::Pin> {
         let covered = self.static_uses.of_callees(func);
         crate::pins::of(&self.module.global_variables, func)
@@ -847,9 +936,8 @@ impl<'a> Generator<'a> {
 
 // MARK: Type alias planning
 
-/// References to each `Handle<Type>` from live declarations and expressions
-/// that flow through `type_ref()`; dead constants and types are excluded so
-/// the alias-cost estimate matches the emitted output.
+/// The IR census of type spellings the alias planner prices without a render's `TypeUses`: the
+/// live declarations and expressions that spell a type through `type_ref()`.
 fn count_type_handle_refs(
     module: &naga::Module,
     live_constants: &HandleSet<naga::Constant>,
@@ -872,12 +960,10 @@ fn count_type_handle_refs(
         }
     }
 
-    // A live constant's `: <type>` is emitted only when the init text does not
-    // already spell it; counting it otherwise double-counts (here and in the
-    // Compose / ZeroValue walk) and can introduce a net-larger alias.  Two safe
-    // imprecisions only ever forgo a borderline alias: a `Splat`-init const
-    // under-counts (the global-expr walk skips `Splat`), and an unnamed
-    // constant that `emit_constant_decls` skips is still counted.
+    // A live constant prints `: T` only when its init text does not spell `T`; counting it
+    // otherwise counts twice (here and in the `Compose` / `ZeroValue` walk) and can mint a losing
+    // alias. Two imprecisions only forgo a borderline alias: a `Splat`-init constant under-counts
+    // (the walk skips `Splat`), and an unnamed constant, which never prints, still counts.
     for (h, c) in module.constants.iter() {
         if !live_constants.contains(h) {
             continue;
@@ -903,13 +989,9 @@ fn count_type_handle_refs(
         }
     }
 
-    // A dead local is never printed, so counting its type would credit an
-    // `alias X=T;` used nowhere.  Argument / result types always print;
-    // `Compose` / `ZeroValue` entries are counted whether or not their
-    // expression prints, since no per-expression liveness is known here and
-    // an under-count forgoes a paying alias.  The alias planner is greedy,
-    // so any count perturbation can flip a marginal choice; all outputs stay
-    // valid.
+    // A dead local never prints, so its type would credit an alias used nowhere. A `Compose` /
+    // `ZeroValue` counts whether or not it prints: no per-expression liveness is known here, and
+    // an under-count would forgo a paying alias.
     for (func, (_, dead_locals)) in all_functions(module).zip(defer_cache) {
         for arg in &func.arguments {
             inc(arg.ty);
@@ -942,12 +1024,10 @@ struct StructNames {
     fixed: HashSet<String>,
 }
 
-/// Name every struct type; without mangling the source names are kept
-/// verbatim.  A minted struct name lives at module scope and dodges what an
-/// alias dodges ([`plan_type_aliases`]) plus the other minted type names.
-/// Members are named by [`mint_member_names`] once every type name is
-/// final; only the predeclared structs get theirs here, because those are
-/// canonical.
+/// Name every struct type, source names kept without mangling. A minted name dodges what an
+/// alias dodges ([`plan_type_aliases`]) and the other minted type names. Members are named once
+/// every type name is final ([`mint_member_names`]); only the predeclared structs, whose names
+/// are canonical, get theirs here.
 fn mint_struct_names(
     module: &naga::Module,
     options: &GenerateOptions,
@@ -960,15 +1040,15 @@ fn mint_struct_names(
     let mut member_names = HandleMap::default();
     let mut fixed: HashSet<String> = HashSet::new();
 
-    // naga predeclared / special struct types are never renamed: their members
-    // are accessed through canonical names (`.old_value`, `.fract`, `.kind`,
-    // ...) and no declaration is emitted for them, so a mangled accessor would
-    // be invalid WGSL.
+    // naga's predeclared / special structs print no declaration and are read through canonical
+    // member names (`.old_value`, `.fract`, `.kind`), so they are never renamed.
     let predeclared_type_handles = super::module_emit::special_struct_handles(module);
 
     let mut module_used = crate::name_gen::NameScope::default();
     if mangle {
-        module_used.extend(crate::name_gen::module_scope_names(module).map(str::to_owned));
+        crate::name_gen::for_each_module_name(module, false, &mut |name| {
+            module_used.insert(name.to_owned());
+        });
         module_used.extend(preserve.iter().cloned());
         module_used.extend(options.preserve_members.iter().cloned());
     }
@@ -984,8 +1064,7 @@ fn mint_struct_names(
             );
             continue;
         }
-        // Name-based fallback for IRs where `special_types.ray_desc` is not
-        // populated.
+        // For an IR whose `special_types.ray_desc` is unset.
         let is_ray_descriptor = ty.name.as_deref() == Some("RayDesc");
         if predeclared_type_handles.contains(h) || is_ray_descriptor {
             let name = ty.name.clone().unwrap_or_else(|| format!("T{}", h.index()));
@@ -1020,18 +1099,12 @@ fn mint_struct_names(
     }
 }
 
-/// Name the members of every mangled struct.  A member lives in its
-/// struct's own namespace, so it dodges only that struct's kept members
-/// and every struct counts from the first letter - except for the names of
-/// the types the struct body spells.  WGSL keeps members and types apart;
-/// the C++ that naga's MSL writer emits does not, and there a member named
-/// like a type hides that type for the members declared after it, so the
-/// shader compiles under Dawn (which renames every symbol first) and fails
-/// under wgpu on Metal.  Direct member types are the whole
-/// list: naga spells an array through a module-scope wrapper, so an element
-/// type's name never appears in the containing body, and pointers cannot be
-/// members.  Runs after the type names are final, and the predeclared
-/// structs keep the canonical names [`mint_struct_names`] gave them.
+/// Name the members of every mangled struct, each struct counting from the first letter: a member
+/// dodges only its struct's kept members and the final names of the types its struct body
+/// spells. WGSL keeps members and types apart, but in the C++ naga's MSL writer emits a member
+/// named like a type hides it from later members, so the shader passes Dawn (which renames every
+/// symbol) and fails wgpu on Metal. Direct member types suffice: naga spells an array through a
+/// module-scope wrapper, and pointers cannot be members. Predeclared structs keep their names.
 fn mint_member_names(
     module: &naga::Module,
     options: &GenerateOptions,
@@ -1071,32 +1144,29 @@ fn mint_member_names(
     }
 }
 
-/// The longest type spelling a journal entry records, beyond which the
-/// bytes are capped (an alias for such a type is under-credited, never
-/// over): the entry packs the type index above it.
+/// The longest type spelling a journal entry records, the bytes capped beyond it (an alias of such
+/// a type is under-credited, never over): the entry packs the type index above it.
 const TYPE_LEN_CAP: u32 = 1023;
 
-/// The type-group and shadowing state [`plan_type_aliases`] and
-/// [`rank_type_names_by_use`] share.
+/// Per group head, from a render (`TypeUses`): the sites spelling the structure and the bytes
+/// of the others.
+struct GroupShape<'s> {
+    structural: &'s HandleMap<naga::Type, usize>,
+    other_bytes: &'s HandleMap<naga::Type, usize>,
+}
+
 struct AliasScope<'s> {
-    /// Arena-first handle of each type's `TypeInner` group.
     canonical: &'s HandleMap<naga::Type, naga::Handle<naga::Type>>,
-    /// Summed reference count per group head.
     group_ref_count: &'s HandleMap<naga::Type, usize>,
-    /// Summed bytes the sites spell without an alias, per group head, from
-    /// a render (`TypeUses`); `None` prices every site at the full spelling.
-    group_bytes: Option<&'s HandleMap<naga::Type, usize>>,
-    /// Per function, the groups it spells and the locals a minted name
-    /// must then dodge.
+    /// `None` prices every site at the full spelling.
+    group_shape: Option<GroupShape<'s>>,
     spelling: &'s SpellingScopes<'s>,
-    /// Predeclared aliases a module-scope name already shadows.
     shadowed_type_aliases: &'s super::syntax::ShadowedAliases,
 }
 
-/// Mint an alias for each non-struct type whose uses pay for the declaration,
-/// naming it in `type_names`; the declarations and the handles they name,
-/// parallel.  An alias dodges every module-scope name and the locals of
-/// the functions that spell its type ([`SpellingScopes`]).
+/// Mint an alias, named in `type_names`, for each non-struct type whose uses pay for the
+/// declaration; returns the declarations and the handles they name, parallel. An alias dodges
+/// every module-scope name and the locals of the functions that spell its type.
 #[allow(clippy::too_many_arguments)]
 fn plan_type_aliases(
     module: &naga::Module,
@@ -1108,7 +1178,8 @@ fn plan_type_aliases(
     global_names: &[String],
     function_names: &[String],
 ) -> (Vec<(String, String)>, Vec<naga::Handle<naga::Type>>) {
-    let mut module_names: crate::name_gen::NameScope = emitted_module_names(
+    let mut module_names = crate::name_gen::NameScope::default();
+    emitted_module_names(
         module,
         options,
         type_names,
@@ -1116,9 +1187,9 @@ fn plan_type_aliases(
         override_names,
         global_names,
         function_names,
-    )
-    .map(str::to_owned)
-    .collect();
+        false,
+        &mut |name| module_names.insert(name.to_owned()),
+    );
     module_names.extend(options.preserve_members.iter().cloned());
     let mut minted_aliases = module_names.clone();
     let mut decls: Vec<(String, String)> = Vec::new();
@@ -1152,9 +1223,8 @@ fn plan_type_aliases(
         ) else {
             continue;
         };
-        // Priced at the shortest name the ranking below can hand it (the
-        // other aliases' letters are reassigned there by use); minted
-        // provisionally past them.
+        // Priced at the shortest name the ranking by use can hand it, minted provisionally past
+        // the other aliases.
         let name_len = scope
             .spelling
             .shortest_free_name(&module_names, group_head)
@@ -1163,9 +1233,14 @@ fn plan_type_aliases(
             .spelling
             .shortest_free_name(&minted_aliases, group_head);
 
-        let spelled = scope.group_bytes.map_or(count * type_str.len(), |bytes| {
-            bytes.get(group_head).copied().unwrap_or(0)
-        });
+        // A structural site spells `type_str`, the aliases minted so far included.
+        let spelled = scope
+            .group_shape
+            .as_ref()
+            .map_or(count * type_str.len(), |shape| {
+                shape.structural.get(group_head).copied().unwrap_or(0) * type_str.len()
+                    + shape.other_bytes.get(group_head).copied().unwrap_or(0)
+            });
         if spelled > super::syntax::decl_cost(count, name_len, type_str.len(), options.beautify) {
             minted_aliases.insert(alias_name.clone());
             decls.push((alias_name.clone(), type_str));
@@ -1177,9 +1252,8 @@ fn plan_type_aliases(
     (decls, decl_handles)
 }
 
-/// Re-letter the minted type names by use count
-/// ([`reassign_type_names_by_use`]) and re-render the alias declarations
-/// against the result, last, so a nested alias spells the final name.
+/// Re-letter the minted type names by use count, then re-render the alias declarations so a
+/// nested alias spells the final name.
 #[allow(clippy::too_many_arguments)]
 fn rank_type_names_by_use(
     module: &naga::Module,
@@ -1195,8 +1269,7 @@ fn rank_type_names_by_use(
     // Constant, override, global and function names.
     taken: [&[String]; 4],
 ) {
-    // A kept member name is dodged too: the type letter would otherwise be
-    // hidden inside the very struct that spells it (see `mint_member_names`).
+    // Kept member names too: a type named like one is hidden inside the struct that spells it.
     let mut assigned: crate::name_gen::NameScope = taken
         .iter()
         .flat_map(|names| names.iter())
@@ -1244,19 +1317,12 @@ fn rank_type_names_by_use(
     }
 }
 
-/// Letters by use count.  The arena-order minting hands the first free
-/// letter to whichever type comes first, so a struct spelled once can hold
-/// the letter an alias spelled a hundred times wanted, and a re-minify,
-/// registering the types in another order, derives other letters (text
-/// drift on the second pass).  Every minted name in `type_names` - one not
-/// in `assigned`, which holds the module-scope names and the fixed type
-/// names - is reassigned in descending `count`, each dodging `assigned`,
-/// the names given so far and the locals of the functions that spell its
-/// group.  Ties go to aliases before structs, then handle order: a
-/// re-minify registers types in the order the output declares them,
-/// aliases first, so that is the one order both passes agree on.  Only
-/// letters move; no minting decision does.  Plain loops throughout: a sort
-/// or a map instantiation here is kilobytes of binary for a dozen names.
+/// Reassign every minted name in `type_names` (one not in `assigned`, the module-scope and fixed
+/// type names) in descending `count`, each dodging `assigned`, the names given so far and the
+/// locals of the functions that spell its group: arena-order minting hands the first letter to
+/// whichever type comes first, and a re-minify would derive other letters. Ties go to aliases,
+/// then handle order, the order a re-minify registers the output's declarations. Plain loops: a
+/// sort or map instantiation would cost more binary than a handful of names warrants.
 fn reassign_type_names_by_use(
     type_names: &mut HandleMap<naga::Type, String>,
     mut assigned: crate::name_gen::NameScope,
@@ -1303,10 +1369,9 @@ fn reassign_type_names_by_use(
     }
 }
 
-/// `UniqueArena<Type>` deduplicates by the full `Type` (name included), so
-/// one `TypeInner` can sit under several handles when the source mixes bare
-/// types with named aliases.  `canonical[h]` is the arena-first handle of
-/// h's group, `inner_to_first` the group head by inner.
+/// `UniqueArena<Type>` deduplicates by the full `Type`, name included, so one `TypeInner` sits
+/// under several handles when the source mixes bare types with named aliases: `canonical[h]` is
+/// the arena-first handle of h's group, `inner_to_first` the group head by inner.
 #[allow(clippy::type_complexity)]
 fn type_groups(
     module: &naga::Module,
@@ -1324,12 +1389,10 @@ fn type_groups(
     (canonical, inner_to_first)
 }
 
-/// Per function (functions, then entry points), the type groups its body
-/// may spell: argument, result and local types, the resolved type of every
-/// expression (constructors, splats, casts, zero values), and the bases those
-/// nest (`array<T,N>`, `ptr<_,T>` print `T` inline).  Over-approximate on
-/// purpose: a group listed here that never prints only widens a minted type
-/// name's dodge set, a missed one would let a local shadow the name.
+/// Per body, the type groups it may spell: argument, result and local types, every expression's
+/// resolved type, and the bases those nest (`array<T,N>`, `ptr<_,T>` print `T`). Over-approximate
+/// on purpose: a group that never prints only widens a minted type name's dodge set, a missed one
+/// would let a local shadow the name.
 fn spelled_type_groups(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,
@@ -1385,12 +1448,9 @@ fn spelled_type_groups(
                         }
                     }
                 }
-                // A vector `Compose` with a run of equal lanes may print it
-                // as a SUB-vector splat (`vec4f(vec3f(2),x)`), a type no
-                // expression of the function resolves to.  Only such a
-                // constructor counts: listing the sub-vectors of every
-                // compose widened the dodge set of their aliases module-wide
-                // (a two-letter alias name).
+                // A run of equal lanes may print as a sub-vector splat (`vec4f(vec3f(2),x)`), a
+                // type no expression resolves to. Only such a run counts: every compose's
+                // sub-vectors would widen their aliases' dodge sets module-wide.
                 if let naga::Expression::Compose { ty, components } = expr
                     && let naga::TypeInner::Vector { size, scalar } = module.types[*ty].inner
                     && let Some(runs) = subsplat_runs(
@@ -1425,13 +1485,10 @@ fn spelled_type_groups(
         .collect()
 }
 
-/// Per function (functions, then entry points), the type groups its body
-/// may spell ([`spelled_type_groups`]) and its argument and local names: a
-/// minted type name must dodge the locals of every function that spells it
-/// (a same-named local there would shadow it) and only those - reserving
-/// every local module-wide would push a frequent type's alias past the
-/// single characters, one byte at every use (the alias cliff), and make a
-/// re-minify derive them against a different taken set.
+/// Per body, the type groups it may spell and its argument and local names: a minted type name
+/// dodges the locals of exactly the bodies that spell it (a same-named local would shadow it);
+/// reserving every local module-wide would push a frequent type's alias past one letter and make
+/// a re-minify derive names against a different taken set.
 struct SpellingScopes<'m> {
     groups: &'m [HandleSet<naga::Type>],
     locals: Vec<crate::name_gen::LocalNames<'m>>,
@@ -1447,8 +1504,7 @@ impl<'m> SpellingScopes<'m> {
         }
     }
 
-    /// The shortest name free at module scope and in every function that
-    /// spells the group `head` leads.
+    /// Free in `scope` and in every body that spells the group `head` leads.
     fn shortest_free_name(
         &self,
         scope: &crate::name_gen::NameScope,
@@ -1460,9 +1516,8 @@ impl<'m> SpellingScopes<'m> {
 
 // MARK: Liveness analyses
 
-/// Constants transitively reachable from function / entry-point expressions,
-/// global-variable and override initialisers, and preserved names; a library
-/// module ([`is_library_module`]) keeps every constant.
+/// Constants transitively reachable from every body's expressions, global and override
+/// initialisers, and preserved names; a library module ([`is_library_module`]) keeps them all.
 fn compute_live_constants(
     module: &naga::Module,
     preserve_names: &HashSet<String>,
@@ -1503,8 +1558,8 @@ fn compute_live_constants(
     live
 }
 
-/// Marks `h` live and, the first time, the constants its init reads: every
-/// insertion walks, so the set needs no fixpoint loop over itself.
+/// Marks `h` and, on its first insertion, the constants its init reads, so the set needs no
+/// fixpoint loop.
 fn mark_const_live(
     h: naga::Handle<naga::Constant>,
     module: &naga::Module,
@@ -1527,8 +1582,8 @@ fn collect_const_refs_in_global_expr(
     visit_expression_children(expr, |c| collect_const_refs_in_global_expr(c, module, live));
 }
 
-/// Types transitively reachable from live code, so dead struct declarations
-/// can be skipped; a library module keeps every type.
+/// Types transitively reachable from live code, so a dead struct prints no declaration; a
+/// library module keeps them all.
 fn compute_live_types(
     module: &naga::Module,
     live_constants: &HandleSet<naga::Constant>,
@@ -1565,10 +1620,9 @@ fn compute_live_types(
         if let Some(result) = &func.result {
             mark(result.ty);
         }
-        // A dead local is never declared, so its type is not live: naga's
-        // compactor roots ALL locals, and a DCE'd `var res: __frexp_result_f16;`
-        // would otherwise pin its special type and, through the member scalars,
-        // a spurious `enable f16;`.  `defer_cache` is the emitter's own verdict.
+        // A dead local never prints, so its type is not live: naga's compactor roots every local,
+        // and a dead `var res: __frexp_result_f16;` would pin its special type and, through the
+        // member scalars, a spurious `enable f16;`.
         for (h, local) in func.local_variables.iter() {
             if !dead_locals[h.index()] {
                 mark(local.ty);
@@ -1584,8 +1638,8 @@ fn compute_live_types(
         }
     }
 
-    // Init-tree `Compose` / `ZeroValue` types should already be reachable
-    // through the constant's `.ty`; walking them is defense in depth.
+    // Defense in depth: an init tree's `Compose` / `ZeroValue` types are reachable through the
+    // constant's `.ty`.
     for (h, c) in module.constants.iter() {
         if live_constants.contains(h) {
             collect_types_in_global_expr(c.init, module, &mut live);
@@ -1633,8 +1687,6 @@ fn collect_types_in_global_expr(
 // MARK: Construction and output
 
 impl<'a> Generator<'a> {
-    /// Pre-computes liveness, layout and alias tables so emission stays
-    /// allocation-free on the hot path.
     pub(super) fn new(
         module: &'a naga::Module,
         info: &'a naga::valid::ModuleInfo,
@@ -1662,10 +1714,7 @@ impl<'a> Generator<'a> {
             constant_names.push(c.name.clone().unwrap_or_else(|| format!("C{}", h.index())));
         }
 
-        // naga's anonymous override (an override-expression array size) has
-        // no name to print: its slot takes the spelling of its initializer
-        // below, once there is a generator to render it, and before the
-        // alias plan reads the slot.
+        // An anonymous override's slot takes its initializer's spelling below.
         let mut override_names = Vec::with_capacity(module.overrides.len());
         for (h, ov) in module.overrides.iter() {
             debug_assert_eq!(h.index(), override_names.len());
@@ -1690,9 +1739,7 @@ impl<'a> Generator<'a> {
             &COMPACT_TOKENS
         };
         let indent_unit = if options.beautify {
-            // `options.indent` is a `u8`, so the 256-byte buffer always yields
-            // an in-bounds all-ASCII slice; a `&'static str` keeps `indent_unit`
-            // borrow-free.
+            // A `u8` indent always slices in bounds; `&'static` keeps `indent_unit` borrow-free.
             static SPACES: [u8; 256] = [b' '; 256];
             std::str::from_utf8(&SPACES[..options.indent as usize])
                 .expect("ASCII spaces are valid UTF-8")
@@ -1701,27 +1748,25 @@ impl<'a> Generator<'a> {
         };
 
         let mut layouter = naga::proc::Layouter::default();
-        // `Layouter::update` stops at the first un-layoutable type (overflowing
-        // arrays, type-arena cycles) and leaves later slots unpopulated, which
-        // panic on indexing; record success so layout-dependent emission can
-        // bail.
         let layouter_complete = layouter.update(module.to_ctx()).is_ok();
 
         let live_constants = compute_live_constants(module, &options.preserve_symbols);
         let live_types = compute_live_types(module, &live_constants, &analyses.defer);
 
-        let (ref_counts, ref_bytes) = match &options.type_uses {
+        let (ref_counts, ref_shape) = match &options.type_uses {
             Some(uses) => {
                 let mut sites = HandleMap::default();
-                let mut bytes = HandleMap::default();
+                let mut structural = HandleMap::default();
+                let mut other = HandleMap::default();
                 for (h, _) in module.types.iter() {
-                    let (n, b) = uses.at(h);
+                    let (n, s, o) = uses.at(h);
                     if n > 0 {
                         sites.insert(h, n);
-                        bytes.insert(h, b);
+                        structural.insert(h, s);
+                        other.insert(h, o);
                     }
                 }
-                (sites, Some(bytes))
+                (sites, Some((structural, other)))
             }
             None => (
                 count_type_handle_refs(module, &live_constants, &live_types, &analyses.defer),
@@ -1729,19 +1774,23 @@ impl<'a> Generator<'a> {
             ),
         };
         let mut group_ref_count: HandleMap<naga::Type, usize> = Default::default();
-        let mut group_bytes: HandleMap<naga::Type, usize> = Default::default();
+        let mut group_structural: HandleMap<naga::Type, usize> = Default::default();
+        let mut group_other: HandleMap<naga::Type, usize> = Default::default();
         for (h, _) in module.types.iter() {
             let first = canonical[&h];
             *group_ref_count.entry(first).or_insert(0) += ref_counts.get(h).copied().unwrap_or(0);
-            if let Some(bytes) = &ref_bytes {
-                *group_bytes.entry(first).or_insert(0) += bytes.get(h).copied().unwrap_or(0);
+            if let Some((structural, other)) = &ref_shape {
+                *group_structural.entry(first).or_insert(0) +=
+                    structural.get(h).copied().unwrap_or(0);
+                *group_other.entry(first).or_insert(0) += other.get(h).copied().unwrap_or(0);
             }
         }
-        // The generator first, its names on it: the spelling scopes borrow
-        // the analyses for as long as names are minted, and an anonymous
-        // override is spelled by the generator itself, before the alias plan
-        // and the type lengths read its slot.
+        // The generator first, its names after: the spelling scopes borrow its analyses while
+        // names are minted, and it spells the anonymous overrides the alias plan and the type
+        // lengths read.
         let initial_capacity = options.initial_capacity;
+        let global_classes =
+            std::rc::Rc::new(crate::analysis::Classes::of(&module.global_expressions));
         let mut this = Self {
             module,
             info,
@@ -1769,8 +1818,17 @@ impl<'a> Generator<'a> {
             fn_effects: Vec::new(),
             name_weights: Default::default(),
             type_uses: TypeUses::sized(module.types.len()),
-            type_spelled_len: Vec::new(),
+            // Read by the anonymous override spellings, whose type notes are dropped; set last.
+            type_spelled_len: vec![0; module.types.len()],
             inner_to_first,
+            global_flat_composes: flat_composes(
+                &module.global_expressions,
+                &global_classes,
+                module.constants.iter().map(|(_, c)| c.init),
+                |h| Shape::of(info[h].inner_with(&module.types)),
+            ),
+            global_classes,
+            const_tables: std::cell::OnceCell::new(),
             tok,
             indent_unit,
             unspelled: None,
@@ -1783,7 +1841,12 @@ impl<'a> Generator<'a> {
         } = mint_struct_names(module, &this.options, &canonical, &spelling);
         this.type_names = type_names;
         this.member_names = member_names;
-        match this.anonymous_override_spellings() {
+        // Exact like every override-expression (`with_exact_floats`), swapped by hand while
+        // `spelling` borrows the analyses.
+        let lossy = std::mem::take(&mut this.options.float_precision);
+        let spellings = this.anonymous_override_spellings();
+        this.options.float_precision = lossy;
+        match spellings {
             Ok(spellings) => {
                 for (index, text) in spellings {
                     this.override_names[index] = text;
@@ -1791,7 +1854,8 @@ impl<'a> Generator<'a> {
             }
             Err(error) => this.unspelled = Some(error),
         }
-        this.shadowed_type_aliases = emitted_names(
+        let mut shadowed = super::syntax::ShadowedAliases::default();
+        emitted_module_names(
             module,
             &this.options,
             &this.type_names,
@@ -1799,15 +1863,22 @@ impl<'a> Generator<'a> {
             &this.override_names,
             &this.global_names,
             &this.function_names,
-        )
-        .filter(|name| super::syntax::is_predeclared_type_alias(name))
-        .map(str::to_owned)
-        .collect();
+            true,
+            &mut |name| {
+                if super::syntax::is_predeclared_type_alias(name) {
+                    shadowed.insert(name.to_owned());
+                }
+            },
+        );
+        this.shadowed_type_aliases = shadowed;
 
         let alias_scope = AliasScope {
             canonical: &canonical,
             group_ref_count: &group_ref_count,
-            group_bytes: ref_bytes.is_some().then_some(&group_bytes),
+            group_shape: ref_shape.is_some().then_some(GroupShape {
+                structural: &group_structural,
+                other_bytes: &group_other,
+            }),
             spelling: &spelling,
             shadowed_type_aliases: &this.shadowed_type_aliases,
         };
@@ -1876,14 +1947,10 @@ impl<'a> Generator<'a> {
         this
     }
 
-    /// naga's front-end lowers an override-expression array size
-    /// (`array<i32, N * 2>`) to an anonymous override the size refers to.
-    /// It is spelled back in place, parenthesised for the template list,
-    /// where a declaration under a minted name would add a pipeline-constant
-    /// key the source never declared: `(index, spelling)` per anonymous
-    /// override, for its name slot.  The slot doubles as the spelling
-    /// because every array size reads it - the alias plan and the type
-    /// lengths at construction, every declaration and function afterwards.
+    /// `(index, spelling)` per anonymous override, for its name slot, which every array size
+    /// reads: naga's front-end lowers an override-expression array size (`array<i32, N * 2>`) to
+    /// one, spelled back in place (parenthesised for the template list), since a declaration
+    /// under a minted name would add a pipeline-constant key the source never declared.
     fn anonymous_override_spellings(&self) -> Result<Vec<(usize, String)>, Error> {
         // The context is arena-sized; almost no module has one to spell.
         let mut ctx = None;
@@ -1898,6 +1965,16 @@ impl<'a> Generator<'a> {
             }
         }
         Ok(spellings)
+    }
+
+    /// Runs `emit` with every float literal spelled exactly: pipeline creation evaluates a
+    /// module-scope override-expression (an override's initializer, a workgroup or array size)
+    /// from the text, where rounding moves a size or zeroes a divisor unseen by any check here.
+    pub(super) fn with_exact_floats<R>(&mut self, emit: impl FnOnce(&mut Self) -> R) -> R {
+        let lossy = std::mem::take(&mut self.options.float_precision);
+        let result = emit(self);
+        self.options.float_precision = lossy;
+        result
     }
 
     pub(super) fn into_output(self) -> String {

@@ -2,17 +2,12 @@
 //! driver's normalization (`super::normalize`); a library module
 //! (`is_library_module`) keeps every declaration.
 
-/// Cull what no entry point reaches; `true` when anything went, inferred
-/// from arena lengths: the six module arenas plus every function's and
-/// entry point's expression arena.  The driver trusts `false` enough to
-/// keep its `ModuleInfo`, so under-reporting a cull would leave a stale
-/// info whose shifted per-expression view the backend indexes out of
-/// bounds.  Length-only comparison is sound because `naga::compact` only
-/// removes entries, never reorders without shrinking, so unchanged lengths
-/// mean every arena is bit-identical.  State it touches that is not
-/// length-checked (`special_types`, `diagnostic_filters`, `entry_points`,
-/// per-function `named_expressions` and statement handle rewrites) only
-/// changes as a cascade of a tracked-arena cull.
+/// Cull what no entry point reaches; `true` when anything went, judged by arena lengths (the
+/// module arenas and every expression arena).  The driver keeps its `ModuleInfo` on `false`, so
+/// an unreported cull leaves a stale info the backend indexes out of bounds.  Lengths suffice:
+/// `naga::compact` only removes, never reorders without shrinking, and what it touches unchecked
+/// (`special_types`, `diagnostic_filters`, `entry_points`, `named_expressions`, statement
+/// handles) changes only as a cascade of a tracked cull.
 pub(crate) fn compact_module(module: &mut naga::Module, preserved: &dyn Fn(&str) -> bool) -> bool {
     fn arena_shape(
         module: &naga::Module,
@@ -41,21 +36,17 @@ pub(crate) fn compact_module(module: &mut naga::Module, preserved: &dyn Fn(&str)
     if super::expr_util::is_library_module(module) {
         naga::compact::compact(module, naga::compact::KeepUnused::Yes);
     } else {
-        // naga roots nothing but the entry points, so the declarations
-        // the host names live through a synthetic one: a preserved
-        // resource stays in the pipeline's bind-group layout, a
-        // preserved function keeps its signature callable, and a named
-        // `override` stays a valid pipeline-constant key (Dawn validates
-        // the keys against every declared override, used or not).
         compact_behind_anchor(module, preserved);
     }
     before != arena_shape(module)
 }
 
-/// `KeepUnused::No` compaction behind the interface anchor: the ONE door for
-/// it, so no second call site can drop what the anchor roots (the pre-pipeline
-/// pointer specialization did).  `preserved` answers for globals and
-/// functions; named overrides are always kept.
+/// `KeepUnused::No` compaction behind the interface anchor, the ONE door for it, so no call site
+/// drops what the anchor roots.  naga roots only the entry points, so the declarations the host
+/// names live through a synthetic one: a preserved resource stays in the bind-group layout, a
+/// preserved function stays callable, and a named `override` stays a valid pipeline-constant key
+/// (Dawn validates the keys against every declared override, used or not).  `preserved` answers
+/// for globals and functions; named overrides are always kept.
 pub(crate) fn compact_behind_anchor(module: &mut naga::Module, preserved: &dyn Fn(&str) -> bool) {
     module
         .entry_points
@@ -186,9 +177,6 @@ fn another(y: f32) -> f32 {
         );
     }
 
-    /// The interface anchor: a preserved global and function and a named
-    /// override survive `KeepUnused::No`, an unpreserved dead global does not,
-    /// and the anchor itself leaves no trace.
     #[test]
     fn preserved_declarations_and_named_overrides_survive() {
         let source = r#"

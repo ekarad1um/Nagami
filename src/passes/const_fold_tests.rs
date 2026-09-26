@@ -3,12 +3,8 @@ use crate::config::Config;
 use crate::handle_set::{HandleMap, HandleSet};
 use crate::passes::expr_util::cast_width8_to;
 
-/// Shim for [`fold_local_expressions`]: bare arenas have no `Emit` ranges,
-/// so mapping every handle to one shared range models the safe co-located
-/// case and the store-aware relocation guard is a no-op; they have no
-/// locals either, so nothing reads as a zero initialiser, and no `Access`
-/// is given a base length, so no index is a slot.  Cross-range tests call
-/// [`fold_local_expressions`] with their own map.
+/// [`fold_local_expressions`] as a bare arena sees it: every handle in one `Emit` range (the
+/// co-located case), no zero-init locals, no bounded `Access` base.
 fn fold_local(
     arena: &mut naga::Arena<naga::Expression>,
     refcounts: &[u32],
@@ -174,8 +170,7 @@ fn cast_width8_to_matches_wgsl_value_conversion() {
         cast_width8_to(L::I64(0), naga::Scalar::BOOL),
         Some(L::Bool(false))
     );
-    // int -> f16 rounds as `f16(v)` does; an i64 target is declined (naga
-    // accepts the form).
+    // int -> f16 rounds as `f16(v)` does; an i64 target declines.
     assert_eq!(
         cast_width8_to(L::U64(5), f16),
         Some(L::F16(half::f16::from_f32(5.0)))
@@ -183,7 +178,6 @@ fn cast_width8_to_matches_wgsl_value_conversion() {
     assert_eq!(cast_width8_to(L::I64(100_000), f16), None);
     assert_eq!(cast_width8_to(L::I64(5), i64t), None);
 
-    // Non-width-8 sources are never folded here.
     assert_eq!(cast_width8_to(L::I32(5), naga::Scalar::U32), None);
 }
 
@@ -194,13 +188,8 @@ fn run_pass(module: &mut naga::Module) -> bool {
     PassContext::run_pass(&mut pass, module, &config).expect("const fold pass should run")
 }
 
-/// The vector arm's materialisation is a change the pass must declare, and
-/// a `Compose` that already spells the folded literals ([`compose_spells`])
-/// is no change at all: re-pointing its components at the literal cache's
-/// canonical handles behind a `false` leaves orphans `compact` reports
-/// every sweep.  naga's front-end gives `vec4u(1u, 2u, 3u, 4u)` four fresh
-/// literal handles beside the ones the scalar reads created, so the
-/// materialised `Compose` differs from it by handle alone.
+/// naga's front-end gives `vec4u(1u, 2u, 3u, 4u)` literal handles of its own, so the `Compose`
+/// differs from the cache's spelling by handle alone.
 #[test]
 fn a_literal_compose_is_neither_rewritten_nor_reported() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n\
@@ -233,9 +222,6 @@ fn constant_refs(function: &naga::Function) -> usize {
 
 #[test]
 fn library_module_keeps_named_constant_references() {
-    // Without an entry point `PI` survives compaction whatever the fold does,
-    // so its runtime references stay; an entry-point module folds them.
-    // (`2.0 * PI` never reaches the pass: naga's front-end evaluates it.)
     let lib = r#"
 const PI: f32 = 3.14159;
 fn a(x: f32) -> f32 { return x * PI; }
@@ -254,8 +240,6 @@ fn b(x: f32) -> f32 { return x / PI; }
     let refs: usize = module.functions.iter().map(|(_, f)| constant_refs(f)).sum();
     assert_eq!(refs, 0, "entry-point module folds `PI` into literals");
 
-    // Unmangled, the name `PI` stays as written and the literal is the
-    // cheaper spelling: the library gate follows the mangle setting.
     let mut module = naga::front::wgsl::parse_str(lib).expect("source should parse");
     let config = Config {
         mangle: Some(false),
@@ -284,8 +268,7 @@ fn bitcast_literal_reinterprets_bits_and_declines_unspellable_floats() {
         bitcast_literal(L::U32(0x3f80_0000), K::Float),
         Some(L::F32(1.0))
     );
-    // inf, NaN, a subnormal and both zeros keep the runtime bitcast, on
-    // either side: the sign of a zero is the platform's call.
+    // inf, NaN, a subnormal and both zeros keep the runtime bitcast, on either side.
     assert_eq!(bitcast_literal(L::U32(0x7f80_0000), K::Float), None);
     assert_eq!(bitcast_literal(L::U32(0x7fc0_0000), K::Float), None);
     assert_eq!(bitcast_literal(L::U32(1), K::Float), None);
@@ -305,8 +288,6 @@ fn bitcast_literal_reinterprets_bits_and_declines_unspellable_floats() {
 
 #[test]
 fn folds_scalar_bitcast_of_literal() {
-    // `bitcast<i32>(2u)` is a const-expression neither naga's evaluator nor
-    // tint leaves alone; folding it lets the tree above collapse.
     let src = r#"
 @group(0) @binding(0) var<storage, read_write> out: array<i32>;
 @compute @workgroup_size(1) fn main() { out[0] = clamp(sign(bitcast<i32>(2u)), -100i, 100i); }
@@ -424,9 +405,7 @@ fn folds_nested_binary_expressions() {
 #[test]
 fn de_morgan_negated_equality_folds_in_place() {
     use naga::{BinaryOperator as B, UnaryOperator as U};
-    // The `!` node is rewritten in place into the flipped comparison and the
-    // dead comparison's Emit is dropped; FunctionArgument operands keep
-    // const-folding from pre-empting the rewrite.
+    // `FunctionArgument` operands keep const-folding from pre-empting the rewrite.
     for (cmp_op, flipped) in [(B::Equal, B::NotEqual), (B::NotEqual, B::Equal)] {
         let mut arena = naga::Arena::new();
         let a = arena.append(naga::Expression::FunctionArgument(0), Default::default());
@@ -474,8 +453,6 @@ fn de_morgan_negated_equality_folds_in_place() {
 #[test]
 fn de_morgan_shared_equality_is_not_folded() {
     use naga::{BinaryOperator as B, UnaryOperator as U};
-    // A comparison with another consumer (refcount > 1) must not be rewritten
-    // in place; the emitter keeps `!name`.
     let mut arena = naga::Arena::new();
     let a = arena.append(naga::Expression::FunctionArgument(0), Default::default());
     let b = arena.append(naga::Expression::FunctionArgument(1), Default::default());
@@ -647,9 +624,6 @@ fn does_not_fold_divide_by_zero() {
 
 #[test]
 fn unary_negate_rejects_non_finite_result() {
-    // naga's validator rejects non-finite `Literal::F32`/`F64`
-    // (`LiteralError::NonFinite`), so Negate refuses NaN and +/-Inf even
-    // though negating Inf is valid IEEE.
     assert_eq!(
         eval_unary(
             naga::UnaryOperator::Negate,
@@ -663,45 +637,13 @@ fn unary_negate_rejects_non_finite_result() {
         None,
         "NaN must not be folded by Negate"
     );
-    // Negative-finite still folds.
     assert_eq!(
         eval_unary(naga::UnaryOperator::Negate, naga::Literal::F32(-2.5),),
         Some(naga::Literal::F32(2.5))
     );
 }
 
-#[test]
-fn abstract_int_divide_min_by_neg1_not_folded() {
-    let result = eval_binary(
-        naga::BinaryOperator::Divide,
-        naga::Literal::AbstractInt(i64::MIN),
-        naga::Literal::AbstractInt(-1),
-    );
-    assert_eq!(
-        result, None,
-        "i64::MIN / -1 overflows AbstractInt and should not be folded"
-    );
-}
-
-#[test]
-fn abstract_int_modulo_min_by_neg1_not_folded() {
-    let result = eval_binary(
-        naga::BinaryOperator::Modulo,
-        naga::Literal::AbstractInt(i64::MIN),
-        naga::Literal::AbstractInt(-1),
-    );
-    assert_eq!(
-        result, None,
-        "i64::MIN %% -1 overflows AbstractInt and should not be folded"
-    );
-}
-
-// MARK: Math intrinsics WGSL-edge-case regressions
-//
-// Each pins a fold unsound vs the WGSL spec: `min/max/clamp` must propagate
-// NaN (Rust's treat it as missing), `atan2(0,0)` is implementation-defined,
-// `pow(0, 0)` and `pow(0, negative)` are undefined, `sign(NaN)` would emit a
-// NaN literal.
+// MARK: Math builtin edge cases
 
 #[test]
 fn min_propagates_nan_does_not_fold() {
@@ -727,7 +669,6 @@ fn max_propagates_nan_does_not_fold() {
 
 #[test]
 fn clamp_propagates_nan_does_not_fold() {
-    // Also guards the `f32::clamp` panic on a NaN bound.
     for (v, lo, hi) in [
         (f32::NAN, 0.0, 1.0),
         (0.5, f32::NAN, 1.0),
@@ -756,7 +697,6 @@ fn sign_rejects_nan_does_not_fold() {
 
 #[test]
 fn atan2_zero_zero_does_not_fold() {
-    // GPUs may return 0, +/-pi/2, or pi; Rust returns 0.0.
     let r = eval_math_scalar(
         naga::MathFunction::Atan2,
         naga::Literal::F32(0.0),
@@ -829,10 +769,6 @@ fn pow_zero_positive_exp_still_folds() {
 
 // MARK: f16
 
-/// An `f16` fold is the `f32` fold rounded once, so the `f32` guards hold
-/// through the same code; what is `f16`'s own is the range - a result past
-/// `65504h` is infinite and declines - and the rounding: `1h / 3h` is the
-/// nearest 11-bit value, not the `f32` quotient re-read.
 #[test]
 fn f16_arithmetic_folds_rounded_once_and_declines_an_overflow() {
     use naga::BinaryOperator as B;
@@ -852,9 +788,8 @@ fn f16_arithmetic_folds_rounded_once_and_declines_an_overflow() {
     );
 }
 
-/// `2050h % 3h`: fmod is 1, but the WGSL lowering `a - b * trunc(a / b)`
-/// in `f16` is 2 (`2050 / 3` rounds to `683.5`, `3 * 683` to `2048`), so
-/// the pair declines; `5.5h % 2h` agrees on `1.5h` and folds.
+/// In `f16` the lowering `a - b * trunc(a / b)` gives `2050h % 3h` = 2 (`2050 / 3` rounds to
+/// `683.5`, `3 * 683` to `2048`), where fmod is 1.
 #[test]
 fn f16_modulo_folds_only_where_the_lowering_agrees_with_fmod() {
     use naga::BinaryOperator as B;
@@ -864,9 +799,6 @@ fn f16_modulo_folds_only_where_the_lowering_agrees_with_fmod() {
     assert_eq!(eval_binary(B::Modulo, h(2050.0), h(3.0)), None);
 }
 
-/// The builtins evaluate as both front-ends do: ties to even, a zero's
-/// sign is a zero, the domain guards, and the transcendental family
-/// through `f32` - `sin(1.5703125h)` rounds to `1h`.
 #[test]
 fn f16_builtins_fold_as_the_front_ends_evaluate_them() {
     use naga::Literal as L;
@@ -893,18 +825,13 @@ fn f16_builtins_fold_as_the_front_ends_evaluate_them() {
     assert_eq!(eval(M::Atan2, h(0.0), Some(h(0.0)), None), None);
     assert_eq!(eval(M::Pow, h(0.0), Some(h(0.0)), None), None);
     assert_eq!(eval(M::Sqrt, h(-1.0), None, None), None);
-    // A second operand of another width is not this fold's.
     assert_eq!(eval(M::Min, h(1.0), Some(L::F32(2.0)), None), None);
 }
 
 // MARK: Signedness and variants
 
-/// An unsigned fold wraps as the type does (`0u - 1u` is all ones on every
-/// GPU) where a signed one declines past its range; negation is a signed
-/// type's alone, and `-i32::MIN` has no result, so it declines rather than
-/// wrap to itself.
 #[test]
-fn unsigned_folds_wrap_where_signed_ones_decline() {
+fn integer_folds_wrap_and_negating_the_minimum_declines() {
     use naga::BinaryOperator as B;
     use naga::Literal as L;
     use naga::UnaryOperator as U;
@@ -924,10 +851,12 @@ fn unsigned_folds_wrap_where_signed_ones_decline() {
         eval_binary(B::Add, L::U64(u64::MAX), L::U64(1)),
         Some(L::U64(0))
     );
-    assert_eq!(eval_binary(B::Add, L::I64(i64::MAX), L::I64(1)), None);
+    assert_eq!(
+        eval_binary(B::Add, L::I64(i64::MAX), L::I64(1)),
+        Some(L::I64(i64::MIN))
+    );
     assert_eq!(eval_unary(U::Negate, L::I32(i32::MIN)), None);
     assert_eq!(eval_unary(U::Negate, L::I64(i64::MIN)), None);
-    assert_eq!(eval_unary(U::Negate, L::AbstractInt(i64::MIN)), None);
     assert_eq!(eval_unary(U::Negate, L::I32(5)), Some(L::I32(-5)));
     assert_eq!(eval_unary(U::Negate, L::U32(5)), None);
     assert_eq!(eval_unary(U::BitwiseNot, L::U32(0)), Some(L::U32(u32::MAX)));
@@ -935,8 +864,6 @@ fn unsigned_folds_wrap_where_signed_ones_decline() {
     assert_eq!(eval_unary(U::BitwiseNot, L::Bool(true)), None);
 }
 
-/// A `bool` pair folds through the logical and the bitwise operators (WGSL
-/// admits `&`, `|`, `^` on booleans) and through nothing else.
 #[test]
 fn bool_pairs_fold_through_the_logical_and_bitwise_operators() {
     use naga::BinaryOperator as B;
@@ -952,11 +879,6 @@ fn bool_pairs_fold_through_the_logical_and_bitwise_operators() {
     assert_eq!(eval_binary(B::Less, f, t), None);
 }
 
-/// Equality is the derived `PartialEq` over any pair - the variant is part
-/// of the value, so `1i == 1u` folds to `false` rather than decline, and
-/// `-0.0 == 0.0` is IEEE's `true` - where every other operator takes one
-/// variant on both sides, the shifts a `u32` amount whatever the left
-/// width, abstract pairs aside.
 #[test]
 fn equality_spans_variants_where_every_other_operator_takes_one() {
     use naga::BinaryOperator as B;
@@ -975,83 +897,60 @@ fn equality_spans_variants_where_every_other_operator_takes_one() {
     );
     assert_eq!(eval_binary(B::Add, L::F32(1.0), L::F64(1.0)), None);
     assert_eq!(
-        eval_binary(B::Add, L::F64(1.0), L::AbstractFloat(1.0)),
-        None
-    );
-    assert_eq!(eval_binary(B::Less, L::I32(1), L::AbstractInt(2)), None);
-    assert_eq!(
         eval_binary(B::ShiftLeft, L::I64(1), L::U32(3)),
         Some(L::I64(8))
     );
     assert_eq!(eval_binary(B::ShiftLeft, L::I32(1), L::I32(3)), None);
     assert_eq!(eval_binary(B::ShiftLeft, L::U64(1), L::U64(3)), None);
+}
+
+#[test]
+fn abstract_operands_never_fold() {
+    use naga::BinaryOperator as B;
+    use naga::Literal as L;
+    assert_eq!(
+        eval_binary(B::Add, L::AbstractInt(1), L::AbstractInt(2)),
+        None
+    );
     assert_eq!(
         eval_binary(B::ShiftLeft, L::AbstractInt(1), L::AbstractInt(3)),
-        Some(L::AbstractInt(8))
-    );
-}
-
-#[test]
-fn abstract_int_add_overflow_not_folded() {
-    let result = eval_binary(
-        naga::BinaryOperator::Add,
-        naga::Literal::AbstractInt(i64::MAX),
-        naga::Literal::AbstractInt(1),
+        None
     );
     assert_eq!(
-        result, None,
-        "i64::MAX + 1 overflows and should not be folded"
-    );
-}
-
-#[test]
-fn abstract_int_mul_overflow_not_folded() {
-    let result = eval_binary(
-        naga::BinaryOperator::Multiply,
-        naga::Literal::AbstractInt(i64::MAX),
-        naga::Literal::AbstractInt(2),
+        eval_binary(B::Multiply, L::AbstractFloat(1.5), L::AbstractFloat(2.0)),
+        None
     );
     assert_eq!(
-        result, None,
-        "i64::MAX * 2 overflows and should not be folded"
+        eval_unary(naga::UnaryOperator::Negate, L::AbstractInt(5)),
+        None
+    );
+    assert_eq!(
+        eval_math_scalar(naga::MathFunction::Sqrt, L::AbstractFloat(9.0), None, None),
+        None
     );
 }
 
 #[test]
-fn i32_add_overflow_not_folded() {
-    let r = eval_binary(
-        naga::BinaryOperator::Add,
-        naga::Literal::I32(i32::MAX),
-        naga::Literal::I32(1),
+fn i32_overflow_folds_wrapping() {
+    use naga::BinaryOperator as B;
+    use naga::Literal as L;
+    assert_eq!(
+        eval_binary(B::Add, L::I32(i32::MAX), L::I32(1)),
+        Some(L::I32(i32::MIN))
     );
-    assert_eq!(r, None, "i32::MAX + 1 overflows and should not be folded");
-}
-
-#[test]
-fn i32_sub_overflow_not_folded() {
-    let r = eval_binary(
-        naga::BinaryOperator::Subtract,
-        naga::Literal::I32(i32::MIN),
-        naga::Literal::I32(1),
+    assert_eq!(
+        eval_binary(B::Subtract, L::I32(i32::MIN), L::I32(1)),
+        Some(L::I32(i32::MAX))
     );
-    assert_eq!(r, None, "i32::MIN - 1 overflows and should not be folded");
-}
-
-#[test]
-fn i32_mul_overflow_not_folded() {
-    let r = eval_binary(
-        naga::BinaryOperator::Multiply,
-        naga::Literal::I32(i32::MAX),
-        naga::Literal::I32(2),
+    assert_eq!(
+        eval_binary(B::Multiply, L::I32(i32::MAX), L::I32(2)),
+        Some(L::I32(-2))
     );
-    assert_eq!(r, None, "i32::MAX * 2 overflows and should not be folded");
 }
 
 #[test]
 fn i32_divide_min_by_neg1_folds_to_defined_value() {
-    // WGSL defines runtime `MIN / -1` as MIN; declined, the literal pair
-    // (only manufactured by nagami's transforms) fails naga's re-parse
-    // const-eval with no fallback.
+    // WGSL defines runtime `MIN / -1` as `MIN`; declined, the pair fails const-eval on re-parse.
     let r = eval_binary(
         naga::BinaryOperator::Divide,
         naga::Literal::I32(i32::MIN),
@@ -1072,18 +971,7 @@ fn i32_modulo_min_by_neg1_folds_to_defined_value() {
 }
 
 #[test]
-fn i64_add_overflow_not_folded() {
-    let r = eval_binary(
-        naga::BinaryOperator::Add,
-        naga::Literal::I64(i64::MAX),
-        naga::Literal::I64(1),
-    );
-    assert_eq!(r, None, "i64::MAX + 1 overflows and should not be folded");
-}
-
-#[test]
 fn i64_divide_min_by_neg1_folds_to_defined_value() {
-    // WGSL defines `MIN / -1` as MIN.
     let r = eval_binary(
         naga::BinaryOperator::Divide,
         naga::Literal::I64(i64::MIN),
@@ -1094,7 +982,6 @@ fn i64_divide_min_by_neg1_folds_to_defined_value() {
 
 #[test]
 fn i64_modulo_min_by_neg1_folds_to_defined_value() {
-    // WGSL defines `MIN % -1` as 0.
     let r = eval_binary(
         naga::BinaryOperator::Modulo,
         naga::Literal::I64(i64::MIN),
@@ -1105,7 +992,6 @@ fn i64_modulo_min_by_neg1_folds_to_defined_value() {
 
 #[test]
 fn abs_i32_min_not_folded() {
-    // abs(i32::MIN) overflows (no positive representation); must not fold.
     let r = eval_math_scalar(
         naga::MathFunction::Abs,
         naga::Literal::I32(i32::MIN),
@@ -1129,16 +1015,6 @@ fn i32_add_normal_folds() {
         naga::Literal::I32(200),
     );
     assert_eq!(r, Some(naga::Literal::I32(300)));
-}
-
-#[test]
-fn abstract_int_add_normal_folds() {
-    let result = eval_binary(
-        naga::BinaryOperator::Add,
-        naga::Literal::AbstractInt(100),
-        naga::Literal::AbstractInt(200),
-    );
-    assert_eq!(result, Some(naga::Literal::AbstractInt(300)));
 }
 
 #[test]
@@ -1170,9 +1046,6 @@ fn shift_right_i32_out_of_range_not_folded() {
     );
     assert_eq!(result, None, "shift >= bit_width should not be folded");
 }
-
-// naga concretises a shift amount to u32, so 64-bit-base shifts present as
-// `U64/I64 << U32`, never `<< U64`.
 
 #[test]
 fn shift_left_u64_in_range_folds() {
@@ -1216,9 +1089,6 @@ fn shift_left_i64_in_range_folds() {
 
 #[test]
 fn shift_left_i64_overflow_folds_bit_pattern() {
-    // A concrete literal pair here is a runtime expression (const contexts
-    // died at naga's front-end), where WGSL defines the plain bit-pattern
-    // shift; declining poisons emission (the pair fails re-parse const-eval).
     let result = eval_binary(
         naga::BinaryOperator::ShiftLeft,
         naga::Literal::I64(1),
@@ -1237,43 +1107,6 @@ fn shift_left_i64_out_of_range_not_folded() {
     assert_eq!(result, None, "shift >= bit_width should not be folded");
 }
 
-#[test]
-fn shift_abstract_int_negative_amount_not_folded() {
-    let result = eval_binary(
-        naga::BinaryOperator::ShiftLeft,
-        naga::Literal::AbstractInt(1),
-        naga::Literal::AbstractInt(-1),
-    );
-    assert_eq!(result, None, "negative shift amount should not be folded");
-}
-
-#[test]
-fn shift_abstract_int_out_of_range_not_folded() {
-    let result = eval_binary(
-        naga::BinaryOperator::ShiftLeft,
-        naga::Literal::AbstractInt(1),
-        naga::Literal::AbstractInt(64),
-    );
-    assert_eq!(
-        result, None,
-        "shift >= 64 should not be folded for AbstractInt"
-    );
-}
-
-#[test]
-fn shift_abstract_int_in_range_folds() {
-    let result = eval_binary(
-        naga::BinaryOperator::ShiftLeft,
-        naga::Literal::AbstractInt(1),
-        naga::Literal::AbstractInt(10),
-    );
-    assert_eq!(result, Some(naga::Literal::AbstractInt(1024)));
-}
-
-// WGSL's sign-changing `<<` shader-creation error applies to const contexts,
-// which naga's front-end rejected at ingest; a concrete pair reaching the
-// fold is a runtime expression with a defined bit-pattern result, and
-// declining kills the emission on re-parse.
 #[test]
 fn shift_left_i32_sign_bit_overflow_folds_bit_pattern() {
     assert_eq!(
@@ -1296,7 +1129,6 @@ fn shift_left_i32_sign_bit_overflow_folds_bit_pattern() {
 
 #[test]
 fn shift_left_i32_in_range_still_folds() {
-    // Boundary: the sign bit is unchanged in both.
     assert_eq!(
         eval_binary(
             naga::BinaryOperator::ShiftLeft,
@@ -1317,8 +1149,6 @@ fn shift_left_i32_in_range_still_folds() {
 
 #[test]
 fn shift_left_i64_sign_bit_overflow_folds_bit_pattern() {
-    // A WGSL shift amount is always `u32`; a `U64` RHS would match no arm and
-    // return `None` for the wrong reason.
     assert_eq!(
         eval_binary(
             naga::BinaryOperator::ShiftLeft,
@@ -1326,20 +1156,6 @@ fn shift_left_i64_sign_bit_overflow_folds_bit_pattern() {
             naga::Literal::U32(62),
         ),
         Some(naga::Literal::I64(i64::MIN)),
-    );
-}
-
-#[test]
-fn shift_left_abstract_int_sign_bit_overflow_not_folded() {
-    // AbstractInt is i64-backed in naga; the same WGSL rule applies.
-    assert_eq!(
-        eval_binary(
-            naga::BinaryOperator::ShiftLeft,
-            naga::Literal::AbstractInt(1),
-            naga::Literal::AbstractInt(63),
-        ),
-        None,
-        "AbstractInt 1 << 63 must not fold (sign-bit overflow)"
     );
 }
 
@@ -1427,9 +1243,8 @@ fn fs_main() -> @location(0) vec4f {
         )
     };
 
-    // The hand-built arena orders a child after its parent, which naga's
-    // validator cannot analyse; the pass reads no info, so an empty one
-    // stands in.
+    // The hand-built arena puts a child after its parent, which naga's validator cannot
+    // analyse; the pass reads no info, so an empty one stands in.
     let config = Config::default();
     let info = crate::pipeline::ModuleInfoCell::new(naga::valid::ModuleInfo::default());
     let analyses = crate::pipeline::AnalysisCache::default();
@@ -1484,35 +1299,6 @@ fn fs_main() -> @location(0) vec4f {
     );
 }
 
-#[test]
-fn abstract_int_shift_left_folds() {
-    let result = eval_binary(
-        naga::BinaryOperator::ShiftLeft,
-        naga::Literal::AbstractInt(1),
-        naga::Literal::AbstractInt(3),
-    );
-    assert_eq!(
-        result,
-        Some(naga::Literal::AbstractInt(8)),
-        "1 << 3 should fold to 8"
-    );
-}
-
-#[test]
-fn abstract_int_shift_right_folds() {
-    let result = eval_binary(
-        naga::BinaryOperator::ShiftRight,
-        naga::Literal::AbstractInt(16),
-        naga::Literal::AbstractInt(2),
-    );
-    assert_eq!(
-        result,
-        Some(naga::Literal::AbstractInt(4)),
-        "16 >> 2 should fold to 4"
-    );
-}
-
-/// The identity rules' survivor: the operand the neutral literal leaves.
 fn check_identity_operand(
     op: naga::BinaryOperator,
     left: naga::Handle<naga::Expression>,
@@ -1522,7 +1308,6 @@ fn check_identity_operand(
     rule_match(op, Keep::Other, left, right, arena).map(|(_, other)| other)
 }
 
-/// The absorbing rules' survivor: the literal that absorbed the other.
 fn check_absorbing_operand(
     op: naga::BinaryOperator,
     left: naga::Handle<naga::Expression>,
@@ -1570,9 +1355,6 @@ fn make_identity_arena() -> IdentityArena {
     }
 }
 
-// Float Add/Subtract identity is not folded (`Class::IntZero`, IEEE-754
-// signed zero); integer zero identity is safe.
-
 #[test]
 fn identity_add_zero_left_integer() {
     let a = make_identity_arena();
@@ -1599,8 +1381,6 @@ fn identity_sub_zero_right_integer() {
     assert_eq!(result, Some(a.param));
 }
 
-/// IEEE 754 gives `(-0.0) + (+0.0) = +0.0`, so `x + 0.0 -> x` mis-signs
-/// `x = -0.0`; neither side of a float Add/Subtract identity folds.
 #[test]
 fn identity_does_not_fold_float_zero_in_add_or_subtract() {
     let a = make_identity_arena();
@@ -1629,7 +1409,6 @@ fn identity_does_not_fold_float_zero_in_add_or_subtract() {
 #[test]
 fn identity_sub_zero_left_not_eliminated() {
     let a = make_identity_arena();
-    // 0 - param != param (it's negation)
     let result = check_identity_operand(
         naga::BinaryOperator::Subtract,
         a.zero_f32,
@@ -1685,8 +1464,7 @@ fn identity_integer_types() {
 #[test]
 fn identity_no_false_positive_for_other_ops() {
     let a = make_identity_arena();
-    // `% 1` is a remainder, `& 0` is absorbing not identity, `<< 0.0` is the
-    // wrong type.
+    // `% 1` is a remainder, `& 0` absorbs, `<< 0.0` is mistyped.
     assert_eq!(
         check_identity_operand(naga::BinaryOperator::Modulo, a.param, a.one_f32, &a.arena),
         None
@@ -1708,8 +1486,6 @@ fn identity_no_false_positive_for_other_ops() {
 
 #[test]
 fn identity_fires_on_f16_one_for_multiply_and_divide() {
-    // The F16 multiplicative identity folds; the additive F16 identities are
-    // declined for the same signed-zero reason as f32.
     use half::f16;
     let mut arena = naga::Arena::new();
     let one_f16 = arena.append(
@@ -1734,9 +1510,6 @@ fn identity_fires_on_f16_one_for_multiply_and_divide() {
 
 #[test]
 fn identity_fold_non_emittable_added_to_folded() {
-    // The replacement `FunctionArgument` is non-emittable, so it must enter
-    // `folded` for Emit removal; integer zero because the float identity is
-    // refused.
     let mut arena = naga::Arena::new();
     let zero = arena.append(
         naga::Expression::Literal(naga::Literal::I32(0)),
@@ -1776,8 +1549,6 @@ fn identity_fold_non_emittable_added_to_folded() {
 
 #[test]
 fn identity_fold_emittable_not_in_folded() {
-    // The replacement `Binary(Mul)` is emittable, so it must stay out of
-    // `folded`; integer zero because the float identity is refused.
     let mut arena = naga::Arena::new();
     let zero = arena.append(
         naga::Expression::Literal(naga::Literal::I32(0)),
@@ -1830,9 +1601,6 @@ fn identity_fold_emittable_not_in_folded() {
     );
 }
 
-/// `0u + Load(p)` with a uniquely-owned Load folds to a Load clone, and the
-/// original Load enters `folded` so the rebuild drops its Emit entry;
-/// otherwise the let-binding survives and runs a second read.
 #[test]
 fn identity_fold_unique_impure_clone_drops_source() {
     let mut arena = naga::Arena::new();
@@ -1840,8 +1608,7 @@ fn identity_fold_unique_impure_clone_drops_source() {
         naga::Expression::Literal(naga::Literal::U32(0)),
         Default::default(),
     );
-    // `FunctionArgument(0)` stands in for a pointer: the fold observes
-    // shapes, not types.
+    // `FunctionArgument(0)` stands in for a pointer: the fold reads shapes, not types.
     let ptr = arena.append(naga::Expression::FunctionArgument(0), Default::default());
     let load = arena.append(naga::Expression::Load { pointer: ptr }, Default::default());
     let add = arena.append(
@@ -1853,7 +1620,6 @@ fn identity_fold_unique_impure_clone_drops_source() {
         Default::default(),
     );
 
-    // No Function to walk, so count refs inline.
     let mut refcounts = vec![0u32; arena.len()];
     for (_, expr) in arena.iter() {
         crate::ir::visit::visit_expression_children(expr, |child| {
@@ -1894,9 +1660,6 @@ fn identity_fold_unique_impure_clone_drops_source() {
     );
 }
 
-/// A uniquely-owned impure operand in a different `Emit` range than the
-/// folding Binary must not be relocated: a statement (a hazardous write) sits
-/// between them, so cloning the Load would move the read past the write.
 /// Models `let a = data[0]; data[0] = ...; data[1] = 0u + a;`.
 #[test]
 fn identity_fold_unique_impure_cross_emit_range_blocked() {
@@ -1953,9 +1716,7 @@ fn identity_fold_unique_impure_cross_emit_range_blocked() {
     );
 }
 
-/// The involution arm of the store-aware guard: `-(-x)` with the inner Load
-/// in another `Emit` range.  Models
-/// `let a = data[0]; data[0] = ...; data[1] = -(-a);`.
+/// Models `let a = data[0]; data[0] = ...; data[1] = -(-a);`.
 #[test]
 fn involution_fold_unique_impure_cross_emit_range_blocked() {
     let mut arena = naga::Arena::new();
@@ -2018,8 +1779,6 @@ fn involution_fold_unique_impure_cross_emit_range_blocked() {
     );
 }
 
-/// A multi-referenced impure operand stays alive after the rewrite, so
-/// cloning would emit a second observable Load.
 #[test]
 fn identity_fold_multi_ref_impure_blocked() {
     let mut arena = naga::Arena::new();
@@ -2107,8 +1866,7 @@ fn identity_fold_constant_added_to_folded() {
         Default::default(),
     );
 
-    // Cached: the Constant folds to a literal first, then `1 * 41.0`
-    // identity-folds.
+    // Cached, the Constant folds to `41.0` first.
     let mut const_literals = HandleMap::default();
     const_literals.insert(constant_handle, naga::Literal::F32(41.0));
     let (folded, _) = fold_local(
@@ -2121,8 +1879,7 @@ fn identity_fold_constant_added_to_folded() {
     assert!(folded.contains(mul), "result should be in folded set");
     assert_f32_literal(&arena, mul, 41.0);
 
-    // Uncached: the Constant stays and identity makes `mul` a non-emittable
-    // Constant.
+    // Uncached, the identity leaves `mul` the non-emittable Constant.
     let mut arena2 = naga::Arena::new();
     let one2 = arena2.append(
         naga::Expression::Literal(naga::Literal::F32(1.0)),
@@ -2165,7 +1922,6 @@ fn identity_fold_constant_added_to_folded() {
 #[test]
 fn absorbing_mul_zero_left() {
     let a = make_identity_arena();
-    // Integer `0 * param -> 0` (no signed zero / NaN: always absorbs).
     assert_eq!(
         check_absorbing_operand(
             naga::BinaryOperator::Multiply,
@@ -2191,9 +1947,6 @@ fn absorbing_mul_zero_right() {
     );
 }
 
-/// `x * 0.0` carries the product's IEEE sign (NaN for non-finite `x`), which
-/// cloning the matched zero cannot reproduce; only the sign-aware
-/// `eval_binary` may fold the both-literal case.
 #[test]
 fn absorbing_mul_float_zero_declined() {
     let a = make_identity_arena();
@@ -2409,7 +2162,6 @@ fn identity_logical_or_false() {
 #[test]
 fn identity_and_all_ones_i32() {
     let mut arena = naga::Arena::new();
-    // i32 -1 is all ones.
     let all_ones = arena.append(
         naga::Expression::Literal(naga::Literal::I32(-1)),
         Default::default(),
@@ -2684,10 +2436,6 @@ fn select_different_arms_not_simplified() {
 
 #[test]
 fn absorbing_fold_mul_zero_param_not_rewritten() {
-    // Rewriting `param * 0.0` to the scalar `0.0` is invalid IR whenever
-    // `param` is a vector or matrix; the simplify-loop absorbing rewrite fires
-    // only when both operands are scalar Literals, and a FunctionArgument has
-    // unknown type.
     let mut arena = naga::Arena::new();
     let zero = arena.append(
         naga::Expression::Literal(naga::Literal::F32(0.0)),
@@ -2760,9 +2508,6 @@ fn absorbing_fold_and_zero_u32_param_not_rewritten() {
 
 #[test]
 fn absorbing_fold_mul_zero_both_literal_produces_literal() {
-    // Both operands scalar Literals is the one type-safe absorbing case;
-    // `resolve_const_value` usually folds it first, so this exercises the
-    // safety net.
     let mut arena = naga::Arena::new();
     let zero = arena.append(
         naga::Expression::Literal(naga::Literal::F32(0.0)),
@@ -2793,17 +2538,11 @@ fn absorbing_fold_mul_zero_both_literal_produces_literal() {
 
 #[test]
 fn absorbing_fold_logical_and_false_with_non_literal_rhs_rewritten() {
-    // `LogicalAnd`/`LogicalOr` are strictly scalar-bool, so absorbing is
-    // type-safe with a non-literal operand; dead_branch's re-sugar of
-    // `var tmp = false && (j < -8)` produces this shape, and without the fold
-    // the dead loop `for(;0<0&&j<0-8;){}` cannot collapse and the output
-    // grows.
     let mut arena = naga::Arena::new();
     let false_lit = arena.append(
         naga::Expression::Literal(naga::Literal::Bool(false)),
         Default::default(),
     );
-    // The FunctionArgument stands in for the non-literal `j < -8`.
     let rhs = arena.append(naga::Expression::FunctionArgument(0), Default::default());
     let and_ = arena.append(
         naga::Expression::Binary {
@@ -2869,9 +2608,7 @@ fn absorbing_fold_logical_or_true_with_non_literal_rhs_rewritten() {
     );
 }
 
-/// If the absorbing rewrite declines `false && (j < -8)`, the dead loop
-/// reaches the emitter as `loop { var a = false && A<-8; if !(a) { break; } }`
-/// and the output grows.
+/// Without the `false && x` absorb, the dead loop reaches the emitter and the output grows.
 #[test]
 fn e2e_dead_for_loop_with_short_circuit_condition_does_not_grow() {
     let source = "@compute @workgroup_size(1) fn d(){var j:i32;for(;0<0&&j<0-8;){}}\n";
@@ -2887,7 +2624,7 @@ fn e2e_dead_for_loop_with_short_circuit_condition_does_not_grow() {
     );
 }
 
-// MARK: Vector constant folding tests
+// MARK: Vector constant folding
 
 fn make_vec_type(
     types: &mut naga::UniqueArena<naga::Type>,
@@ -3046,7 +2783,6 @@ fn vector_negate_folds() {
         naga::Expression::Literal(naga::Literal::F32(3.5)),
         Default::default(),
     );
-    // Result literals pre-placed for materialization.
     let _rn1 = arena.append(
         naga::Expression::Literal(naga::Literal::F32(-1.0)),
         Default::default(),
@@ -3204,7 +2940,6 @@ fn vector_scalar_broadcast_mul() {
         naga::Expression::Literal(naga::Literal::F32(4.0)),
         Default::default(),
     );
-    // Result literals pre-placed for materialization.
     let _r1 = arena.append(
         naga::Expression::Literal(naga::Literal::F32(20.0)),
         Default::default(),
@@ -3249,8 +2984,6 @@ fn vector_scalar_broadcast_mul() {
 
 #[test]
 fn vector_zero_value_stays_non_emittable() {
-    // ZeroValue is non-emittable; replacing it with an emittable Compose is
-    // invalid IR.
     let mut types = naga::UniqueArena::new();
     let vec3f_ty = make_vec_type(&mut types, naga::VectorSize::Tri, naga::Scalar::F32);
 
@@ -3334,7 +3067,6 @@ fn vector_splat_binary_scalar_add() {
         naga::Expression::Literal(naga::Literal::F32(3.0)),
         Default::default(),
     );
-    // Result literal pre-placed for materialization.
     let _five = arena.append(
         naga::Expression::Literal(naga::Literal::F32(5.0)),
         Default::default(),
@@ -3403,7 +3135,6 @@ fn vector_nested_chain_folds() {
         naga::Expression::Literal(naga::Literal::F32(30.0)),
         Default::default(),
     );
-    // Result literals pre-placed for materialization.
     let _c9 = arena.append(
         naga::Expression::Literal(naga::Literal::F32(9.0)),
         Default::default(),
@@ -3479,7 +3210,6 @@ fn vector_integer_types_fold() {
         naga::Expression::Literal(naga::Literal::I32(7)),
         Default::default(),
     );
-    // Result literals pre-placed for materialization.
     let _r1 = arena.append(
         naga::Expression::Literal(naga::Literal::I32(13)),
         Default::default(),
@@ -3537,7 +3267,7 @@ fn vector_integer_types_fold() {
 
 #[test]
 fn vector_no_matching_literal_skips_materialization() {
-    // Materialization needs the result literals to precede the target.
+    // No `101.0` / `202.0` literal precedes the target to materialise from.
     let mut types = naga::UniqueArena::new();
     let vec2f_ty = make_vec_type(&mut types, naga::VectorSize::Bi, naga::Scalar::F32);
 
@@ -3558,7 +3288,6 @@ fn vector_no_matching_literal_skips_materialization() {
         naga::Expression::Literal(naga::Literal::F32(200.0)),
         Default::default(),
     );
-    // No 101.0 / 202.0 literals on purpose.
 
     let va = arena.append(
         naga::Expression::Compose {
@@ -3668,7 +3397,6 @@ fn vector_relational_op_produces_bool_vector() {
         naga::Expression::Literal(naga::Literal::F32(2.0)),
         Default::default(),
     );
-    // Result literals pre-placed for materialization.
     let _t = arena.append(
         naga::Expression::Literal(naga::Literal::Bool(true)),
         Default::default(),
@@ -3784,6 +3512,64 @@ fn vector_select_constant_true() {
 }
 
 #[test]
+fn vector_select_picks_each_lane() {
+    let mut types = naga::UniqueArena::new();
+    let vec2f_ty = make_vec_type(&mut types, naga::VectorSize::Bi, naga::Scalar::F32);
+    let vec2b_ty = make_vec_type(&mut types, naga::VectorSize::Bi, naga::Scalar::BOOL);
+
+    let mut arena = naga::Arena::new();
+    let mut lit = |l| arena.append(naga::Expression::Literal(l), Default::default());
+    let (c1, c2, c9, c8) = (
+        lit(naga::Literal::F32(1.0)),
+        lit(naga::Literal::F32(2.0)),
+        lit(naga::Literal::F32(9.0)),
+        lit(naga::Literal::F32(8.0)),
+    );
+    let (t, f) = (
+        lit(naga::Literal::Bool(true)),
+        lit(naga::Literal::Bool(false)),
+    );
+    let accept = arena.append(
+        naga::Expression::Compose {
+            ty: vec2f_ty,
+            components: vec![c1, c2],
+        },
+        Default::default(),
+    );
+    let reject = arena.append(
+        naga::Expression::Compose {
+            ty: vec2f_ty,
+            components: vec![c9, c8],
+        },
+        Default::default(),
+    );
+    let cond = arena.append(
+        naga::Expression::Compose {
+            ty: vec2b_ty,
+            components: vec![t, f],
+        },
+        Default::default(),
+    );
+    let sel = arena.append(
+        naga::Expression::Select {
+            condition: cond,
+            accept,
+            reject,
+        },
+        Default::default(),
+    );
+
+    let (_, _) = fold_local(
+        &mut arena,
+        &[],
+        &Default::default(),
+        &types,
+        &build_vector_type_cache(&types),
+    );
+    assert_compose_of_f32(&arena, sel, &[1.0, 8.0]);
+}
+
+#[test]
 fn scalar_zero_value_resolves() {
     let mut types = naga::UniqueArena::new();
     let f32_ty = types.insert(
@@ -3846,8 +3632,6 @@ fn math_abs_u32_identity() {
 
 #[test]
 fn math_abs_i32_min_not_folded() {
-    // abs(i32::MIN) has no positive representation; naga would raise an
-    // execution error.
     assert_eq!(
         eval_math_scalar(
             naga::MathFunction::Abs,
@@ -4075,8 +3859,6 @@ fn math_sqrt_f32() {
 
 #[test]
 fn math_fract_huge_value_does_not_emit_non_finite() {
-    // `v - v.floor()` near the float range boundary can produce NaN/Inf; the
-    // `finite_*` guard must refuse so the literal stays representable.
     for v in [f32::MAX, f32::MIN, -f32::MAX, 1.0e38_f32] {
         let result = eval_math_scalar(naga::MathFunction::Fract, naga::Literal::F32(v), None, None);
         match result {
@@ -4434,21 +4216,7 @@ fn math_unsupported_returns_none() {
 }
 
 #[test]
-fn math_abstract_float_sqrt() {
-    assert_eq!(
-        eval_math_scalar(
-            naga::MathFunction::Sqrt,
-            naga::Literal::AbstractFloat(9.0),
-            None,
-            None
-        ),
-        Some(naga::Literal::AbstractFloat(3.0))
-    );
-}
-
-#[test]
 fn math_pow_negative_base_not_folded() {
-    // WGSL precondition `e1 >= 0.0`: a negative base is undefined.
     assert_eq!(
         eval_math_scalar(
             naga::MathFunction::Pow,
@@ -5029,9 +4797,6 @@ fn main() -> @location(0) vec4f {
     );
 }
 
-/// Rewriting `vec3<f32> * 0.0` to the scalar `0.0` corrupts every downstream
-/// use and rolls the pipeline back each sweep; with the both-scalar-Literal
-/// gate the Binary is left alone or later folded to a typed vec3 zero.
 #[test]
 fn e2e_vec_times_scalar_zero_stays_valid() {
     let source = r#"
@@ -5047,7 +4812,6 @@ fn main(@location(0) v: vec3<f32>) -> @location(0) vec4<f32> {
 
 #[test]
 fn e2e_vec_and_zero_stays_valid() {
-    // Integer shader I/O must carry `@interpolate(flat)`.
     let source = r#"
 @fragment
 fn main(@location(0) @interpolate(flat) v: vec4<u32>) -> @location(0) @interpolate(flat) vec4<u32> {
@@ -5072,9 +4836,6 @@ fn main(@location(0) v: vec3<f32>) -> @location(0) vec4<f32> {
     crate::io::validate_wgsl_text(&out.source).expect("output must reparse");
 }
 
-/// The simplify loop must not rewrite `vec * 0.0` to a scalar literal: the
-/// gate requires both operands to be scalar `Literal`s, which a
-/// `FunctionArgument` fails.
 #[test]
 fn simplify_vec_times_zero_does_not_rewrite_to_scalar() {
     let mut arena = naga::Arena::new();
@@ -5082,7 +4843,6 @@ fn simplify_vec_times_zero_does_not_rewrite_to_scalar() {
         naga::Expression::Literal(naga::Literal::F32(0.0)),
         Default::default(),
     );
-    // `fold_local_expressions` has no type info for the argument.
     let vec_param = arena.append(naga::Expression::FunctionArgument(0), Default::default());
     let mul = arena.append(
         naga::Expression::Binary {
@@ -5114,8 +4874,6 @@ fn simplify_vec_times_zero_does_not_rewrite_to_scalar() {
 
 #[test]
 fn literal_cache_smallest_handle_wins() {
-    // The smallest index wins so `materialize_vector`'s topological-order
-    // check succeeds more often.
     let mut arena: naga::Arena<naga::Expression> = naga::Arena::new();
     let h_early = arena.append(
         naga::Expression::Literal(naga::Literal::F32(1.0)),
@@ -5207,7 +4965,6 @@ fn materialize_vector_rejects_component_at_or_after_target() {
         Default::default(),
     );
     let mut arena: naga::Arena<naga::Expression> = naga::Arena::new();
-    // The target precedes the literal.
     let target = arena.append(naga::Expression::FunctionArgument(0), Default::default());
     arena.append(
         naga::Expression::Literal(naga::Literal::F32(1.0)),
@@ -5230,11 +4987,8 @@ fn materialize_vector_rejects_component_at_or_after_target() {
     );
 }
 
-// MARK: Clone-purity gate regressions
+// MARK: Clone purity
 
-/// Folding `select(load, load, cond)` to `load` clones the `Load` into a
-/// second arena slot whose own `Emit` re-executes the read: a second
-/// observable load that can differ under concurrent writes.
 #[test]
 fn select_collapse_skips_impure_load() {
     let src = r#"
@@ -5273,8 +5027,6 @@ fn helper(c: bool) -> u32 {
     );
 }
 
-/// `-(- Load)` would clone the inner Load into the outer slot, doubling the
-/// read; pure operands (Literal, Constant, Splat of a literal) still fold.
 #[test]
 fn involution_skips_impure_load() {
     let src = r#"
@@ -5319,8 +5071,6 @@ fn helper() -> i32 {
     );
 }
 
-/// The identity rewrite clones the non-literal operand into the Binary's
-/// slot; a `Load` there doubles the read.
 #[test]
 fn identity_skips_impure_load() {
     let src = r#"
@@ -5357,10 +5107,6 @@ fn helper() -> i32 {
     );
 }
 
-/// Caching an `AbstractInt`/`AbstractFloat` constant lets the fold loop emit
-/// a function-arena `Literal(AbstractInt)` naga's validator rejects, rolling
-/// the pass back every sweep; only hand-built IR reaches this since the
-/// frontend concretises constants.
 #[test]
 fn build_constant_literal_cache_skips_abstract_literals() {
     let mut module = naga::Module::default();
@@ -5420,12 +5166,6 @@ fn build_constant_literal_cache_skips_abstract_literals() {
     );
 }
 
-/// `constant_literals` reads literals straight out of the arena,
-/// which is complete only because `fold_global_expressions` ran first and
-/// collapsed initializer chains.  naga's frontend concretises every constant,
-/// so only hand-built IR (via `run_module`) or a pass that rewrites
-/// `global_expressions` reaches an unfolded chain - and reordering the two
-/// would silently stop inlining those constants.
 #[test]
 fn build_constant_literal_cache_needs_global_folding_first() {
     let mut module = naga::Module::default();
@@ -5485,10 +5225,6 @@ fn build_constant_literal_cache_needs_global_folding_first() {
     assert_eq!(folded.get(c), Some(&naga::Literal::I32(8)));
 }
 
-/// naga materialises a dynamically-indexed function-scope `const` array as a
-/// full composite at the use site and load_dedup forwards the index literal;
-/// without this fold the emitter ships the whole array inline and only the
-/// next round collapses it (idempotence gap).
 #[test]
 fn access_with_const_index_into_array_compose_folds_to_element() {
     let mut types = naga::UniqueArena::new();
@@ -5579,20 +5315,15 @@ fn access_with_const_index_into_array_compose_folds_to_element() {
     );
 }
 
-/// Float `%` folds only while `trunc(a/b)` is exactly representable in the
-/// operand type: WGSL lowers `a % b` to `a - b*trunc(a/b)` in that precision,
-/// so past the 2^24 (f32) / 2^53 (f64) quotient the runtime value diverges
-/// from exact fmod.
 #[test]
 fn float_modulo_beyond_trunc_precision_declines() {
     use naga::BinaryOperator as B;
     use naga::Literal as L;
-    // Control: small quotient folds exactly.
     assert_eq!(
         eval_binary(B::Modulo, L::F32(7.5), L::F32(2.0)),
         Some(L::F32(1.5))
     );
-    // Quotient 2^25 >= 2^24: trunc(a/b) is not exactly representable.
+    // Quotient 2^25, past the 2^24 cap: declines.
     assert_eq!(
         eval_binary(B::Modulo, L::F32(67_108_864.0), L::F32(2.0)),
         None
@@ -5608,11 +5339,6 @@ fn float_modulo_beyond_trunc_precision_declines() {
     );
 }
 
-/// Below the `|a/b| < 2^24` cap the exact fmod can still differ from the
-/// hardware's `a - b*trunc(a/b)` by a full divisor when the rounded quotient
-/// crosses an integer: `33554432f % 3f` is fmod 2.0 but 0.0 on every
-/// round-to-nearest device (`f32(a/b)` rounds 11184810.67 to 11184811).  The
-/// stepwise-agreement guard declines it; agreeing cases still fold.
 #[test]
 fn float_modulo_boundary_crossing_within_cap_declines() {
     use naga::BinaryOperator as B;
@@ -5622,23 +5348,16 @@ fn float_modulo_boundary_crossing_within_cap_declines() {
         eval_binary(B::Modulo, L::F32(33_554_432.0), L::F32(3.0)),
         None
     );
-    // Exact multiple within the cap: stepwise agrees, still folds.
     assert_eq!(
         eval_binary(B::Modulo, L::F32(30.0), L::F32(3.0)),
         Some(L::F32(0.0))
     );
-    // Non-boundary quotient: stepwise agrees, still folds.
     assert_eq!(
         eval_binary(B::Modulo, L::F32(7.0), L::F32(2.0)),
         Some(L::F32(1.0))
     );
 }
 
-/// Folding a divisor to a literal zero manufactures IR naga's validator
-/// rejects, and the driver's rollback then discards every OTHER fold the
-/// same run made - permanently, since the pass is deterministic and re-runs
-/// to the same failure.  The guard declines that one fold, so the rest of
-/// the module still folds.
 #[test]
 fn a_foldable_zero_divisor_does_not_cost_the_whole_fold() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<i32>;\n\
@@ -5661,13 +5380,7 @@ fn a_foldable_zero_divisor_does_not_cost_the_whole_fold() {
     );
 }
 
-/// End to end for the index slot: every shape a pass could turn into a
-/// const-expression index past the end - a spliced argument, a forwarded
-/// store, a folded sum - must ship through the IR pipeline with no rollback
-/// and no fallback, and the text must re-parse: naga's IR validator passes
-/// a spliced `a[4 + 1]` ([`index_is_static_error`]) and the driver's slot
-/// check ([`module_static_error_slot`]) would roll the whole pass back
-/// every sweep.
+/// A spliced argument, a forwarded store and a folded sum each make an index past the end.
 #[test]
 fn a_manufactured_index_out_of_bounds_costs_neither_a_rollback_nor_the_module() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n\
@@ -5700,13 +5413,8 @@ fn a_manufactured_index_out_of_bounds_costs_neither_a_rollback_nor_the_module() 
     naga::front::wgsl::parse_str(&output.source).expect("the output must re-parse");
 }
 
-/// The crossing rule of [`clone_over`] end to end: `select(x, x, c) -> x`
-/// and `c && false -> false` make a runtime index or shift amount a
-/// const-expression the text evaluates, `4 + 1` past the base and `31 + 1`
-/// past the width, and declining the site keeps the whole run from rolling
-/// back every sweep.  The untyped sign-sensitive seed on `/` and `%`
-/// already puts a divisor under the rule, so the index and the shift are
-/// the slots only [`STATIC_ERROR_SLOT_ROLES`] brings under it.
+/// A divisor comes under the crossing rule through the untyped sign-sensitive seed; the index
+/// and the shift amount only through [`STATIC_ERROR_SLOT_ROLES`].
 #[test]
 fn narrowing_inside_an_index_or_shift_slot_is_a_crossing() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n\
@@ -5739,9 +5447,6 @@ fn narrowing_inside_an_index_or_shift_slot_is_a_crossing() {
     naga::front::wgsl::parse_str(&output.source).expect("the output must re-parse");
 }
 
-/// The static-error slot decline for a shift amount: `x << (n + n)` with
-/// `n` forwarded to 20 is a shift past the bit width, which naga rejects
-/// like a zero divisor.
 #[test]
 fn a_foldable_out_of_range_shift_amount_does_not_roll_back() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: i32;\n\
@@ -5759,10 +5464,6 @@ fn a_foldable_out_of_range_shift_amount_does_not_roll_back() {
     );
 }
 
-/// The guard must cover every arm that narrows an expression to one of its
-/// operands, not just the literal fold: `select(z, z, c)` with both branches
-/// the same handle clones that operand over the `Select`, which put a literal
-/// zero straight into the divisor slot the fold had just declined.
 #[test]
 fn narrowing_a_select_does_not_reopen_the_zero_divisor() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<i32>;\n\
@@ -5781,12 +5482,7 @@ fn narrowing_a_select_does_not_reopen_the_zero_divisor() {
     );
 }
 
-/// naga lowers `a && b` through a local whose stores `dead_branch` then
-/// deletes as redundant, so the join survives only if a never-written local
-/// reads as its zero init.  Not merely a size bug: on the GPU
-/// `-select(-0.0, 2.0, d)` shipped `-0.0` where the input's const-expression
-/// gave `+0.0`, the sign of zero being lost once a const-expression is
-/// demoted to a runtime one under fast math.
+/// At run time `-select(-0.0, 2.0, d)` can give `-0.0` on the GPU; the const-expression is `+0.0`.
 #[test]
 fn a_never_written_local_reads_as_its_zero_initialiser() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n\
@@ -5806,10 +5502,6 @@ fn a_never_written_local_reads_as_its_zero_initialiser() {
     );
 }
 
-/// A never-written vector local reads as its zero even when no lane literal
-/// sits earlier in the arena to build a `Compose` from: the read becomes a
-/// `ZeroValue`, so the fold does not depend on what earlier passes left
-/// behind (the deleted initializer's lanes used to be what it borrowed).
 #[test]
 fn a_never_written_vector_local_reads_as_zero_without_a_lane_literal() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: vec2u;\n\
@@ -5840,9 +5532,6 @@ fn a_never_written_vector_local_reads_as_zero_without_a_lane_literal() {
     crate::io::validate_module(&module).expect("valid after the fold");
 }
 
-/// Neither write is a whole-variable `Store`, which is why the census
-/// demands that every reference to the local BE one of its loads; relaxing
-/// that ships `out[0] = 0` for both.
 #[test]
 fn a_local_written_through_a_pointer_does_not_read_as_zero() {
     for body in [
@@ -5868,8 +5557,6 @@ fn a_local_written_through_a_pointer_does_not_read_as_zero() {
     }
 }
 
-/// A read before the only store is the zero init, a read after it is the
-/// stored value; one `=0` is the former, two would be the miscompile.
 #[test]
 fn folding_a_pre_store_read_leaves_the_post_store_read_alone() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n\
@@ -5885,10 +5572,6 @@ fn folding_a_pre_store_read_leaves_the_post_store_read_alone() {
     );
 }
 
-/// The fold only pays if the evaluator can finish the const-expression it
-/// creates.  `u32(false)` is one naga's frontend would have folded and this
-/// one would not, so it was extracted to a `const` and each use paid more
-/// than the variable it replaced, growing the output.
 #[test]
 fn folding_a_bool_local_does_not_grow_its_casts() {
     let uses = (0..6)
@@ -5907,11 +5590,6 @@ fn folding_a_bool_local_does_not_grow_its_casts() {
     );
 }
 
-/// The fold is where const-ness ENTERS an expression, so the guard has to
-/// cover the whole failable slot, not the operand the literal lands in:
-/// `5u / u32(b)` is legal until `b` folds to `false`, and the error lands on
-/// the cast.  Missing it cost the whole module - emit fails and the run
-/// ships the lexically compacted INPUT.
 #[test]
 fn folding_a_local_under_a_failable_operator_does_not_lose_the_module() {
     for body in [
@@ -5936,7 +5614,6 @@ fn folding_a_local_under_a_failable_operator_does_not_lose_the_module() {
             "the slot must stay a runtime read: {body} -> {:?}",
             output.report.bailout
         );
-        // The rest of the module still folds, which is what a bailout costs.
         assert!(
             output.source.contains("=5;"),
             "unrelated folding must survive: {body} -> {}",
@@ -5945,8 +5622,6 @@ fn folding_a_local_under_a_failable_operator_does_not_lose_the_module() {
     }
 }
 
-/// The guard is about const-ness reaching the slot, not about refusing every
-/// fold under one: a divisor that stays safe keeps folding.
 #[test]
 fn a_safe_divisor_still_folds_through_the_guard() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n\
@@ -5960,10 +5635,6 @@ fn a_safe_divisor_still_folds_through_the_guard() {
     );
 }
 
-/// The zero vector has one spelling.  A `Compose` of zero literals and a
-/// `Splat` of one both normalise to `ZeroValue`, which is what `vec2f()`
-/// re-parses as - so the first pass reaches the text's own fixed point -
-/// and const_hoist keys every zero of a type alike.
 #[test]
 fn spelled_zero_vectors_normalise_to_zero_values() {
     for spelling in ["vec2f(0.0, 0.0)", "vec2f(0.0)"] {
@@ -5993,8 +5664,6 @@ fn spelled_zero_vectors_normalise_to_zero_values() {
     }
 }
 
-/// `-0.0` is not zero: a lane carrying the sign keeps the `Compose`, the
-/// only spelling that carries it.
 #[test]
 fn a_negative_zero_lane_keeps_its_compose() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: vec2f;\n\
@@ -6016,9 +5685,6 @@ fn a_negative_zero_lane_keeps_its_compose() {
     );
 }
 
-/// A module constant declared as a zero splat becomes the `ZeroValue`
-/// const_hoist keys its sites by, so a `const` the source or a previous
-/// minification declared anchors them instead of a twin being minted.
 #[test]
 fn a_global_zero_constant_init_normalises_to_a_zero_value() {
     let src = "const B = vec2f(0.0);\n\
@@ -6040,4 +5706,165 @@ fn a_global_zero_constant_init_normalises_to_a_zero_value() {
         module.global_expressions
     );
     crate::io::validate_module(&module).expect("valid after the fold");
+}
+
+#[test]
+fn dot_sums_products_from_the_first() {
+    use naga::Literal as L;
+    let v = |a: f32, b: f32| ConstValue::Vector {
+        components: vec![L::F32(a), L::F32(b)],
+        size: naga::VectorSize::Bi,
+        scalar: naga::Scalar::F32,
+    };
+    let dot = |a, b| eval_const_math(naga::MathFunction::Dot, a, Some(b), None);
+    match dot(v(0.0, -0.0), v(-0.5, 3.0)) {
+        Some(ConstValue::Scalar(L::F32(r))) => assert!(r == 0.0 && r.is_sign_negative()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        dot(v(2.0, 1.0), v(1.0, 0.0)),
+        Some(ConstValue::Scalar(L::F32(2.0)))
+    );
+}
+
+/// `static_error_roles` lists its sign-sensitive operators by hand, so they must match
+/// `is_sign_sensitive_op`.
+#[test]
+fn sign_sensitive_seeds_follow_the_expression_class() {
+    use naga::{BinaryOperator as B, Expression as E, MathFunction as M, UnaryOperator as U};
+    let mut arena = naga::Arena::new();
+    let (a, b) = (
+        arena.append(E::Literal(naga::Literal::F32(0.0)), Default::default()),
+        arena.append(E::Literal(naga::Literal::F32(1.0)), Default::default()),
+    );
+    let binary = [
+        B::Add,
+        B::Subtract,
+        B::Multiply,
+        B::Divide,
+        B::Modulo,
+        B::Equal,
+        B::NotEqual,
+        B::Less,
+        B::LessEqual,
+        B::Greater,
+        B::GreaterEqual,
+        B::And,
+        B::ExclusiveOr,
+        B::InclusiveOr,
+        B::LogicalAnd,
+        B::LogicalOr,
+        B::ShiftLeft,
+        B::ShiftRight,
+    ];
+    let math = [
+        M::Abs,
+        M::Min,
+        M::Max,
+        M::Clamp,
+        M::Saturate,
+        M::Cos,
+        M::Cosh,
+        M::Sin,
+        M::Sinh,
+        M::Tan,
+        M::Tanh,
+        M::Acos,
+        M::Asin,
+        M::Atan,
+        M::Atan2,
+        M::Asinh,
+        M::Acosh,
+        M::Atanh,
+        M::Radians,
+        M::Degrees,
+        M::Ceil,
+        M::Floor,
+        M::Round,
+        M::Fract,
+        M::Trunc,
+        M::Modf,
+        M::Frexp,
+        M::Ldexp,
+        M::Exp,
+        M::Exp2,
+        M::Log,
+        M::Log2,
+        M::Pow,
+        M::Dot,
+        M::Dot4I8Packed,
+        M::Dot4U8Packed,
+        M::Outer,
+        M::Cross,
+        M::Distance,
+        M::Length,
+        M::Normalize,
+        M::FaceForward,
+        M::Reflect,
+        M::Refract,
+        M::Sign,
+        M::Fma,
+        M::Mix,
+        M::Step,
+        M::SmoothStep,
+        M::Sqrt,
+        M::InverseSqrt,
+        M::Inverse,
+        M::Transpose,
+        M::Determinant,
+        M::QuantizeToF16,
+        M::CountTrailingZeros,
+        M::CountLeadingZeros,
+        M::CountOneBits,
+        M::ReverseBits,
+        M::ExtractBits,
+        M::InsertBits,
+        M::FirstTrailingBit,
+        M::FirstLeadingBit,
+        M::Pack4x8snorm,
+        M::Pack4x8unorm,
+        M::Pack2x16snorm,
+        M::Pack2x16unorm,
+        M::Pack2x16float,
+        M::Pack4xI8,
+        M::Pack4xU8,
+        M::Pack4xI8Clamp,
+        M::Pack4xU8Clamp,
+        M::Unpack4x8snorm,
+        M::Unpack4x8unorm,
+        M::Unpack2x16snorm,
+        M::Unpack2x16unorm,
+        M::Unpack2x16float,
+        M::Unpack4xI8,
+        M::Unpack4xU8,
+    ];
+    let nodes = (binary
+        .map(|op| E::Binary {
+            op,
+            left: a,
+            right: b,
+        })
+        .into_iter())
+    .chain([U::Negate, U::LogicalNot, U::BitwiseNot].map(|op| E::Unary { op, expr: a }))
+    .chain(math.map(|fun| E::Math {
+        fun,
+        arg: a,
+        arg1: Some(b),
+        arg2: None,
+        arg3: None,
+    }));
+    for expr in nodes {
+        let sensitive = crate::passes::expr_util::is_sign_sensitive_op(&expr);
+        let mut operands = Vec::new();
+        crate::ir::visit::visit_expression_children(&expr, |c| operands.push(c));
+        let mut arena = arena.clone();
+        arena.append(expr.clone(), Default::default());
+        let roles = static_error_roles(&arena, &[]);
+        for c in operands {
+            let seeded = roles
+                .get(c.index())
+                .is_some_and(|r| r.has(ROLE_IN_SIGN_SENSITIVE_SLOT));
+            assert_eq!(seeded, sensitive, "{expr:?}");
+        }
+    }
 }

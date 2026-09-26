@@ -39,9 +39,6 @@ fn is_handle_in_any_emit(block: &naga::Block, target: naga::Handle<naga::Express
 
 #[test]
 fn nested_load_keeps_backing_store_alive() {
-    // The liveness scan must count a depth>=2 nested load (`e.a.x`) that
-    // `get_pointer_key` cannot forward, or `e` is marked dead, `e = s`
-    // removed, and the load reads the zero-default.
     let source = r#"
 struct Inner { x: f32, y: f32 }
 struct Outer { a: Inner, b: f32 }
@@ -115,7 +112,6 @@ fn fs_main() -> @location(0) vec4f {
 
 #[test]
 fn forwards_multi_store_variable_in_straight_line() {
-    // Each store seeds the cache.
     let source = r#"
 fn test_fn(x: f32) -> f32 {
     var a: f32;
@@ -257,7 +253,6 @@ fn fs_main() -> @location(0) vec4f {
 "#;
 
     let (_, module) = run_pass(source);
-    // Only validity is asserted.
     let _ = crate::io::validate_module(&module).expect("module should remain valid");
 }
 
@@ -284,7 +279,6 @@ fn fs_main() -> @location(0) vec4f {
 "#;
 
     let (_, module) = run_pass(source);
-    // Only validity is asserted.
     let _ = crate::io::validate_module(&module).expect("module should remain valid");
 }
 
@@ -323,7 +317,6 @@ fn fs_main() -> @location(0) vec4f {
 
 #[test]
 fn dynamic_index_store_invalidates_cache() {
-    // Whole-variable loads so `count_loads_from_local` sees them.
     let source = r#"
 fn test_fn(idx: i32) -> vec3<f32> {
     var v: vec3<f32>;
@@ -344,8 +337,6 @@ fn fs_main() -> @location(0) vec4f {
     let (_, module) = run_pass(source);
     let _ = crate::io::validate_module(&module).expect("module should remain valid");
 
-    // `a`'s forward is undone (`v` stays live via `b` and the Compose is
-    // complex); `b` is never forwarded.
     let test_fn = module
         .functions
         .iter()
@@ -447,8 +438,6 @@ fn trace_ray_payload_invalidates_cache_and_marks_escaped() {
         naga::Span::UNDEFINED,
     );
 
-    // Store; Emit(load1); TraceRay(payload=&payload_var); Emit(load2): the
-    // TraceRay may write the payload, so load2 must not dedup to load1.
     let mut body = naga::Block::new();
     body.push(
         naga::Statement::Store {
@@ -503,10 +492,6 @@ fn trace_ray_payload_invalidates_cache_and_marks_escaped() {
 
 #[test]
 fn cooperative_store_through_data_pointer_invalidates_cache() {
-    // Mirrors naga's lowering of `coopStore(matrix_value, &mat_var, stride)`:
-    // `target` is the matrix VALUE and `data.pointer` the destination, so the
-    // invalidation must key on `data.pointer`'s root (a CooperativeMatrix
-    // `target` can never resolve to a LocalVariable).
     let mut module = naga::Module::default();
 
     let f32_scalar = naga::Scalar::F32;
@@ -559,8 +544,6 @@ fn cooperative_store_through_data_pointer_invalidates_cache() {
         naga::Span::UNDEFINED,
     );
 
-    // Store(&mat_var, mat_in); Emit(load1); coopStore(mat_in, &mat_var, 16);
-    // Emit(load2): load2 must not dedup to load1.
     let mut body = naga::Block::new();
     body.push(
         naga::Statement::Store {
@@ -672,8 +655,6 @@ fn atomic_invalidates_cache_and_counts_as_store() {
         naga::Span::UNDEFINED,
     );
 
-    // Store; Emit(load1); Atomic(Add); Emit(load2): load2 must not dedup to
-    // load1.
     let mut body = naga::Block::new();
     body.push(
         naga::Statement::Store {
@@ -1063,8 +1044,7 @@ fn fs_main() -> @location(0) vec4f {
 
 #[test]
 fn dead_store_chain_eliminates_all_but_last() {
-    // vec3f + field access keep load-dedup from forwarding the whole-variable
-    // Store, so exactly one Store stays.
+    // Field loads never forward from a whole-variable store, so the last store stays live.
     let source = r#"
 fn test_fn(x: vec3f) -> f32 {
     var a: vec3f;
@@ -1106,8 +1086,6 @@ fn fs_main() -> @location(0) vec4f {
 
 #[test]
 fn undo_phase_reverts_complex_forwarding_for_non_dead_variable() {
-    // The partial store `v.x = 0` keeps `v` live via `b`, so the complex
-    // (Binary) forward of `a` must be undone.
     let source = r#"
 fn test_fn(x: vec3<f32>) -> f32 {
     var v: vec3<f32>;
@@ -1167,7 +1145,6 @@ fn fs_main() -> @location(0) vec4f {
         .map(|(_, f)| f)
         .expect("test_fn function should exist");
 
-    // v1 -> x is simple; v2 -> x+1 is kept because `a` ends up dead.
     let active_loads = count_loads_from_local(test_fn);
     assert_eq!(
         active_loads, 0,
@@ -1175,10 +1152,10 @@ fn fs_main() -> @location(0) vec4f {
     );
 }
 
+/// A constructor init forwards like any other: the folder then reads the lanes, and where a
+/// repeated constructor would print longer than a name the emitter binds it.
 #[test]
-fn compose_init_not_seeded_for_multi_load_variable() {
-    // A Compose init is not seeded, so loads dedup Load-to-Load instead of
-    // duplicating the constructor.
+fn compose_init_forwards_into_every_load() {
     let source = r#"
 fn test_fn() -> f32 {
     var v: vec3<f32> = vec3<f32>(1.0, 2.0, 3.0);
@@ -1194,37 +1171,25 @@ fn fs_main() -> @location(0) vec4f {
 "#;
 
     let (changed, module) = run_pass(source);
-    assert!(changed, "should deduplicate consecutive loads");
+    assert!(changed, "both loads forward to the init");
     let test_fn = module
         .functions
         .iter()
         .find(|(_, f)| f.name.as_deref() == Some("test_fn"))
         .map(|(_, f)| f)
         .expect("test_fn function should exist");
-
-    let active_loads = count_loads_from_local(test_fn);
-    assert_eq!(
-        active_loads, 1,
-        "Compose init should not be forwarded; Load-to-Load dedup keeps 1 active load, got {}",
-        active_loads
-    );
-
-    let v_handle = test_fn
-        .local_variables
-        .iter()
-        .find(|(_, v)| v.name.as_deref() == Some("v"))
-        .map(|(h, _)| h)
-        .expect("variable v should exist");
+    assert_eq!(count_loads_from_local(test_fn), 0);
     assert!(
-        test_fn.local_variables[v_handle].init.is_some(),
-        "variable v should retain its init (not marked dead)"
+        test_fn
+            .local_variables
+            .iter()
+            .all(|(_, v)| v.init.is_none()),
+        "a local every load forwarded past is dead"
     );
 }
 
 #[test]
 fn chain_resolution_flattens_load_chains_after_undo() {
-    // load1 -> expr is undone, so load2 -> load1 (Load-to-Load) must still
-    // resolve.
     let source = r#"
 fn test_fn(x: vec3<f32>) -> f32 {
     var a: vec3<f32>;
@@ -1262,7 +1227,7 @@ fn fs_main() -> @location(0) vec4f {
     );
 }
 
-// Dead init removal (Phase 1: zero inits, Phase 2: dead non-zero inits)
+// MARK: Dead-init removal
 
 fn local_has_init(function: &naga::Function, name: &str) -> bool {
     function
@@ -1323,8 +1288,6 @@ fn test_fn() -> bool {
 
 #[test]
 fn non_zero_init_preserved_when_loaded() {
-    // Compose inits are not seeded, so the first Load reads the init and
-    // keeps `v` alive.
     let source = r#"
 fn test_fn() -> f32 {
     var v: vec3<f32> = vec3<f32>(1.0, 2.0, 3.0);
@@ -1377,7 +1340,6 @@ fn test_fn() -> f32 {
 "#;
     let (_, module) = run_pass(source);
     let f = module.functions.iter().next().unwrap().1;
-    // Forwarding may eliminate `v`; if it survives, the init must stay.
     let v_init = f
         .local_variables
         .iter()
@@ -1391,12 +1353,8 @@ fn test_fn() -> f32 {
     }
 }
 
-// Phase 2: dead non-zero init removal
-
 #[test]
 fn dead_non_zero_scalar_init_removed() {
-    // After the load forwards to `x` its Emit is gone, so `find_dead_inits`
-    // sees `Store(a, x)` first.
     let source = r#"
 fn test_fn(x: f32) -> f32 {
     var a: f32 = 5.0;
@@ -1450,7 +1408,6 @@ fn test_fn(x: f32, c: bool) -> f32 {
 
 #[test]
 fn init_preserved_when_read_through_control_flow() {
-    // On the else path the init reaches `return a`.
     let source = r#"
 fn test_fn(x: f32, c: bool) -> f32 {
     var a: f32 = 5.0;
@@ -1476,7 +1433,6 @@ fn test_fn(x: f32, c: bool) -> f32 {
 
 #[test]
 fn dead_init_partial_store_prevents_removal() {
-    // A partial (field) store reads the old value, so the init is used.
     let source = r#"
 fn test_fn() -> f32 {
     var v: vec3<f32> = vec3<f32>(1.0, 2.0, 3.0);
@@ -1533,11 +1489,6 @@ fn assert_wgsl_round_trips(module: &naga::Module) {
 
 #[test]
 fn forward_ref_replacement_preserves_short_circuit_local() {
-    // naga lowers `a && b` to `if (a) { local = b; } else { local = false; }`
-    // and the re-sugar rebuilds it as a `Binary(LogicalAnd)` appended at the
-    // arena's end, so the store-forward `Load(local) -> Binary` is a forward
-    // reference the apply loop refuses; `local` must then not be marked dead
-    // or the Store goes while the Load persists.
     let source = r#"
 fn test_fn(a: f32, b: f32, c: f32) -> f32 {
     let hit = a > 0.0 && b > 0.0 && c > 0.0;
@@ -1597,7 +1548,6 @@ fn has_store_to(block: &naga::Block, ptr_h: naga::Handle<naga::Expression>) -> b
 
 #[test]
 fn forward_ref_chained_short_circuit_preserves_locals() {
-    // Each link of the chain carries a forward-reference Binary replacement.
     let source = r#"
 fn test_fn(a: f32, b: f32, c: f32, d: f32) -> f32 {
     let hit = a > 0.0 && b > 0.0 && c > 0.0 && d > 0.0;
@@ -1614,9 +1564,7 @@ fn fs_main() -> @location(0) vec4f {
     assert_wgsl_round_trips(&module);
 }
 
-// `remove_dead_stores_in_block` pending-store precision: a non-aliasing
-// statement (Barrier, Atomic on a global, ImageStore) must not save a dead
-// Store, and a Return/Kill terminator marks every pending Store dead.
+// MARK: Dead-store removal
 
 fn count_stores_to_local(
     function: &naga::Function,
@@ -1659,9 +1607,7 @@ fn local_handle_by_name(
 
 #[test]
 fn dead_store_removed_across_atomic_on_global() {
-    // The atomic targets a storage atomic that cannot alias `x`, so `x = 1`
-    // is dead; the trailing If keeps the load live so only the per-local
-    // invalidation can remove it.
+    // The trailing `if` keeps `x` read, so only dead-store removal can drop `x = 1`.
     let source = r#"
 @group(0) @binding(0) var<storage, read_write> g: atomic<i32>;
 fn f(c: bool) -> i32 {
@@ -1691,7 +1637,6 @@ fn f(c: bool) -> i32 {
 
 #[test]
 fn dead_store_removed_across_barrier() {
-    // Barriers reference no function-local pointers.
     let source = r#"
 fn f(c: bool) -> i32 {
     var x: i32;
@@ -1720,9 +1665,7 @@ fn f(c: bool) -> i32 {
 
 #[test]
 fn dead_trailing_store_removed_before_return_unit() {
-    // `remove_dead_stores_in_function` alone: the Return drains
-    // `pending_store`.  The full pass reaches the same result via
-    // `dead_store_ids`, so this pins the standalone semantic.
+    // `remove_dead_stores_in_function` alone; the full pass gets there through `dead_store_ids`.
     let source = r#"
 fn f() -> i32 {
     var x: i32;
@@ -1759,8 +1702,6 @@ fn f() -> i32 {
 
 #[test]
 fn dead_store_kept_across_call_with_pointer_arg() {
-    // The callee may read the pending Store through the `ptr<function>`
-    // argument, so per-arg invalidation must keep it.
     let source = r#"
 fn g(p: ptr<function, i32>) -> i32 {
     return *p;
@@ -1792,8 +1733,6 @@ fn f(c: bool) -> i32 {
 
 #[test]
 fn dead_store_removed_across_call_without_pointer_arg() {
-    // The call's pointer argument targets `y`, so `x = 1` is dead; the
-    // trailing If keeps dedup_loads from trimming `x = 2` / `x = 3`.
     let source = r#"
 fn g(p: ptr<function, i32>) -> i32 {
     return *p;
@@ -1824,12 +1763,8 @@ fn f(c: bool) -> i32 {
     );
 }
 
-// MARK: Block / If / Switch scope-leak regressions
-//
-// A value bound by an `Emit` inside a nested Block/If/Switch is read through
-// a variable after it; forwarding the post-block load to the in-block handle
-// is IR the validator rejects ("expression used outside its scope"), which
-// `run_pass`'s validation catches.
+// MARK: Block scope leaks
+// `run_pass` validates: a post-block load forwarded to an in-block handle is out of scope.
 
 #[test]
 fn block_scope_leak_regression_statement_block() {
@@ -1867,13 +1802,12 @@ fn f(c: bool, a: f32, b: f32, d: f32) -> vec3<f32> {
     let (_, _module) = run_pass(source);
 }
 
-// MARK: ExpressionScopeIndex regressions
+// MARK: ExpressionScopeIndex
+// The index reads handle identity only, so literals stand in for every expression.
 
 #[test]
 fn scope_index_assigns_monotonic_positions_in_emit_order() {
-    // Emit(e0, e1) at position 0, Store(p, v) at 1, Emit(e2) at 2.
     let mut arena: naga::Arena<naga::Expression> = naga::Arena::new();
-    // Placeholder literals: only handle identity matters.
     let p = arena.append(
         naga::Expression::Literal(naga::Literal::U32(0)),
         naga::Span::UNDEFINED,
@@ -1923,8 +1857,7 @@ fn scope_index_assigns_monotonic_positions_in_emit_order() {
 
 #[test]
 fn scope_index_recurses_into_control_flow() {
-    // Store(p,v) at 0; If at 1 with accept Emit(a) at 2 and reject Emit(b)
-    // at 3; Store(p2,v2) at 4.
+    // Pre-order: Store 0, If 1, accept's Emit 2, reject's Emit 3, Store 4.
     let mut arena: naga::Arena<naga::Expression> = naga::Arena::new();
     let p = arena.append(
         naga::Expression::Literal(naga::Literal::U32(0)),
@@ -1999,8 +1932,7 @@ fn scope_index_recurses_into_control_flow() {
     assert!(idx.store_position((p2, v2)).unwrap() > idx.handle_position(a).unwrap());
     assert!(idx.store_position((p2, v2)).unwrap() > idx.handle_position(b).unwrap());
 
-    // Re-borrow through the body so the block addresses match production
-    // callers'.
+    // The index keys blocks by address: probe the ones `body` owns.
     let (accept_ref, reject_ref) = match &body[1] {
         naga::Statement::If { accept, reject, .. } => (accept, reject),
         _ => unreachable!(),
@@ -2013,8 +1945,6 @@ fn scope_index_recurses_into_control_flow() {
 
 #[test]
 fn scope_index_collides_stores_to_minimum() {
-    // Two Stores with one (ptr, val) identity record the minimum position,
-    // so a Load between them counts as after the earliest (conservative).
     let mut arena: naga::Arena<naga::Expression> = naga::Arena::new();
     let p = arena.append(
         naga::Expression::Literal(naga::Literal::U32(0)),
@@ -2045,11 +1975,7 @@ fn scope_index_collides_stores_to_minimum() {
     assert_eq!(idx.store_position((p, v)), Some(0));
 }
 
-/// Statement-bound results (Call, Atomic, WorkGroupUniformLoad, Subgroup*,
-/// RayQueryFunction::Proceed) sit in no Emit range; without a recorded
-/// position a has_later_live_load check against one fails and the producing
-/// Store is misclassified.  Atomic covers the `Option<Handle>` arm; the
-/// walker shares the codepath for the other variants.
+/// `Atomic` covers the `Option<Handle>` result; the other variants share the walker's path.
 #[test]
 fn scope_index_records_statement_bound_result_handles() {
     let mut arena: naga::Arena<naga::Expression> = naga::Arena::new();
@@ -2061,7 +1987,6 @@ fn scope_index_records_statement_bound_result_handles() {
         naga::Expression::Literal(naga::Literal::U32(1)),
         naga::Span::UNDEFINED,
     );
-    // Literal placeholders: the index checks handle identity only.
     let atomic_result = arena.append(
         naga::Expression::Literal(naga::Literal::U32(2)),
         naga::Span::UNDEFINED,
@@ -2098,8 +2023,6 @@ fn scope_index_records_statement_bound_result_handles() {
     assert!(idx.is_in_subtree(&body, wg_result));
 }
 
-/// The empty-block interval `[enter, enter)` must reject every handle; loop
-/// continuing blocks are routinely empty.
 #[test]
 fn scope_index_empty_block_subtree_membership() {
     let mut arena: naga::Arena<naga::Expression> = naga::Arena::new();
@@ -2107,7 +2030,6 @@ fn scope_index_empty_block_subtree_membership() {
         naga::Expression::Literal(naga::Literal::U32(0)),
         naga::Span::UNDEFINED,
     );
-    // Emit(e0) at 0, an empty Block at 1.
     let inner = naga::Block::new();
     let mut body = naga::Block::new();
     body.push(
@@ -2126,9 +2048,6 @@ fn scope_index_empty_block_subtree_membership() {
     assert!(!idx.is_in_subtree(inner_ref, e0));
 }
 
-/// Pre-emit expressions (Literal, Constant, LocalVariable) are bound by no
-/// statement and in scope everywhere: `handle_position` is `None` and
-/// subtree membership false (the filter sites `||` with `needs_pre_emit`).
 #[test]
 fn scope_index_pre_emit_handles_have_no_position() {
     let mut arena: naga::Arena<naga::Expression> = naga::Arena::new();
@@ -2144,8 +2063,6 @@ fn scope_index_pre_emit_handles_have_no_position() {
 
 #[test]
 fn block_scope_leak_regression_switch_case() {
-    // `has_default` and no fall-through make the switch eligible for
-    // meet-over-branches, which would carry the in-case value forward.
     let source = r#"
 fn f(sel: u32, a: f32, b: f32, c: f32) -> vec3<f32> {
     var x: vec3<f32>;
@@ -2166,10 +2083,6 @@ fn f(sel: u32, a: f32, b: f32, c: f32) -> vec3<f32> {
     let (_, _module) = run_pass(source);
 }
 
-/// Statement-bound results (CallResult, AtomicResult,
-/// WorkGroupUniformLoadResult, Subgroup*Result, RayQueryProceedResult) are
-/// let-bound at the statement's block, not in an Emit range, so a cache
-/// entry `Local(x) -> CallResult` must be filtered at the closing brace too.
 #[test]
 fn block_scope_leak_regression_call_result_in_block() {
     let source = r#"
@@ -2187,7 +2100,6 @@ fn f(a: f32, b: f32, c: f32) -> vec3<f32> {
     let (_, _module) = run_pass(source);
 }
 
-/// The CallResult-seeded Store inside an `If` branch.
 #[test]
 fn block_scope_leak_regression_call_result_in_if_branch() {
     let source = r#"
@@ -2207,7 +2119,6 @@ fn f(cond: bool, a: f32, b: f32, c: f32) -> vec3<f32> {
     let (_, _module) = run_pass(source);
 }
 
-/// The statement-bound `Atomic` result.
 #[test]
 fn block_scope_leak_regression_atomic_result_in_block() {
     let source = r#"
@@ -2225,13 +2136,6 @@ fn f() -> u32 {
     let (_, _module) = run_pass(source);
 }
 
-/// On exit from a nested `Statement::Block` that wrote `failed`, the cache
-/// rollback restores the pre-block init entry (`Local(failed) ->
-/// Literal(false)`); a later `Load(failed)` in another block then forwards
-/// to `false`, emitting `failed = false | X`, structurally valid WGSL that
-/// drops every earlier `failed |= ...`.  Rollback must drop entries for
-/// locals written inside the block, as the If/Switch/Loop arms do.  Signal:
-/// at most one init-forwarded `failed=false|` (the first write is correct).
 #[test]
 fn block_arm_does_not_forward_stale_init_after_inner_block_writes() {
     let source = r#"
@@ -2266,7 +2170,6 @@ fn test_fn(a: bool, b: bool, c: bool) -> bool {
         naga::back::wgsl::Writer::new(&mut out, naga::back::wgsl::WriterFlags::empty());
     writer.write(&module, &info).expect("should emit WGSL");
 
-    // Whitespace-insensitive match.
     let stripped: String = out.chars().filter(|c| !c.is_whitespace()).collect();
 
     let bad_pattern_count = stripped.matches("failed=false|").count();
@@ -2282,9 +2185,6 @@ fn test_fn(a: bool, b: bool, c: bool) -> bool {
     );
 }
 
-/// True when a `Divide`/`Modulo` right operand is an integer-zero literal,
-/// directly or through the `Splat`/`Compose` naga wraps a scalar divisor in
-/// for `vecN / scalar`: the shape `decline_static_error_forwards` prevents.
 fn has_const_zero_divisor(function: &naga::Function) -> bool {
     fn operand_is_zero(
         exprs: &naga::Arena<naga::Expression>,
@@ -2313,10 +2213,6 @@ fn has_const_zero_divisor(function: &naga::Function) -> bool {
 
 #[test]
 fn declines_forwarding_zero_into_scalar_divisor() {
-    // Forwarding `b -> 0u` makes `a / 0u` a const divide-by-zero
-    // (shader-creation error): naga rejects it and the whole pass rolls back
-    // with a spurious warning; `run_pass` validates, so the guard's absence
-    // panics.
     let src = "\
 @compute @workgroup_size(1)
 fn f() {
@@ -2333,8 +2229,7 @@ fn f() {
 
 #[test]
 fn declines_forwarding_zero_into_vector_divisor() {
-    // `vecN / scalar` splats the scalar divisor, so the forwarded zero hides
-    // under a `Splat` - the guard must recurse into it.
+    // naga splats a scalar divisor of a vector, so the zero hides under a `Splat`.
     let src = "\
 @compute @workgroup_size(1)
 fn f() {
@@ -2351,8 +2246,7 @@ fn f() {
 
 #[test]
 fn declines_forwarding_overflow_into_shift_amount() {
-    // Forwarding `s -> 40u` makes `1i << 40u` a const shift past the 32-bit
-    // width; `run_pass`'s validation is the assertion.
+    // `run_pass`'s validation is the assertion: a forwarded `s` makes `1i << 40u` const.
     let src = "\
 @compute @workgroup_size(1)
 fn f() {
@@ -2363,11 +2257,6 @@ fn f() {
     let (_changed, _module) = run_pass(src);
 }
 
-/// The index slot is the third static-error slot: forwarding `i -> 4` into
-/// `a[i + 1]` reads as `a[5]` to tint and naga's front-end but passes naga's
-/// IR validator (`index_is_static_error`).  `run_pass` validates through
-/// the driver's slot check, so the forward must be declined; an in-bounds
-/// one still goes.
 #[test]
 fn declines_forwarding_an_index_out_of_bounds() {
     let src = "\
@@ -2410,7 +2299,6 @@ fn f() {
 
 #[test]
 fn still_forwards_legal_shift_and_divisor() {
-    // The guard is surgical, not a blanket ban on shift/div RHS.
     let src = "\
 @compute @workgroup_size(1)
 fn f() {
@@ -2427,9 +2315,6 @@ fn f() {
     );
 }
 
-/// `discard` drains nothing (execution continues past it); the first store
-/// is dead because the second overwrites it with no read between, and the
-/// scan runs on across the `Kill` to find that second store.
 #[test]
 fn an_overwritten_store_is_dead_across_a_discard() {
     let (changed, module) = run_pass(
@@ -2453,14 +2338,8 @@ fn an_overwritten_store_is_dead_across_a_discard() {
     );
 }
 
-/// A module-scope value the pass cannot show free of a `-0.0`
-/// ([`has_negative_zero_leaf`]) never forwards into a runtime read: the
-/// initializer form and the store form both keep their reads.
 #[test]
 fn module_scope_values_are_not_forwarded_into_a_runtime_read() {
-    // An override has no value until pipeline creation and a constant's tree
-    // lives in an arena the pass does not hold, so neither can be shown free
-    // of a `-0.0` that Dawn's Metal backend would flush.
     for (decl, init, forwarded) in [
         ("override OV: f32 = -0.0;", "OV", false),
         ("const CN: f32 = -0.0;", "CN", false),
@@ -2506,9 +2385,6 @@ fn negative_zero_literals_are_not_forwarded() {
     }
 }
 
-/// `discard` is not a terminator: the invocation continues as a helper, so a
-/// store pending at it is read by the helper's own later loads and, through
-/// derivatives, by the rest of the quad.
 #[test]
 fn a_store_pending_at_a_discard_is_live() {
     let (_, module) = run_pass(
@@ -2531,8 +2407,6 @@ fn a_store_pending_at_a_discard_is_live() {
     );
 }
 
-/// Float `%` is sign-sensitive for ANY operand: forwarding both operands
-/// into it is declined; `*` with no zero is not.
 #[test]
 fn float_modulo_operands_are_not_forwarded_into_a_const_expression() {
     for (op, forwarded) in [("%", false), ("*", true)] {
@@ -2549,11 +2423,6 @@ fn float_modulo_operands_are_not_forwarded_into_a_const_expression() {
     }
 }
 
-/// The sign-sensitive guard declines the forward of a stored constant
-/// matrix into `transpose(m) * transpose(m)` - the product would become
-/// const - but not the dedup of the loads among themselves: a load
-/// forwarded to a load reads the same runtime value, as it does after an
-/// init of the same constant, which is never seeded.
 #[test]
 fn a_declined_slot_keeps_its_load_to_load_forwards() {
     let source = "\
@@ -2589,7 +2458,6 @@ fn main_1() {
 
 // MARK: Identity stores
 
-/// Every `Store` in `function`, nested blocks included.
 fn store_count(function: &naga::Function) -> usize {
     let mut n = 0;
     for_each_statement(&function.body, &mut |stmt| {
@@ -2598,7 +2466,6 @@ fn store_count(function: &naga::Function) -> usize {
     n
 }
 
-/// Emitted loads rooted at any local, whole or partial.
 fn loads_rooted_at_locals(function: &naga::Function) -> usize {
     function
         .expressions
@@ -2625,8 +2492,7 @@ const FS_MAIN: &str =
 
 #[test]
 fn a_store_of_the_value_its_place_holds_is_retired() {
-    // The partial store blocks forwarding `e`, so the rule alone removes
-    // `b = e`.
+    // The partial store keeps `e` unforwarded, so only the identity rule can drop `b = e`.
     let (changed, module) = run_pass(&format!(
         "fn test_fn(x: i32) -> i32 {{ var b: vec2i; b.x = x; let e = b; b = e; return e.x + b.y; }} {FS_MAIN}"
     ));
@@ -2648,8 +2514,6 @@ fn a_store_after_an_intervening_write_is_kept() {
 
 #[test]
 fn an_identity_shared_with_a_live_store_is_kept() {
-    // Both `b = e` carry one `(pointer, value)` identity; the second is a
-    // real write, so neither is retired.
     let (_, module) = run_pass(&format!(
         "fn test_fn(x: i32) -> i32 {{ var b: vec2i; b.x = x; let e = b; b = e; b.y = 1; b = e; return e.x + b.y; }} {FS_MAIN}"
     ));
@@ -2669,10 +2533,77 @@ fn an_identity_store_inside_a_loop_is_retired() {
     );
 }
 
+fn entry_stores_to(module: &naga::Module, name: &str) -> usize {
+    let f = &module.entry_points[0].function;
+    let mut n = 0;
+    for_each_statement(&f.body, &mut |stmt| {
+        if let naga::Statement::Store { pointer, .. } = stmt
+            && let naga::Expression::LocalVariable(l) = f.expressions[*pointer]
+        {
+            n += usize::from(f.local_variables[l].name.as_deref() == Some(name));
+        }
+    });
+    n
+}
+
+#[test]
+fn a_store_after_a_meet_is_kept_where_uniformity_is_constrained() {
+    let stores_to_x = |body: &str| {
+        let (_, module) = run_pass(&format!(
+            "@group(0) @binding(0) var<uniform> u: f32;\
+             @group(0) @binding(1) var<storage, read_write> sb: array<f32>;\
+             @compute @workgroup_size(64) fn main(@builtin(local_invocation_index) li: u32) {{\
+               var x = 0.0; var y = u;\
+               if (sb[li] > 0.0) {{ x = y; }} else {{ x = y; }}\
+               x = y;\
+               while (x < 10.0) {{ {body} }} sb[1] = x; }}"
+        ));
+        entry_stores_to(&module, "x")
+    };
+    assert_eq!(stores_to_x("workgroupBarrier(); x += 1.0;"), 4);
+    assert_eq!(
+        stores_to_x("x += 1.0;"),
+        3,
+        "the post-if `x = y` is retired"
+    );
+}
+
+#[test]
+fn an_identity_store_in_an_arm_still_makes_a_meet() {
+    let stores_to_x = |body: &str| {
+        let (_, module) = run_pass(&format!(
+            "@group(0) @binding(0) var<uniform> u: f32;\
+             @group(0) @binding(1) var<storage, read_write> sb: array<f32>;\
+             @compute @workgroup_size(64) fn main(@builtin(local_invocation_index) li: u32) {{\
+               let v = u * 2.0; var y = v; var x = 0.0; x = v;\
+               if (sb[li] > 0.0) {{ x = v; }} else {{ x = v; }}\
+               x = y;\
+               while (x < 10.0) {{ {body} }} sb[1] = x + y; }}"
+        ));
+        entry_stores_to(&module, "x")
+    };
+    assert_eq!(stores_to_x("workgroupBarrier(); x += 1.0;"), 5);
+    assert_eq!(
+        stores_to_x("x += 1.0;"),
+        4,
+        "the post-if `x = y` is retired"
+    );
+}
+
+#[test]
+fn an_identity_store_in_an_arm_keeps_the_forward() {
+    let (_, module) = run_pass(
+        "@group(0) @binding(0) var<storage, read_write> sb: array<f32>;\
+         fn test_fn(c: bool, a: f32) -> f32 {\
+           var x = a; if c { sb[0] = 1.0; } else { x = a; } return x; }\
+         @compute @workgroup_size(64) fn main(@builtin(local_invocation_index) li: u32) {\
+           workgroupBarrier(); sb[li] = test_fn(sb[li] > 0.0, sb[1]); }",
+    );
+    assert_eq!(loads_rooted_at_locals(test_function(&module)), 0);
+}
+
 #[test]
 fn a_field_store_of_its_own_value_is_retired_and_the_cache_stands() {
-    // `b.y = x` seeds `b.y`; the identity store `b.x = t` neither
-    // invalidates that entry nor survives, so the final `b.y` forwards.
     let (changed, module) = run_pass(&format!(
         "fn test_fn(x: i32) -> i32 {{ var b: vec2i; b.x = x; b.y = x; let t = b.x; b.x = t; return t + b.y; }} {FS_MAIN}"
     ));

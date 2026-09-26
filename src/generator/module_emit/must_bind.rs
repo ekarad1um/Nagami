@@ -1,6 +1,5 @@
-//! Forced-binding analysis: which emitted expressions must become `let`
-//! bindings regardless of byte cost - loads whose place is written before a
-//! use, and work a use would drag into a loop.
+//! The expressions that must bind a `let` whatever the bytes say: loads whose place is written
+//! before a use, and work a use would drag into a loop.
 
 use super::twins::Twins;
 use crate::analysis::{Effect, FnEffects, statement_effects};
@@ -10,10 +9,6 @@ use crate::ir::visit::{Scope, Slot, Visitor, walk_block};
 use crate::passes::expr_util::{RefCount, const_index_value, is_expensive_expr};
 use rustc_hash::FxHashMap;
 
-/// A pointer's memory location: a root variable plus one level of refinement.
-/// Two places sharing a root with distinct constant first-level indices are
-/// provably disjoint; anything coarser (`Whole`, a dynamic `Opaque` index)
-/// aliases everything in the root.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlaceRoot {
     Local(naga::Handle<naga::LocalVariable>),
@@ -22,21 +17,21 @@ enum PlaceRoot {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Refine {
-    /// The whole variable (no access applied off the root).
     Whole,
-    /// A single statically-known field / element index off the root.
+    /// A statically known field / element index off the root.
     Field(u32),
-    /// A dynamically-indexed (or otherwise unknown) location in the root.
+    /// A dynamic or otherwise unknown index.
     Opaque,
 }
 
+/// A pointer's memory location: its root variable plus one level of refinement.
 #[derive(Clone, Copy)]
 struct Place {
     root: PlaceRoot,
     refine: Refine,
 }
 
-/// Conservative may-alias: `false` only for proven-disjoint pairs.
+/// `false` only for proven-disjoint places: other roots, or one root at distinct constant indices.
 fn places_may_alias(a: Place, b: Place) -> bool {
     if a.root != b.root {
         return false;
@@ -47,11 +42,8 @@ fn places_may_alias(a: Place, b: Place) -> bool {
     }
 }
 
-/// Lower a pointer expression to its [`Place`]: the root variable plus the
-/// access applied directly to it; deeper accesses keep that first-level
-/// refinement (sub-locations of one component alias).  `None` when the root is
-/// not a concrete variable (a function-argument pointer, an exotic pointer),
-/// which the caller treats as aliasing everything.
+/// The [`Place`] of `pointer`; deeper accesses keep the first level's refinement (sub-locations
+/// of one component alias).  `None` when the root is no variable (a function-argument pointer).
 fn resolve_place(
     pointer: naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -95,8 +87,7 @@ fn resolve_place(
     }
 }
 
-/// `true` when a callee or another invocation could write this global, so a
-/// load of it can go stale; immutable address spaces never produce a hazard.
+/// Whether a callee or another invocation can write `g`, staling a load of it.
 fn global_is_writable(module: &naga::Module, g: naga::Handle<naga::GlobalVariable>) -> bool {
     match module.global_variables[g].space {
         naga::AddressSpace::Uniform
@@ -107,15 +98,10 @@ fn global_is_writable(module: &naga::Module, g: naga::Handle<naga::GlobalVariabl
     }
 }
 
-/// `true` when texture global `g` is a STORE-access storage texture, so a
-/// `textureStore` / `textureAtomic` (here or in a callee) can stale a prior
-/// `textureLoad`.  Textures live in `AddressSpace::Handle`, which
-/// [`global_is_writable`] reports immutable: texture writability is a property
-/// of the storage access, so the `ImageLoad` hazard must route through this
-/// helper.  A `binding_array<texture_storage_*>` global is a `BindingArray`,
-/// peeled one level (nested binding arrays are forbidden); without the peel a
-/// `textureLoad(texs[i], ..)` would inline past a `textureStore` to the same
-/// element.
+/// Whether texture global `g` is a STORE-access storage texture, whose `textureLoad` a
+/// `textureStore` / `textureAtomic` (here or in a callee) can stale; [`global_is_writable`]
+/// reports every `Handle`-space global immutable.  A binding array of them is peeled one level
+/// (binding arrays do not nest).
 fn image_is_writable_storage(module: &naga::Module, g: naga::Handle<naga::GlobalVariable>) -> bool {
     let mut inner = &module.types[module.global_variables[g].ty].inner;
     if let naga::TypeInner::BindingArray { base, .. } = inner {
@@ -130,19 +116,15 @@ fn image_is_writable_storage(module: &naga::Module, g: naga::Handle<naga::Global
     )
 }
 
-/// A write a statement performs, as the pending-load tracking asks it: the
-/// [`Place`] it lands in, or any writable global.
+/// A statement's write: to a [`Place`], or to any writable global.
 enum WriteEffect {
     Place(Place),
-    /// May write some writable global (a callee, barrier, or param-pointer
-    /// store): invalidates loads rooted at a global and every Unknown-place
-    /// load (a param pointer may itself target a global).
+    /// A callee, a barrier or a store through a parameter pointer: stales every global-rooted
+    /// load and every placeless one, a parameter pointer possibly targeting a global.
     Globals,
 }
 
 impl WriteEffect {
-    /// Whether this write could invalidate a tracked load at `load` (`None` =
-    /// an Unknown place that aliases everything).
     fn invalidates(&self, load: &Option<Place>) -> bool {
         match self {
             WriteEffect::Globals => match load {
@@ -150,10 +132,8 @@ impl WriteEffect {
                 Some(p) => matches!(p.root, PlaceRoot::Global(_)),
             },
             WriteEffect::Place(w) => match load {
-                // A `None` (function-argument pointer) load reads caller memory
-                // or a global, never a named local of THIS function, so a store
-                // to a resolved LOCAL place cannot alias it; a store to a GLOBAL
-                // might.
+                // A placeless load (a parameter pointer) reads caller memory or a global, never
+                // a local of this function.
                 None => !matches!(w.root, PlaceRoot::Local(_)),
                 Some(p) => places_may_alias(*w, *p),
             },
@@ -161,19 +141,21 @@ impl WriteEffect {
     }
 }
 
-/// An emitted `Load` still in flight: its place, and whether a write to that
-/// place has been observed since its `Emit`.
+/// An emitted load still in flight, and whether its place was written since its `Emit`.
 #[derive(Clone)]
 struct PendingLoad {
-    /// `None` = an Unknown place (function-argument pointer), aliases all.
     place: Option<Place>,
     written: bool,
 }
 
-type Pending = FxHashMap<naga::Handle<naga::Expression>, PendingLoad>;
+#[derive(Clone, Default)]
+struct Pending {
+    loads: FxHashMap<naga::Handle<naga::Expression>, PendingLoad>,
+    /// Whether any load is written; exact, since `written` only flips on and no load leaves.
+    any_written: bool,
+}
 
-/// "Already entered" marks over the expression arena, one stamp per handle;
-/// a walk is a generation, so starting one is a counter bump, not a fresh set.
+/// Visit marks as generation stamps, so starting a walk is a counter bump, not a fresh set.
 struct Visited {
     stamps: Vec<u32>,
     generation: u32,
@@ -193,8 +175,7 @@ impl Visited {
     }
 }
 
-/// One walk's marks; only [`Visited::walk`] hands one out, so no walk can
-/// start on a previous walk's marks.
+/// One walk's marks; only [`Visited::walk`] makes one, so none starts on stale marks.
 struct Walk<'a>(&'a mut Visited);
 
 impl Walk<'_> {
@@ -210,21 +191,22 @@ impl Walk<'_> {
     }
 }
 
-/// Join two successor states into `a`: written on either path is written after
-/// the join, and keys from both sides are kept so a branch-local load that
-/// outlives its branch stays tracked.  Commutative, so a caller may run one
+/// Joins two successor states into `a`: written on either path is written after the join, and
+/// a branch-local load outliving its branch stays tracked.  Commutative, so a caller may run one
 /// successor over the pre-branch state in place and fold the other in.
 fn merge_pending_into(a: &mut Pending, b: Pending) {
-    for (h, pl) in b {
-        a.entry(h)
+    a.any_written |= b.any_written;
+    for (h, pl) in b.loads {
+        a.loads
+            .entry(h)
             .and_modify(|e| e.written |= pl.written)
             .or_insert(pl);
     }
 }
 
-/// Flag every in-flight load in `root`'s operand cone that is already marked
-/// written: it is read AFTER its place was overwritten, so it must be bound.
-/// `walk` keeps the traversal linear over shared sub-DAGs.
+/// Binds every written in-flight load in `root`'s cone: it is read after its place was
+/// overwritten.  An explicit stack: a cone is as deep as a chain of dependent `let`s, which can
+/// outrun the wasm build's call stack.
 fn flag_used_loads(
     root: naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -232,27 +214,31 @@ fn flag_used_loads(
     must_bind: &mut HandleSet<naga::Expression>,
     walk: &mut Walk<'_>,
 ) {
-    if !walk.enter(root) {
-        return;
+    let mut stack = vec![root];
+    while let Some(h) = stack.pop() {
+        if !walk.enter(h) {
+            continue;
+        }
+        if let Some(pl) = pending.loads.get(&h)
+            && pl.written
+        {
+            must_bind.insert(h);
+            // Its `let` at its own `Emit` freezes its whole cone before the write, so no child
+            // needs pinning here; a child used elsewhere is pinned at that use (each statement
+            // walks afresh).
+            continue;
+        }
+        visit_expression_children(&expressions[h], |child| stack.push(child));
     }
-    if let Some(pl) = pending.get(&root)
-        && pl.written
-    {
-        must_bind.insert(root);
-        // A written `root` emits as a `let` at its own Emit site, freezing its
-        // whole operand cone lexically before the write, nested written loads
-        // included, so re-pinning a child changes nothing; a child also used
-        // outside this parent is pinned at that other use (only `root` is
-        // marked, and each statement starts a fresh walk).
-        return;
-    }
-    visit_expression_children(&expressions[root], |child| {
-        flag_used_loads(child, expressions, pending, must_bind, walk);
-    });
 }
 
-/// One function's in-flight-load analysis: its inputs and the marks it
-/// builds.  The pending state is an argument, not a field, because branches
+/// A use is flagged only when some load is written; skipping the walk otherwise keeps a chain
+/// of dependent `let`s linear.
+fn any_written(pending: &Pending) -> bool {
+    pending.any_written
+}
+
+/// One function's in-flight-load analysis; the pending state is an argument because branches
 /// fork it.
 struct LoadAnalysis<'a> {
     expressions: &'a naga::Arena<naga::Expression>,
@@ -263,16 +249,9 @@ struct LoadAnalysis<'a> {
 }
 
 impl LoadAnalysis<'_> {
-    /// Every [`WriteEffect`] of one statement ([`statement_effects`] resolved
-    /// to places); nested blocks are walked separately.  A pointer that
-    /// resolves to no place is a function-argument pointer: any global, never
-    /// a local.  A pending `ImageLoad` reaches a storage texture, so a texture
-    /// write invalidates it like a store; a texture parameter could be any
-    /// texture global.  A barrier makes other invocations' stores to shared
-    /// globals observable, so a pre-barrier load can differ from a
-    /// post-barrier re-read; `Globals` also over-invalidates private-space
-    /// loads, a harmless over-binding.  A `discard` or subgroup op touches no
-    /// memory.
+    /// Every [`WriteEffect`] of one statement, nested blocks aside: [`statement_effects`]
+    /// resolved to places, a placeless pointer or texture being a parameter's (any global, never
+    /// a local).  `Globals` also stales private-space loads, a harmless over-binding.
     fn write_effects(&self, stmt: &naga::Statement, out: &mut Vec<WriteEffect>) {
         statement_effects(
             stmt,
@@ -290,22 +269,24 @@ impl LoadAnalysis<'_> {
         );
     }
 
-    /// Mark every in-flight load `written` whose place one of `effects` may
-    /// alias.  Monotone (only flips unwritten -> written) and skips
-    /// already-written loads, so it is idempotent across the loop pre-mark
-    /// and the linear pass.
+    /// Marks written every in-flight load one of `effects` may alias; monotone, so idempotent
+    /// across the loop pre-mark and the linear pass.
     fn apply_writes(effects: &[WriteEffect], pending: &mut Pending) {
         if effects.is_empty() {
             return;
         }
-        for pl in pending.values_mut() {
+        for pl in pending.loads.values_mut() {
             if !pl.written && effects.iter().any(|e| e.invalidates(&pl.place)) {
                 pl.written = true;
+                pending.any_written = true;
             }
         }
     }
 
     fn flag_used(&mut self, root: naga::Handle<naga::Expression>, pending: &Pending) {
+        if !any_written(pending) {
+            return;
+        }
         let mut walk = self.visited.walk();
         flag_used_loads(
             root,
@@ -326,17 +307,22 @@ impl LoadAnalysis<'_> {
         use naga::Statement as S;
         match stmt {
             S::Emit(range) => {
-                // Uses first: a write never occurs within an Emit, and a load
-                // defined in this range is not yet pending, so a sibling
-                // consuming it is correctly not flagged.
-                let mut walk = self.visited.walk();
-                for h in range.clone() {
-                    flag_used_loads(h, self.expressions, pending, &mut self.must_bind, &mut walk);
+                // Uses first: no write occurs within an `Emit`, and a load defined in this range
+                // is not pending yet, so a sibling consuming it is rightly not flagged.
+                if any_written(pending) {
+                    let mut walk = self.visited.walk();
+                    for h in range.clone() {
+                        flag_used_loads(
+                            h,
+                            self.expressions,
+                            pending,
+                            &mut self.must_bind,
+                            &mut walk,
+                        );
+                    }
                 }
                 for h in range.clone() {
-                    // A read-only global's load is never staled; a local's,
-                    // and a function-argument pointer's (any later write may
-                    // alias it), always may be.
+                    // Only a read-only global's load is never staled.
                     let global_root = |place: &Option<Place>| match place {
                         Some(Place {
                             root: PlaceRoot::Global(g),
@@ -354,13 +340,8 @@ impl LoadAnalysis<'_> {
                             }
                             place
                         }
-                        // A `textureLoad` stales like a buffer `Load` under a
-                        // later `textureStore` / `textureAtomic` (or callee);
-                        // gate on `image_is_writable_storage`, since
-                        // `global_is_writable` reports textures immutable.  A
-                        // texture is never a local, and a value-parameter
-                        // texture could be stored to by a callee: both stay
-                        // tracked.
+                        // A texture parameter resolves to no place and stays tracked: a
+                        // callee may store to it.
                         naga::Expression::ImageLoad { image, .. } => {
                             let place = resolve_place(*image, self.expressions);
                             if global_root(&place)
@@ -370,17 +351,15 @@ impl LoadAnalysis<'_> {
                             }
                             place
                         }
-                        // Both read the query's CURRENT traversal state, which
-                        // a later `Statement::RayQuery` (a write of the query)
-                        // stales like a `Store`; the query is always
-                        // function-space, so no writability gate.
+                        // The query's current traversal state, which a later
+                        // `Statement::RayQuery` writes; always function-space, so no gate.
                         naga::Expression::RayQueryGetIntersection { query, .. }
                         | naga::Expression::RayQueryVertexPositions { query, .. } => {
                             resolve_place(*query, self.expressions)
                         }
                         _ => continue,
                     };
-                    pending.insert(
+                    pending.loads.insert(
                         h,
                         PendingLoad {
                             place,
@@ -396,8 +375,6 @@ impl LoadAnalysis<'_> {
                 reject,
             } => {
                 self.flag_used(*condition, pending);
-                // One clone, not two: the reject arm may run over the
-                // pre-branch state in place because the join is commutative.
                 let mut accept_state = pending.clone();
                 self.block(accept, &mut accept_state);
                 self.block(reject, pending);
@@ -406,18 +383,14 @@ impl LoadAnalysis<'_> {
             S::Switch { selector, cases } => {
                 self.flag_used(*selector, pending);
                 if cases.iter().any(|c| c.fall_through) {
-                    // A fall-through case chains into the next, so thread one
-                    // state through the cases sequentially; assuming a
-                    // directly-entered case ran after its predecessors only
-                    // over-binds.
+                    // One state threaded through the cases: assuming a directly entered case
+                    // ran after its predecessors only over-binds.
                     for case in cases {
                         self.block(&case.body, pending);
                     }
                 } else {
-                    // Mutually exclusive cases: each from the pre-switch state,
-                    // then the union of the post-states.  The last case runs
-                    // over the pre-switch state in place, so `cases` costs one
-                    // clone fewer than it has arms.
+                    // Exclusive cases: each from the pre-switch state, the last in place, then
+                    // the union of the post-states.
                     let mut merged: Option<Pending> = None;
                     for case in &cases[..cases.len().saturating_sub(1)] {
                         let mut case_state = pending.clone();
@@ -440,9 +413,8 @@ impl LoadAnalysis<'_> {
                 continuing,
                 break_if,
             } => {
-                // Back-edge: a write anywhere in the loop runs after a load
-                // emitted before it and before a next-iteration use, so
-                // pre-mark every outer load the loop may write.
+                // Back-edge: a write anywhere in the loop runs between an outer load and a
+                // next-iteration use, so pre-mark every outer load the loop may write.
                 let mut loop_writes = Vec::new();
                 for block in [body, continuing] {
                     crate::ir::visit::for_each_statement(block, &mut |stmt| {
@@ -450,9 +422,8 @@ impl LoadAnalysis<'_> {
                     });
                 }
                 Self::apply_writes(&loop_writes, pending);
-                // Loads emitted inside the loop are re-evaluated each iteration
-                // (only memory crosses the back-edge), so one linear pass over
-                // body + continuing is exact for them.
+                // A load emitted inside re-evaluates each iteration (only memory crosses the
+                // back-edge), so one linear pass is exact for it.
                 self.block(body, pending);
                 self.block(continuing, pending);
                 if let Some(h) = break_if {
@@ -461,10 +432,18 @@ impl LoadAnalysis<'_> {
             }
             // Leaf statement: operands are uses, then its writes apply.
             _ => {
-                let mut walk = self.visited.walk();
-                crate::ir::visit::visit_statement_expression_handles(stmt, false, &mut |h| {
-                    flag_used_loads(h, self.expressions, pending, &mut self.must_bind, &mut walk);
-                });
+                if any_written(pending) {
+                    let mut walk = self.visited.walk();
+                    crate::ir::visit::visit_statement_expression_handles(stmt, false, &mut |h| {
+                        flag_used_loads(
+                            h,
+                            self.expressions,
+                            pending,
+                            &mut self.must_bind,
+                            &mut walk,
+                        );
+                    });
+                }
                 let mut effects = Vec::new();
                 self.write_effects(stmt, &mut effects);
                 Self::apply_writes(&effects, pending);
@@ -473,16 +452,12 @@ impl LoadAnalysis<'_> {
     }
 }
 
-/// Every expression in `func` that must be `let`-bound rather than inlined:
-/// a `Load` whose place is written between its `Emit` and a use of its value
-/// (inlining would relocate the read past the write and yield the post-write
-/// value), and work a use inside a loop would re-run every iteration
-/// ([`loop_sunk_work`]).  The load analysis is one forward
-/// pass over the structured statement tree, over-approximating the hazard
-/// (binding is always safe and costs only bytes): unresolved places, branches,
-/// loops and barriers are handled conservatively and a call writes what its
-/// summary says, while read-only globals and locals are never flagged.
-/// `ref_counts` are the undiscounted census counts.
+/// Every expression of `func` that must bind a `let`: a `Load` whose place is written between
+/// its `Emit` and a use (inlined, it would read the post-write value), and [`loop_sunk_work`].
+/// The load analysis is one forward pass over the statement tree that over-approximates the
+/// hazard, binding being always safe: unresolved places, branches, loops and barriers bind
+/// conservatively, and a call writes what its summary says.  `ref_counts`: the census with the
+/// twins merged, before the compose and initializer discounts.
 pub(super) fn compute_must_bind(
     func: &naga::Function,
     module: &naga::Module,
@@ -506,14 +481,10 @@ pub(super) fn compute_must_bind(
 
 // MARK: Loop-sunk work
 
-/// Whether re-evaluating `h` on every iteration of a loop it was emitted
-/// outside of is a cost: an image operation; arithmetic (`Binary`, `Math`,
-/// `Select`, `Relational`); a load from a buffer, uniform, workgroup or
-/// immediate variable; an array or struct constructor, which materialises
-/// storage per evaluation.  A private variable's load is thread-local and
-/// register-promoted downstream, so it moves freely, as do casts, swizzles,
-/// splats, accesses and vector constructors; implicit-LOD samples and
-/// derivatives are pinned by uniformity already.
+/// Whether re-running `h` each iteration of a loop it was emitted outside costs: an image op,
+/// arithmetic, a load of a buffer, uniform, workgroup or immediate variable, or an array or struct
+/// constructor (storage per evaluation).  A private load is register-promoted downstream and
+/// moves freely; derivatives and implicit-LOD samples are pinned by uniformity anyway.
 fn is_loop_sinkable_work(
     h: naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -546,26 +517,20 @@ fn is_loop_sinkable_work(
     }
 }
 
-/// Whether anything in `func` can sink into a loop.
 pub(super) fn has_loop(func: &naga::Function) -> bool {
-    let mut has_loop = false;
-    crate::ir::visit::for_each_statement(&func.body, &mut |s| {
-        has_loop |= matches!(s, naga::Statement::Loop { .. });
-    });
-    has_loop
+    crate::ir::visit::any_statement(&func.body, &mut |s| {
+        matches!(s, naga::Statement::Loop { .. })
+    })
 }
 
 /// What [`loop_sunk_work`] knows of where each expression renders.
 pub(super) enum Bindings<'a> {
-    /// Before the function renders: a consumer with two or more references
-    /// is taken to bind, so its cone is walked at its own `Emit`; a pointer
-    /// chain rooted at a variable never binds and is walked through.  The
-    /// bytes may still inline such a consumer, so work it holds is pinned
-    /// when reached from a loop all the same.
+    /// Before the render: a consumer of two or more references binds (its cone walked at its
+    /// `Emit`) unless it is a variable-rooted pointer chain; the bytes may still inline it, so
+    /// work it holds is pinned when reached from a loop all the same.
     Modelled { ref_counts: &'a [RefCount] },
-    /// After it rendered: the names the emitter gave, a stashed call's
-    /// text (`stashed`) being no name.  Exact, so what renders as a name
-    /// is never reported.
+    /// After the render: the names the emitter gave, a stashed call's text being none; exact, so
+    /// what renders as a name is never reported.
     Rendered {
         names: &'a HandleMap<naga::Expression, String>,
         stashed: &'a HandleSet<naga::Expression>,
@@ -584,8 +549,7 @@ impl Bindings<'_> {
         }
     }
 
-    /// Whether `h` is a twin rendering as the name of its first spelling:
-    /// nothing of its own cone renders anywhere.
+    /// Whether `h` is a twin rendering as its first spelling's name: none of its cone renders.
     fn reuses(&self, h: naga::Handle<naga::Expression>) -> bool {
         match self {
             Bindings::Modelled { .. } => false,
@@ -593,7 +557,7 @@ impl Bindings<'_> {
         }
     }
 
-    /// Whether the cone of `h` is walked at its `Emit`.
+    /// Whether `h` renders at its `Emit`, its cone walked there.
     fn bound(
         &self,
         h: naga::Handle<naga::Expression>,
@@ -607,8 +571,7 @@ impl Bindings<'_> {
         }
     }
 
-    /// Whether `h`'s own `Emit` starts a walk of its cone (a value with one
-    /// consumer is reached from that consumer instead).
+    /// Whether `h`'s `Emit` starts a walk (a single-consumer value is reached from its consumer).
     fn walked_from_emit(&self, h: naga::Handle<naga::Expression>) -> bool {
         match self {
             Bindings::Modelled { ref_counts } => ref_counts[h.index()] >= 2,
@@ -617,22 +580,16 @@ impl Bindings<'_> {
     }
 }
 
-/// Work ([`is_loop_sinkable_work`]) emitted outside a loop and consumed
-/// inside it, into `sunk`.  Rendered at its use it re-runs every
-/// iteration, and the platform compiler does not undo that (Apple's
-/// front-end left a shader's uniform loads and `normalize` where
-/// single-use forwarding had sunk them, an array-of-struct constructor is
-/// rebuilt per iteration, a fetch is never hoisted across a loop with other
-/// memory traffic), so the input's loop depth is kept at the cost of one
-/// `let`.
+/// Work ([`is_loop_sinkable_work`]) emitted outside a loop and consumed inside it, into `sunk`:
+/// rendered at its use it re-runs every iteration, and platform compilers do not hoist it back
+/// (Apple's front-end keeps sunk uniform loads and `normalize`, a fetch never crosses a loop with
+/// other memory traffic), so a `let` keeps the input's loop depth.
 ///
-/// Render position follows `bindings`: a bound consumer's cone renders at
-/// its `Emit`, an inlined one's at its use, a pinned node at its `Emit`
-/// whatever its count - always valid, the operands being in scope there
-/// and naga's `Load` reading at the `Emit`.  Modelled before the render,
-/// the walk pins what the model guesses; rendered, it reports what the
-/// bytes inlined into a loop after all (a short two-use value, a uniform
-/// swizzle) and the function renders again with those pinned.
+/// Render position follows `bindings`: a bound consumer's cone renders at its `Emit`, an inlined
+/// one's at its use, a pinned node at its `Emit` whatever its count (valid: its operands are in
+/// scope there and naga's `Load` reads at the `Emit`).  Modelled, the walk pins what the model
+/// guesses; rendered, it reports what the bytes inlined into a loop after all, and the function
+/// renders again with those pinned.
 pub(super) fn loop_sunk_work(
     func: &naga::Function,
     module: &naga::Module,
@@ -643,8 +600,7 @@ pub(super) fn loop_sunk_work(
     if !has_loop(func) {
         return;
     }
-    // Loop depth of each `Emit`; `u16::MAX` for handles no `Emit` covers
-    // (arguments, variables, statement results), which have no cone to sink.
+    // Loop depth of each `Emit`; `u16::MAX` where none covers the handle (no cone to sink).
     struct EmitDepths(Vec<u16>, u16);
     impl Visitor for EmitDepths {
         fn stmt(&mut self, _: &naga::Statement, scope: Scope) -> bool {
@@ -669,15 +625,14 @@ pub(super) fn loop_sunk_work(
         /// Bound consumers descend once, at their own `Emit` depth.
         entered: Vec<bool>,
         sunk: &'a mut HandleSet<naga::Expression>,
-        /// The statement being walked: its loop depth, and its `break if`
-        /// operand, which runs in the loop's `continuing` block, once per
-        /// iteration - the loop's own depth, not the enclosing one.
+        /// The walked statement's loop depth, and its `break if`, which runs once per iteration
+        /// of the loop it ends: that loop's depth, not the enclosing one.
         depth: u16,
         break_if: Option<naga::Handle<naga::Expression>>,
     }
     impl Walk<'_> {
-        /// `h` is reached from loop depth `depth` and renders there unless
-        /// bound; descend where it renders.
+        /// `h`, reached from loop depth `depth`, renders there unless bound; descends where it
+        /// renders.
         fn render(&mut self, h: naga::Handle<naga::Expression>, depth: u16) {
             let i = h.index();
             let emitted = self.emit_depth[i] != u16::MAX;

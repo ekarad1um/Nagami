@@ -1,11 +1,5 @@
-//! The binder's byte rule: a `let` where the text it saves at the uses
-//! exceeds its own bytes, the counts the text holds as the judge.
-
 use super::helpers::*;
 
-/// `let N=E;` costs `E + N + 6` and each use spells `N` for `E`: two uses
-/// of a five-byte value inline (10 < 12 with the name), two of a
-/// nine-byte one bind (18 > 16).
 #[test]
 fn a_two_use_value_binds_only_past_the_let_it_pays() {
     let short = compact(
@@ -26,8 +20,6 @@ fn a_two_use_value_binds_only_past_the_let_it_pays() {
     );
 }
 
-/// The parentheses a use adds around an inlined operator value are part of
-/// its price: `x+y` twice under `*` is `(x+y)` twice, which a name is not.
 #[test]
 fn the_parentheses_of_a_use_price_the_inlined_value() {
     let bare = compact(
@@ -64,10 +56,6 @@ fn a_two_byte_value_binds_at_ten_uses() {
     assert!(ten.contains("let A=-x;return A+A+"), "ten uses bind: {ten}");
 }
 
-/// A consumer the rule inlines renders its operand at each of its own
-/// uses: `1/b` read by two two-use products appears four times, which the
-/// census counting each consumer once prices as two.  The render's own
-/// counts are the judge, and the function renders again by them.
 #[test]
 fn a_value_is_priced_by_the_uses_its_inlined_consumers_render() {
     let out = compact(
@@ -82,9 +70,6 @@ fn a_value_is_priced_by_the_uses_its_inlined_consumers_render() {
     );
 }
 
-/// Work a two-use value the bytes inline would carry into a loop is pinned
-/// where the render found it sunk, and the function renders again: the
-/// uniform load stays before the loop, the swizzle over its name inlines.
 #[test]
 fn a_two_use_value_inlined_into_a_loop_keeps_its_load_outside() {
     let src = "@group(0) @binding(0) var<uniform> u: vec4f;\
@@ -108,11 +93,6 @@ fn a_two_use_value_inlined_into_a_loop_keeps_its_load_outside() {
     );
 }
 
-/// A bistable pair: each consistent state of the binding decisions is the
-/// other's flip, so the rounds never settle.  The third render has shown
-/// both states, and the shorter ships - here the two-use vector's `let`
-/// without the type annotation the other state spells (`let D:c=c(32,255)`
-/// against `let D=c(32,255)`), whichever state the cap lands on.
 #[test]
 fn an_unsettled_render_ships_the_shorter_of_its_two_states() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\

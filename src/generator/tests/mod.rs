@@ -1,5 +1,4 @@
-//! Generator unit-test suite: shared fixtures in [`helpers`], one sub-module
-//! per emitter feature, assertions on the emitted text.
+//! Generator unit tests, asserting on the emitted text; shared fixtures in [`helpers`].
 
 mod helpers;
 

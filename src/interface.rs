@@ -1,27 +1,20 @@
-//! The host interface - what pipeline creation, bind groups, pipeline
-//! constants and inter-stage matching read - as canonical text rendered
-//! from the IR, so the module that entered the pipeline and the module the
-//! shipped text re-parses to compare line by line.  Every line is
-//! structural (a type is its layout, a binding its attributes, an override
-//! its id or name), so renaming and respelling leave it alone.
+//! The host interface - what pipeline creation, bind groups, pipeline constants and inter-stage
+//! matching read - as canonical lines rendered from the IR, compared between the module that
+//! entered the pipeline and the one the shipped text re-parses to.  Every line is structural (a
+//! type is its layout, a binding its attributes, an override its id or name), so renaming and
+//! respelling leave it alone.
 //!
-//! Per entry point: its I/O, its stage attributes (workgroup size, early
-//! depth test, mesh and payload types) and the resources it statically
-//! accesses - WGSL's term: referenced anywhere in its call graph, dead code
-//! and the pins of `crate::pins` included, what an automatic pipeline
-//! layout lists.  Module-wide: the overrides and the diagnostic filters.
-//! Without entry points: every declaration, a library's exports being its
-//! boundary.  Names only where a host reads them: under
-//! `preserve_interface` the bound globals, the overrides and the struct
-//! types a bound global reaches (a library's functions and other structs
-//! rename like any, the name map covering them), and preserve-listed
-//! symbols, whose signatures are then a contract.  Directives are read
-//! nowhere here: the emitter derives them from the IR and the re-parse
-//! judges them.
+//! Per entry point: its I/O, stage attributes and the resources it statically accesses (WGSL's
+//! term: referenced anywhere in its call graph, dead code and `crate::pins` included; what an
+//! automatic pipeline layout lists).  Module-wide: overrides and diagnostic filters.  Without
+//! entry points, every declaration: a library's boundary.  Names only where a host reads them:
+//! under `preserve_interface` the bound globals, the overrides and the structs a bound global
+//! reaches, and preserve-listed symbols, whose signatures then bind too.  No directive is a line:
+//! the emitter derives them from the IR and the re-parse judges them.
 
 use std::fmt::Write as _;
 
-use crate::config::{Config, FloatPrecision};
+use crate::config::Config;
 use crate::error::Error;
 use crate::generator::syntax;
 use crate::handle_set::HandleSet;
@@ -31,14 +24,9 @@ use crate::passes::expr_util::lit_key;
 /// What the rendering reads beyond the structural interface.
 #[derive(Clone, Default)]
 pub(crate) struct Options {
-    /// Names a by-name host reads: bound globals, overrides and the struct
-    /// types and members they reach ([`Config::preserve_interface`]).
+    /// Render the names a by-name host reads ([`Config::preserve_interface`]).
     pub names: bool,
-    /// Compare float literals (override defaults, preserved constants) by
-    /// value; off under a lossy float precision, where the text rounds them.
-    pub float_values: bool,
-    /// Preserve-listed symbols: a module-scope declaration of that name
-    /// keeps its kind and signature.
+    /// [`Config::preserve_symbols`], whose declarations keep kind and signature.
     pub symbols: Vec<String>,
 }
 
@@ -46,7 +34,6 @@ impl Options {
     pub(crate) fn from_config(config: &Config) -> Self {
         Self {
             names: config.preserve_interface,
-            float_values: config.float_precision == FloatPrecision::default(),
             symbols: config.preserve_symbols.clone(),
         }
     }
@@ -105,7 +92,6 @@ impl Interface {
         diff
     }
 
-    /// The [`Self::differences`], rendered; `None` when there are none.
     pub(crate) fn mismatch(&self, other: &Interface) -> Option<String> {
         let mut diff = String::new();
         for (sign, line) in self.differences(other) {
@@ -123,12 +109,11 @@ impl Interface {
         match self.mismatch(&Interface::of(module, self.options.clone())) {
             None => Ok(()),
             Some(diff) => Err(Error::Validation(format!(
-                "changed the host interface (- before, + after):{diff}"
+                "changed the host interface:{diff}"
             ))),
         }
     }
 
-    /// Parse and validate `text`, then [`Self::check`] the module it yields.
     pub(crate) fn check_text(&self, text: &str) -> Result<(), Error> {
         let module = crate::io::parse_and_validate_wgsl_text(text)?;
         self.check(&module)
@@ -136,9 +121,8 @@ impl Interface {
     }
 }
 
-/// The struct types a host reads by name under `preserve_interface`: the
-/// ones a bound global's type reaches through arrays, binding arrays,
-/// pointers and members.  The option's preserve list is built from it.
+/// The structs a host reads by name under `preserve_interface`: those a bound global's type
+/// reaches through arrays, binding arrays, pointers and members.
 pub(crate) fn host_named_structs(module: &naga::Module) -> HandleSet<naga::Type> {
     let mut pending: Vec<naga::Handle<naga::Type>> = module
         .global_variables
@@ -177,12 +161,9 @@ pub(crate) fn host_visible(global: &naga::GlobalVariable) -> bool {
     )
 }
 
-/// The globals a function statically accesses in WGSL's sense: referenced
-/// by an expression anywhere in its call graph, dead code, phony
-/// assignments and pins included.  Computed here rather than read from
-/// naga's analysis, which attributes no access to a global passed by
-/// pointer.  Call graphs are memoized per function, so a walk over every
-/// function of a module is one pass over its arenas.
+/// The globals a function statically accesses in WGSL's sense (any expression in its call graph,
+/// dead code and pins included), not naga's analysis, which attributes no access to a global
+/// passed by pointer.  Memoized per function: a walk over a module is one pass over its arenas.
 pub(crate) struct StaticUses<'m> {
     module: &'m naga::Module,
     memo: Vec<Option<HandleSet<naga::GlobalVariable>>>,
@@ -196,8 +177,7 @@ impl<'m> StaticUses<'m> {
         }
     }
 
-    /// The uses of `function`, which may be an entry point's: its own
-    /// arena's globals and its callees'.
+    /// Takes the function itself, so an entry point's works too; the result is not memoized.
     pub(crate) fn of(&mut self, function: &naga::Function) -> HandleSet<naga::GlobalVariable> {
         let mut uses = self.of_callees(function);
         for (_, expr) in function.expressions.iter() {
@@ -465,10 +445,9 @@ impl Render<'_> {
         }
     }
 
-    /// The attributes as the emitter spells them, on a binding brought to
-    /// the spec's defaults: `@interpolate(perspective)` written out and the
-    /// default it re-parses to are one binding, `flat` and `flat, first`
-    /// too.
+    /// The emitter's attributes for the binding brought to the spec's defaults: a written-out
+    /// `@interpolate(perspective)` and the default it re-parses to are one binding, as are `flat`
+    /// and `flat, first`.
     fn binding_key(&self, binding: &naga::Binding, ty: naga::Handle<naga::Type>) -> String {
         let mut binding = binding.clone();
         if let naga::Binding::Location {
@@ -497,7 +476,6 @@ impl Render<'_> {
             .map_or_else(|_| "?".to_owned(), |attrs| attrs.trim_end().to_owned())
     }
 
-    /// One `<head> uses <global>` line per host-visible global in `uses`.
     fn use_lines(&mut self, head: &str, uses: &HandleSet<naga::GlobalVariable>) {
         for (handle, global) in self.module.global_variables.iter() {
             if uses.contains(handle)
@@ -508,8 +486,7 @@ impl Render<'_> {
         }
     }
 
-    /// A host-visible global: binding, address space and type; `None` for
-    /// the spaces no host sees.
+    /// Binding, address space and type; `None` where no host sees the global.
     fn global_key(&self, global: &naga::GlobalVariable, names: bool) -> Option<String> {
         if !host_visible(global) {
             return None;
@@ -657,9 +634,16 @@ impl Render<'_> {
     }
 
     /// A global expression by structure: constants dissolve into their
-    /// values (they are not interface), overrides stand by their key.
+    /// values (they are not interface), overrides stand by their key, and a
+    /// vector constructor stands by its lanes ([`Self::push_lanes`]).
     fn expr_key(&self, handle: naga::Handle<naga::Expression>, out: &mut String) {
         use naga::Expression as E;
+        if self.vector_constructor(handle) {
+            let mut lanes = String::new();
+            let count = self.push_lanes(handle, &mut lanes);
+            let _ = write!(out, "vec{count}({})", &lanes[1..]);
+            return;
+        }
         let list = |this: &Self, out: &mut String, items: &[naga::Handle<naga::Expression>]| {
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
@@ -670,7 +654,7 @@ impl Render<'_> {
             out.push(')');
         };
         match &self.module.global_expressions[handle] {
-            E::Literal(literal) => out.push_str(&self.literal_key(*literal)),
+            E::Literal(literal) => out.push_str(&literal_key(*literal)),
             E::Constant(constant) => self.expr_key(self.module.constants[*constant].init, out),
             E::Override(over) => {
                 let _ = write!(out, "override({})", self.override_key(*over));
@@ -683,7 +667,7 @@ impl Render<'_> {
                     _ => None,
                 };
                 match scalar_zero {
-                    Some(zero) => out.push_str(&self.literal_key(zero)),
+                    Some(zero) => out.push_str(&literal_key(zero)),
                     None => {
                         let _ = write!(out, "{}()", self.type_key(*ty));
                     }
@@ -771,20 +755,70 @@ impl Render<'_> {
             _ => out.push_str("other"),
         }
     }
+}
 
-    fn literal_key(&self, literal: naga::Literal) -> String {
-        use naga::Literal as L;
-        if !self.options.float_values
-            && matches!(
-                literal,
-                L::F64(_) | L::F32(_) | L::F16(_) | L::AbstractFloat(_)
-            )
-        {
-            return "float".to_owned();
+impl Render<'_> {
+    /// A `Compose`, `Splat` or `ZeroValue` of a vector type, through
+    /// constants.
+    fn vector_constructor(&self, handle: naga::Handle<naga::Expression>) -> bool {
+        use naga::Expression as E;
+        let vector = |ty: naga::Handle<naga::Type>| {
+            matches!(self.module.types[ty].inner, naga::TypeInner::Vector { .. })
+        };
+        match self.module.global_expressions[handle] {
+            E::Constant(constant) => self.vector_constructor(self.module.constants[constant].init),
+            E::Compose { ty, .. } | E::ZeroValue(ty) => vector(ty),
+            E::Splat { .. } => true,
+            _ => false,
         }
-        let (kind, bits) = lit_key(literal);
-        format!("lit{kind}:{bits:x}")
     }
+
+    /// Appends a vector constructor's lane keys, each behind a `,`, nested constructors flattened,
+    /// and returns the lane count: `vecN()`, a splat, a flat or grouped constructor and a folded
+    /// `ZeroValue` re-parse to different shapes of one value, whose lanes agree.
+    fn push_lanes(&self, handle: naga::Handle<naga::Expression>, out: &mut String) -> usize {
+        use naga::Expression as E;
+        match &self.module.global_expressions[handle] {
+            E::Constant(constant) => self.push_lanes(self.module.constants[*constant].init, out),
+            E::Compose { components, .. } if self.vector_constructor(handle) => components
+                .iter()
+                .map(|&component| self.push_lanes(component, out))
+                .sum(),
+            E::Splat { size, value } => {
+                let start = out.len();
+                self.push_lanes(*value, out);
+                let lane = out[start..].to_owned();
+                for _ in 1..*size as usize {
+                    out.push_str(&lane);
+                }
+                *size as usize
+            }
+            E::ZeroValue(ty)
+                if let naga::TypeInner::Vector { size, scalar } = self.module.types[*ty].inner =>
+            {
+                let zero =
+                    naga::Literal::zero(scalar).map_or_else(|| "zero".to_owned(), literal_key);
+                for _ in 0..size as usize {
+                    out.push(',');
+                    out.push_str(&zero);
+                }
+                size as usize
+            }
+            _ => {
+                out.push(',');
+                self.expr_key(handle, out);
+                1
+            }
+        }
+    }
+}
+
+/// By value, floats too: a literal read here sits in an override-expression, which the emitter
+/// spells exactly whatever the float precision.
+#[inline(never)]
+fn literal_key(literal: naga::Literal) -> String {
+    let (kind, bits) = lit_key(literal);
+    format!("lit{kind}:{bits:x}")
 }
 
 fn kind_key(kind: naga::ScalarKind) -> &'static str {

@@ -1,6 +1,3 @@
-//! [`crate::generator::price`]: the prices a pass reads are the emitter's
-//! own text.
-
 use std::collections::HashSet;
 
 use crate::config::Config;
@@ -8,9 +5,6 @@ use crate::generator::price::Pricer;
 use crate::generator::{GenerateOptions, generate};
 use crate::passes::rename::plan_names;
 
-/// The callee's declaration prices as the bytes the module render spells
-/// it in; binding a `let` as the emitter would makes the roots after it
-/// render the name.
 #[test]
 fn a_declaration_prices_as_rendered_and_a_bound_let_renders_as_its_name() {
     let src = r#"
@@ -67,9 +61,7 @@ fn f(a: f32, b: f32) -> f32 {
     assert_eq!(bound, "t*t+a".len());
     assert!(unbound > bound, "{unbound} vs {bound}");
 
-    // The call prices as the entry point renders it, arguments and
-    // separators included; `(` before the name keeps `vec4f(` from
-    // matching a callee named `f`.
+    // The call as the entry point renders it; the leading `(` keeps `vec4f(` from matching `f(`.
     drop(fp);
     let (callee, arguments) = renamed.entry_points[0]
         .function

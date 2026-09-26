@@ -1,7 +1,3 @@
-//! Parenthesis elision: each case pins one place the emitter may drop parens
-//! or must keep them (non-associative right operands, non-chainable
-//! comparisons, grammar levels whose operands must be `unary_expression`).
-
 use super::helpers::*;
 
 // MARK: Precedence-aware parenthesis elision
@@ -108,7 +104,6 @@ fn logical_or_inside_and_keeps_parens() {
 
 #[test]
 fn shift_requires_parens_on_binary_operand() {
-    // WGSL shift operands must be `unary_expression`s.
     let out = compact("fn f(a: u32, b: u32, c: u32) -> u32 { return (a + b) << c; }");
     assert!(
         out.contains("("),
@@ -132,9 +127,6 @@ fn bitwise_xor_with_additive_child_keeps_parens() {
 
 #[test]
 fn bitwise_and_with_multiplicative_child_keeps_parens() {
-    // `&`/`|`/`^` take `unary_expression` operands, so a bare higher-precedence
-    // child is ill-formed even though naga's permissive parser round-trips it
-    // (no fallback fires).
     for (src, want) in [
         ("fn f(a:u32,b:u32,c:u32)->u32{return a&(b*c);}", "a&(b*c)"),
         ("fn f(a:u32,b:u32,c:u32)->u32{return a&(b%c);}", "a&(b%c)"),
@@ -152,8 +144,6 @@ fn bitwise_and_with_multiplicative_child_keeps_parens() {
 
 #[test]
 fn bitwise_same_operator_left_child_drops_parens() {
-    // Left recursion (`binary_and_expression '&' unary_expression`) admits a
-    // bare same-operator left child only.
     let out = compact("fn f(a:u32,b:u32,c:u32)->u32{return (a&b)&c;}");
     assert!(
         out.contains("a&b&c") && !out.contains("(a&b)&c"),
@@ -185,8 +175,6 @@ fn bitwise_xor_additive_child_inside_comparison_keeps_parens() {
 
 #[test]
 fn equality_does_not_chain_left_child() {
-    // `==`/`!=` operands must be strictly lower-precedence forms, so `a==b==c`
-    // is unparseable.
     let out = compact("fn f(a:i32,b:i32,c:i32)->bool{return (a==b)==(c==a);}");
     assert!(
         out.contains("(a==b)"),
@@ -197,8 +185,7 @@ fn equality_does_not_chain_left_child() {
 
 #[test]
 fn inequality_does_not_chain_right_child() {
-    // Pins `!=` in the non-chainable branch; the bool LHS keeps the IR valid so
-    // the emitter is actually reached.
+    // The bool LHS makes `a!=(b!=c)` type-check, so the emitter is reached.
     let out = compact("fn f(a:bool,b:i32,c:i32)->bool{return a!=(b!=c);}");
     assert!(
         out.contains("a!=(b!=c)") || out.contains("a != (b != c)"),
@@ -211,8 +198,6 @@ fn inequality_does_not_chain_right_child() {
 
 #[test]
 fn divide_followed_by_pointer_deref_does_not_form_block_comment() {
-    // A pointer-argument deref renders as `*p`; directly after `/` the pair
-    // lexes as a block-comment opener, so the emitter must separate them.
     let src = r#"
         fn divide(p: ptr<function, f32>) -> f32 { return 1.0 / *p; }
         fn caller() -> f32 { var x: f32 = 5.0; return divide(&x); }
@@ -227,10 +212,6 @@ fn divide_followed_by_pointer_deref_does_not_form_block_comment() {
 
 #[test]
 fn equality_with_relational_child_keeps_parens() {
-    // All six comparison operators share one non-associative level whose
-    // operands must be `shift_expression`s, so `a<b==c` is a Dawn/Tint parse
-    // error ("mixing '<' and '==' requires parenthesis") even though naga's
-    // permissive frontend round-trips it.
     let out = compact("fn f(a:i32,b:i32,c:bool)->bool{return (a<b)==c;}");
     assert!(
         out.contains("(a<b)==") || out.contains("(a < b) =="),

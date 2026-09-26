@@ -1,14 +1,8 @@
-//! One classification of every [`naga::Expression`] variant: each "is this
-//! pure / const / emitted / relocatable / expensive / convergent" question
-//! is a mask over one exhaustive table, so no two consumers can disagree
-//! about a variant (the `select` merge once speculated a texture load the
-//! loop pin refused to sink), and where two questions want different
-//! answers for one variant the difference is a named mask.
-//!
-//! Nearly every predicate is asked of a single node on an arena being
-//! rewritten (`const_fold` folds in place, the merges append), so
-//! [`ExprClass::node`] is a pure per-node function; [`Classes`] adds the
-//! cone bits and is valid only for the arena it was computed over.
+//! One classification of every [`naga::Expression`] variant: each "is this pure / const /
+//! emitted / relocatable / expensive / convergent" question is a mask over one exhaustive table,
+//! so no two consumers disagree about a variant, and where two questions want different answers
+//! for one variant the difference is a named mask. The per-node table holds on an arena being
+//! rewritten; the cone bits (`Classes`) only on the arena they were computed over.
 
 use std::ops::{BitOr, Index};
 
@@ -27,29 +21,22 @@ impl BitOr for ExprClass {
 
 impl ExprClass {
     // Kinds.
-    /// `Literal` / `Constant` / `Override` / `ZeroValue`: spelled from the
-    /// declaration, never emitted, a const-expression on its own.
+    /// `Literal` `Constant` `Override` `ZeroValue`: never emitted, a const-expression on its own.
     pub const CONST_LEAF: Self = Self(1 << 0);
     pub const FN_ARG: Self = Self(1 << 1);
     pub const GLOBAL_REF: Self = Self(1 << 2);
     pub const LOCAL_REF: Self = Self(1 << 3);
-    /// Structural and arithmetic wrappers whose value is a function of the
-    /// operands alone: `Compose` `Access` `AccessIndex` `Splat` `Swizzle`
-    /// `Unary` `Binary` `Select` `Relational` `Math` `As`.
+    /// A value that is a function of the operands alone.
     pub const PURE_OP: Self = Self(1 << 4);
     pub const LOAD: Self = Self(1 << 5);
-    /// `ImageSample` / `ImageLoad` / `ImageQuery`.
     pub const IMAGE_OP: Self = Self(1 << 6);
     pub const DERIVATIVE: Self = Self(1 << 7);
     pub const ARRAY_LENGTH: Self = Self(1 << 8);
-    /// A statement's result slot (`CallResult`, `AtomicResult`,
-    /// `WorkGroupUniformLoadResult`, `RayQueryProceedResult`, the subgroup
-    /// results): no text of its own, exists only at its statement.
+    /// A statement's result: no text of its own, exists only at its statement.
     pub const STMT_RESULT: Self = Self(1 << 9);
-    /// A ray-query read (`RayQueryGetIntersection`, `RayQueryVertexPositions`):
-    /// emitted, yet tied to a cursor that does not relocate.
+    /// A ray-query read: emitted, yet tied to a cursor that does not relocate.
     pub const QUERY_STATE: Self = Self(1 << 10);
-    /// `CooperativeLoad` / `CooperativeMultiplyAdd`: lane state.
+    /// Cooperative-matrix lane state.
     pub const COOPERATIVE: Self = Self(1 << 11);
 
     // Facets.
@@ -58,26 +45,22 @@ impl ExprClass {
     pub const OVERRIDE: Self = Self(1 << 12);
     /// `&&` / `||`: the right operand is evaluated conditionally.
     pub const SHORT_CIRCUIT: Self = Self(1 << 13);
-    /// Float `-x` `x*y` `x/y` `x%y`: the value depends on const-ness
-    /// (`is_sign_sensitive_op`).
+    /// Float `-x` `x*y` `x/y` `x%y` and `dot`: the value depends on
+    /// const-ness (`is_sign_sensitive_op`).
     pub const SIGN_SENSITIVE_OP: Self = Self(1 << 14);
-    /// What tint's uniformity analysis constrains: a derivative or an
-    /// implicit-LOD / bias non-gather sample (the front-end lowers gathers
-    /// to `level: Zero`, so the gather clause only guards an upstream change).
+    /// What tint's uniformity analysis constrains: a derivative, an implicit-LOD / bias sample
+    /// (the non-gather test guards an upstream change: naga lowers gathers to `level: Zero`).
     pub const CONVERGENT: Self = Self(1 << 15);
-    /// A math builtin or an arithmetic or bitwise operator: the work a
-    /// guard may exist to skip, which a rewrite that runs both arms bounds
-    /// (`merge_trailing_returns`).  Comparisons and the logical operators
-    /// are a guard's own work.
+    /// A math builtin or an arithmetic or bitwise operator: the work a guard may exist to skip,
+    /// which a rewrite running both arms must bound; comparisons and logic are the guard's own.
     pub const ARITHMETIC: Self = Self(1 << 16);
 
     // Cone bits, set by `Classes::of` only.
     /// The whole cone reads as a WGSL const-expression.
     pub const CONST_CONE: Self = Self(1 << 17);
-    /// A `STMT_RESULT` sits in the cone.
     pub const STMT_RESULT_IN_CONE: Self = Self(1 << 18);
-    /// An `EXPENSIVE` node sits in the cone.
     pub const EXPENSIVE_IN_CONE: Self = Self(1 << 19);
+    pub const OVERRIDE_IN_CONE: Self = Self(1 << 20);
 
     // The questions, as masks.
     /// The evaluation a guard exists to save: kept at its count, its
@@ -91,19 +74,17 @@ impl ExprClass {
             | Self::LOCAL_REF.0
             | Self::STMT_RESULT.0,
     );
-    /// Cannot be cloned into another function: a statement result, a cursor
-    /// or lane read.  The inliner adds `LOCAL_REF` (a function-scoped slot),
-    /// which `PURE_TO_CLONE` admits because a fold clones within one arena.
+    /// Cannot be cloned into another function: a statement result, a cursor or lane read.
     pub const NOT_RELOCATABLE: Self =
         Self(Self::STMT_RESULT.0 | Self::QUERY_STATE.0 | Self::COOPERATIVE.0);
-    /// Cheap to reference from many sites (`load_dedup`): pre-emit leaves and
-    /// an already-emitted `Load`.  Disagrees with `PURE_TO_CLONE` by design:
-    /// a forwarded `Load` is N references to one read, a cloned one a second
-    /// read; a cloned `Binary` is fine, a forwarded one is not simple.
+    /// Cheap to reference from many sites: pre-emit leaves and an emitted `Load`. Not
+    /// `PURE_TO_CLONE` by design: a forwarded `Load` is N references to one read, a cloned one a
+    /// second read; a cloned `Binary` is fine, a forwarded one is not simple.
     pub const SIMPLE_FORWARD: Self = Self(
         Self::CONST_LEAF.0 | Self::FN_ARG.0 | Self::GLOBAL_REF.0 | Self::LOCAL_REF.0 | Self::LOAD.0,
     );
-    /// A clone into another arena slot reproduces the value (`const_fold`).
+    /// A clone into another slot of the same arena reproduces the value (a local reference
+    /// included; a cloned `Load` is a second read, which a write between may change).
     pub const PURE_TO_CLONE: Self = Self(
         Self::CONST_LEAF.0
             | Self::FN_ARG.0
@@ -111,16 +92,14 @@ impl ExprClass {
             | Self::LOCAL_REF.0
             | Self::PURE_OP.0,
     );
-    /// Reordering past memory writes is unobservable (`call_inline`).  Holds
-    /// `DERIVATIVE`, which `PURE_TO_CLONE` does not: a derivative reads no
-    /// memory but must not be duplicated.
+    /// Reordering past memory writes is unobservable. Holds `DERIVATIVE`, which `PURE_TO_CLONE`
+    /// does not: a derivative reads no memory but must not be duplicated.
     pub const MEMORY_FREE_NODE: Self = Self(Self::PURE_TO_CLONE.0 | Self::DERIVATIVE.0);
-    /// May not run where its guard no longer decides (`merge_trailing_returns`).
+    /// May not run where its guard no longer decides.
     pub const NOT_SPECULATABLE: Self =
         Self(Self::CONVERGENT.0 | Self::EXPENSIVE.0 | Self::QUERY_STATE.0 | Self::COOPERATIVE.0);
 
-    /// The classes of one node.  Exhaustive with no `_` arm: a naga variant
-    /// added upstream fails the build here, the single point of truth.
+    /// Exhaustive with no `_` arm: a variant naga adds fails the build here.
     pub fn node(expr: &naga::Expression) -> Self {
         use naga::Expression as E;
         match expr {
@@ -137,6 +116,10 @@ impl ExprClass {
             | E::Select { .. }
             | E::Relational { .. }
             | E::As { .. } => Self::PURE_OP,
+            E::Math {
+                fun: naga::MathFunction::Dot,
+                ..
+            } => Self::PURE_OP | Self::ARITHMETIC | Self::SIGN_SENSITIVE_OP,
             E::Math { .. } => Self::PURE_OP | Self::ARITHMETIC,
             E::Unary { op, .. } => {
                 if matches!(op, naga::UnaryOperator::Negate) {
@@ -193,13 +176,13 @@ impl ExprClass {
         }
     }
 
-    /// Any bit of `mask` set.
     pub const fn any(self, mask: Self) -> bool {
         self.0 & mask.0 != 0
     }
 
-    /// Const-ness of the node itself as a WGSL const-expression: `Some`
-    /// decides, `None` defers to the operands (`const_expression_leaf`).
+    /// Const-ness of the node itself as a WGSL const-expression: `Some` decides, `None` defers
+    /// to the operands. Exact both ways: some guards decline where a slot reads const, others
+    /// where it reads runtime, so neither direction is conservative.
     pub const fn const_leaf(self) -> Option<bool> {
         if self.any(Self::CONST_LEAF) {
             Some(true)
@@ -211,9 +194,8 @@ impl ExprClass {
     }
 }
 
-/// [`ExprClass`] of every handle of one arena, cone bits included.  Valid
-/// only while the arena is unmodified: a memo read on a rewritten arena is
-/// the one way this module can lie.
+/// [`ExprClass`] of every handle of one arena, cone bits included. Valid only while the arena
+/// is unmodified: a read on a rewritten arena is the one way this module can lie.
 pub(crate) struct Classes {
     bits: Vec<ExprClass>,
 }
@@ -232,6 +214,9 @@ impl Classes {
             if node.any(ExprClass::EXPENSIVE) {
                 cone = cone | ExprClass::EXPENSIVE_IN_CONE;
             }
+            if node.any(ExprClass::OVERRIDE) {
+                cone = cone | ExprClass::OVERRIDE_IN_CONE;
+            }
             crate::ir::visit::visit_expression_children(expr, |child| {
                 let c = bits[child.index()];
                 if node.const_leaf().is_none() {
@@ -239,7 +224,9 @@ impl Classes {
                 }
                 cone = cone
                     | ExprClass(
-                        c.0 & (ExprClass::STMT_RESULT_IN_CONE.0 | ExprClass::EXPENSIVE_IN_CONE.0),
+                        c.0 & (ExprClass::STMT_RESULT_IN_CONE.0
+                            | ExprClass::EXPENSIVE_IN_CONE.0
+                            | ExprClass::OVERRIDE_IN_CONE.0),
                     );
             });
             if const_cone {
@@ -272,9 +259,7 @@ mod tests {
     use super::*;
     use naga::Expression as E;
 
-    /// One sample per variant, with the parameters the classes read
-    /// (sample level and gather, the operators, `As` conversion, the opaque
-    /// math functions) spread over their values.
+    /// One sample per variant, the fields the classes read spread over their values.
     fn samples() -> Vec<E> {
         let mut types = naga::UniqueArena::<naga::Type>::default();
         let ty = types.insert(
@@ -504,9 +489,7 @@ mod tests {
         out
     }
 
-    /// Every variant is sampled (34 discriminants: a naga upgrade that adds
-    /// one fails `node`'s match first, then this count), every node has
-    /// exactly one kind, and the facets sit on the kinds they refine.
+    /// A variant naga adds fails `node`'s match first, then the discriminant count.
     #[test]
     fn node_class_table() {
         let samples = samples();
@@ -559,6 +542,7 @@ mod tests {
                     ExprClass::CONST_CONE
                         | ExprClass::STMT_RESULT_IN_CONE
                         | ExprClass::EXPENSIVE_IN_CONE
+                        | ExprClass::OVERRIDE_IN_CONE
                 ),
                 "cone bits are Classes::of's: {expr:?}"
             );
@@ -573,13 +557,10 @@ mod tests {
             .iter()
             .filter(|e| ExprClass::node(e).any(ExprClass::ARITHMETIC))
             .count();
-        // The two math builtins plus the ten arithmetic and bitwise
-        // operators; the six comparisons and two logical operators are not.
+        // The two math builtins and the ten arithmetic and bitwise operators.
         assert_eq!(arithmetic, 12);
     }
 
-    /// The cone bits over a small arena: `a * (b + c)` with `a` a literal
-    /// and `c` a call result.
     #[test]
     fn classes_pin_the_cones() {
         let mut arena = naga::Arena::<E>::new();
@@ -613,9 +594,39 @@ mod tests {
             },
             span,
         );
+        let mut types = naga::UniqueArena::new();
+        let ty = types.insert(
+            naga::Type {
+                name: None,
+                inner: naga::TypeInner::Scalar(naga::Scalar::F32),
+            },
+            span,
+        );
+        let mut overrides = naga::Arena::<naga::Override>::new();
+        let k = overrides.append(
+            naga::Override {
+                name: None,
+                id: None,
+                ty,
+                init: None,
+            },
+            span,
+        );
+        let k = arena.append(E::Override(k), span);
+        let ak = arena.append(
+            E::Binary {
+                op: naga::BinaryOperator::Add,
+                left: a,
+                right: k,
+            },
+            span,
+        );
         let classes = Classes::of(&arena);
         assert!(classes[a].any(ExprClass::CONST_CONE));
         assert!(classes[ab].any(ExprClass::CONST_CONE));
+        assert!(classes[ak].any(ExprClass::CONST_CONE));
+        assert!(classes[ak].any(ExprClass::OVERRIDE_IN_CONE));
+        assert!(!classes[ab].any(ExprClass::OVERRIDE_IN_CONE));
         assert!(!classes[c].any(ExprClass::CONST_CONE));
         assert!(!classes[sum].any(ExprClass::CONST_CONE));
         assert!(!classes[product].any(ExprClass::CONST_CONE));

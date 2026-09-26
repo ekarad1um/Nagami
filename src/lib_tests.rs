@@ -1,9 +1,6 @@
-//! `#[path]` child of `lib.rs`, so `use super::*` reaches private items.
-
 use super::*;
 
-/// The CLI minifies on a big-stack worker; a deep-chain test overflows the
-/// default test-thread stack in debug.  A panic inside `f` is re-raised.
+/// The CLI's big-stack worker: deep chains overflow a debug test thread's stack.
 fn on_big_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
     match std::thread::Builder::new()
         .stack_size(256 * 1024 * 1024)
@@ -37,7 +34,6 @@ fn run_module_report_bytes_nonzero() {
 
 #[test]
 fn non_const_initializer_predicate_flags_binary_override_init() {
-    // `2.0 * d` stays a `Binary` init, the variant naga's wgsl-out aborts on.
     let m = io::parse_wgsl(
         "override d: f32;\
              override h = 2.0 * d;\
@@ -50,7 +46,6 @@ fn non_const_initializer_predicate_flags_binary_override_init() {
 
 #[test]
 fn ray_query_predicate_flags_module() {
-    // naga's WGSL writer has `Statement::RayQuery => unreachable!()`.
     let m = io::parse_wgsl(
             "enable wgpu_ray_query;\
              @group(0)@binding(0) var acc: acceleration_structure;\
@@ -66,8 +61,7 @@ fn ray_query_predicate_flags_module() {
 
 #[test]
 fn ray_tracing_pipeline_without_query_keeps_naga_baseline() {
-    // The writer handles pipeline stages, payloads, and builtins; skipping
-    // needlessly forgoes the byte comparison.
+    // naga's writer handles ray-tracing pipeline stages, payloads and builtins.
     let m = io::parse_wgsl(
         "enable wgpu_ray_tracing_pipeline;\
              struct P { hit: u32 }\
@@ -92,8 +86,6 @@ fn non_const_initializer_predicate_flags_binary_global_var_init() {
 
 #[test]
 fn non_const_initializer_predicate_ignores_const_foldable_inits() {
-    // The front-end folds `2.0 * 3.0` to a `Literal` and `c` is a `Constant`,
-    // both in naga's writable set.
     let m = io::parse_wgsl(
         "const c = 2.0 * 3.0;\
              var<private> g: f32 = c;\
@@ -199,8 +191,6 @@ fn generator_emit_report_consistency() {
     );
 }
 
-/// A full-fidelity run renders naga's baseline and reports the emit
-/// against it; `changed` means the output differs from the input.
 #[test]
 fn generator_emit_reports_before_bytes_only_under_full_fidelity() {
     let config = Config {
@@ -223,13 +213,9 @@ fn generator_emit_reports_before_bytes_only_under_full_fidelity() {
     assert_eq!(gen_report.changed, output.source != TRIVIAL_SHADER);
 }
 
-// MARK: End-to-end preserve_symbols tests
+// MARK: End-to-end
 
-/// Bare literal emission is safe only inside a type constructor (the type
-/// pins the component) and as the RHS of an extracted `const` (every use
-/// re-binds via abstract coercion); this stresses concrete whole-number
-/// literals in positions that break if the bare form leaks elsewhere (a
-/// standalone `let`, an `atan2` overload argument).
+/// Whole-number `f32` literals where a bare spelling retypes them (a `let`, an `atan2` argument).
 #[test]
 fn e2e_concrete_float_literals_round_trip_after_minification() {
     let src = r#"
@@ -284,9 +270,6 @@ fn e2e_preserve_symbols_struct_type_survives_mangle() {
 
 #[test]
 fn e2e_later_declarations_see_earlier_constant_names() {
-    // The declaration sections share one emission context and name each
-    // constant in it as it is emitted, so a global initializer that reuses a
-    // constant's tree prints the name instead of re-rendering it.
     let src = "const K: vec2<i32> = vec2<i32>(42, 43);\n\
                var<private> P: vec2<i32> = K;\n\
                @group(0) @binding(0) var<storage, read_write> out: array<i32>;\n\
@@ -305,9 +288,6 @@ fn e2e_later_declarations_see_earlier_constant_names() {
 
 #[test]
 fn e2e_library_constants_keep_their_concrete_type() {
-    // `const NAME = <init>` prints no `: T`, so the init text must spell the
-    // type: an abstract `1` or `vec2(42,43)` is a different constant that
-    // naga's front end folds away instead of declaring.
     let src = "const PI: f32 = 3.1415927;\n\
                const IX: i32 = 7;\n\
                const CF: f32 = 1.0;\n\
@@ -421,10 +401,6 @@ fn e2e_preserve_symbols_multiple_categories() {
     io::validate_wgsl_text(&output.source).expect("output must be valid WGSL");
 }
 
-/// Store-to-load forwarding is depth-capped (`SUBSTITUTION_DEPTH_CAP`): an
-/// unbounded reassignment tree overflows recursive consumers (render_depth,
-/// naga's writer, wasm's ~1 MB stack the big-stack worker does not cover)
-/// and ships in the output, re-charging every re-minification.
 #[test]
 fn e2e_flat_reassignment_chain_stays_depth_bounded() {
     let mut src = String::from(
@@ -455,10 +431,6 @@ fn e2e_flat_reassignment_chain_stays_depth_bounded() {
     io::validate_wgsl_text(&output.source).expect("output must be valid WGSL");
 }
 
-/// naga materialises a dynamically-indexed function-scope `const` array as
-/// a full `Compose` at the use site; once load_dedup forwards the index
-/// literal, const_fold must pick the element so the composite dies instead
-/// of shipping inline.
 #[test]
 fn e2e_const_array_with_forwarded_index_folds_to_element() {
     let src = r#"
@@ -483,10 +455,6 @@ fn e2e_const_array_with_forwarded_index_folds_to_element() {
     );
 }
 
-/// A preserved function keeps both definition and call sites: inlining the
-/// body lets `naga::compact` cull the call-less declaration, and for a
-/// `--preamble` input that body is only a stub, so the consumer's real
-/// definition would be bypassed.
 #[test]
 fn e2e_preserve_symbols_function_keeps_definition_and_call_site() {
     let src = r#"
@@ -513,14 +481,10 @@ fn e2e_preserve_symbols_function_keeps_definition_and_call_site() {
     io::validate_wgsl_text(&output.source).expect("output must be valid WGSL");
 }
 
-// MARK: Struct name collision regression tests
+// MARK: Struct name collisions
 
 #[test]
 fn e2e_struct_name_does_not_collide_with_function_params() {
-    // Function-scope names shadow module-scope type names in WGSL, so the
-    // generator's struct names must avoid the rename pass's short
-    // parameter/local names; enough globals and params here consume the
-    // early names.
     let src = r#"
             struct Data { value: f32, extra: f32 }
             @group(0) @binding(0) var<uniform> d: Data;
@@ -596,7 +560,7 @@ fn e2e_struct_name_does_not_collide_with_local_variables() {
     io::validate_wgsl_text(&output.source).expect("output must be valid WGSL");
 }
 
-// MARK: Preamble tests
+// MARK: Preamble
 
 #[test]
 fn preamble_declarations_excluded_from_output() {
@@ -624,16 +588,12 @@ fn preamble_declarations_excluded_from_output() {
         "entry point must still appear in output: {}",
         output.source
     );
-    // The output alone is incomplete; re-prepend the preamble to validate.
     let (emit_dirs, emit_body) = split_directives(&output.source);
     let (pre_dirs, pre_body) = split_directives(preamble);
     let combined = join_with_newline(&[emit_dirs, pre_dirs, pre_body, emit_body]);
     io::validate_wgsl_text(&combined).expect("output + preamble must be valid WGSL");
 }
 
-/// A body enabling `f16` behind a preamble that does not: the shipped
-/// [preamble, body] document would lack the directive, and the error says
-/// which one to move rather than quoting the self-check's re-parse.
 #[test]
 fn preamble_missing_the_bodys_enable_names_the_directive() {
     let config = Config {
@@ -646,7 +606,7 @@ fn preamble_missing_the_bodys_enable_names_the_directive() {
         Err(e) => e.to_string(),
         Ok(out) => panic!("accepted: {}", out.source),
     };
-    assert!(err.contains("add `enable f16;` to the preamble"), "{err}");
+    assert!(err.contains("the preamble lacks `enable f16;`"), "{err}");
 }
 
 #[test]
@@ -710,7 +670,7 @@ fn preamble_report_input_bytes_excludes_preamble() {
     );
 }
 
-// MARK: Error diagnostic tests
+// MARK: Error diagnostics
 
 #[test]
 fn parse_error_contains_source_annotation() {
@@ -803,10 +763,6 @@ fn atomic_compare_exchange_members_do_not_trigger_generator_rollback() {
 
 #[test]
 fn run_keeps_the_binding_array_enable_the_output_still_needs() {
-    // A source that opts into the wgpu extension is wgpu-facing: naga cannot
-    // parse the output without the directive, and tint rejects this shape
-    // (`binding_array` there takes two template arguments and a
-    // sampled-texture element), so stripping would serve neither.
     let body = |enable: &str| {
         format!(
             "{enable}\n\
@@ -830,7 +786,6 @@ fn run_keeps_the_binding_array_enable_the_output_still_needs() {
     );
     io::validate_wgsl_text(&output.source).expect("output must re-parse");
 
-    // Without the opt-in the shader targets tint, which needs no directive.
     let implicit = run(&body(""), &Config::default()).expect("run should succeed");
     assert!(
         !implicit.source.contains("enable wgpu_binding_array;"),
@@ -839,9 +794,7 @@ fn run_keeps_the_binding_array_enable_the_output_still_needs() {
     );
 }
 
-/// A directive naga's front end declines fails the run.  Deciding otherwise
-/// would take reading naga's prose, and a message it never promised to keep
-/// cannot be allowed to choose between "ship" and "fail".
+/// Only naga's error prose could tell this from a recoverable parse failure, so the run fails.
 #[test]
 fn a_directive_naga_cannot_parse_is_a_hard_error() {
     let src = "enable subgroups;\n@compute @workgroup_size(1) fn m() {}";
@@ -851,8 +804,25 @@ fn a_directive_naga_cannot_parse_is_a_hard_error() {
     assert!(matches!(err, Error::Parse(_)), "{err:?}");
 }
 
-/// Validator-reject twin: const division by zero parses but fails
-/// validation; ship compacted with the reason, not `Err`.
+/// A divisor the IR holds as a const-expression once the input's `let`s are gone is nagami's
+/// refusal, not naga's: the input is valid WGSL (a `let` is no const-expression) that nothing
+/// downstream can keep runtime.
+#[test]
+fn a_let_erased_zero_divisor_bails_out_in_nagamis_words() {
+    let src = "@group(0) @binding(0) var<storage, read_write> o: array<u32>;\
+        @compute @workgroup_size(1) fn m() { let a = 3u; let b = a + 0u; o[0] = o[1] / (b - 3u); }";
+    let output = run(src, &Config::default()).expect("bailout returns Ok");
+    let reason = output
+        .report
+        .bailout
+        .as_deref()
+        .expect("a bailout carries its reason");
+    assert!(
+        reason.starts_with("nagami cannot keep the input's `let`s runtime: "),
+        "{reason}"
+    );
+}
+
 #[test]
 fn validation_bailout_sets_reason_and_ships_compacted() {
     let src = "@compute @workgroup_size(1) fn m() { var x = 1; let d = x / 0; }";
@@ -875,7 +845,6 @@ fn validation_bailout_sets_reason_and_ships_compacted() {
         "reason must name the stage that gave up: {reason}"
     );
 
-    // Control: `Some` alone is the degradation signal.
     let ok = run(
         "@compute @workgroup_size(1) fn m() { var x = 1; let d = x / 2; }",
         &Config::default(),
@@ -884,8 +853,6 @@ fn validation_bailout_sets_reason_and_ships_compacted() {
     assert!(ok.report.bailout.is_none());
 }
 
-/// The preamble guard fires on the validation bailout too: a body-leading
-/// directive would land after the preamble's declarations.
 #[test]
 fn preamble_plus_validation_bailout_with_directives_hard_errors() {
     let src = "enable f16;\n@compute @workgroup_size(1) fn m() { var x = 1; let d = x / 0; }";
@@ -900,14 +867,7 @@ fn preamble_plus_validation_bailout_with_directives_hard_errors() {
 }
 
 // MARK: Pointer-parameter recovery
-//
-// naga's validator rejects workgroup/storage/uniform pointer arguments tint
-// accepts (unrestricted_pointer_parameters); `specialize_ptr_params` recovers
-// whole-variable call sites and the validation stand-in carries every other
-// shape, so all run the full pipeline.
 
-/// No bailout, the pass on the report, and the helper name mangled away
-/// (a surviving name would prove the pipeline was skipped).
 fn assert_ptr_param_recovered(src: &str, helper_name: &str) {
     let output = run(src, &Config::default()).expect("recovered run returns Ok");
     assert!(
@@ -942,8 +902,6 @@ fn ptr_workgroup_param_whole_var_root_is_recovered() {
     );
 }
 
-/// The spec's own directive for pointer parameters must reach the pass
-/// instead of stopping at naga's parser (wgpu #5158).
 #[test]
 fn requires_unrestricted_pointer_parameters_shader_is_recovered() {
     assert_ptr_param_recovered(
@@ -955,9 +913,6 @@ fn requires_unrestricted_pointer_parameters_shader_is_recovered() {
     );
 }
 
-/// The first clone of a specialized helper carries the helper's own name,
-/// so the name map keys it by the original and `--preserve-symbol` keeps
-/// it verbatim; a second root's clone carries a `_sp` suffix.
 #[test]
 fn ptr_param_clone_keeps_the_original_name() {
     let src = "var<workgroup> a: array<f32, 8>;\n\
@@ -993,13 +948,8 @@ fn ptr_param_clone_keeps_the_original_name() {
     assert_eq!(preserved.name_map.expect("map").functions["touch"], "touch");
 }
 
-/// Minted type names go to the most-used types first: an alias spelled
-/// dozens of times takes the earlier letter over a struct declared first
-/// but spelled once, and the output re-minifies to itself.
 #[test]
 fn type_names_are_assigned_by_use_count() {
-    // Thirty typed globals spell `vec4f` thirty times; the struct is spelled
-    // once, by the uniform.
     let globals: String = (0..30)
         .map(|i| format!("var<private> g{i}: vec4f;\n"))
         .collect();
@@ -1040,10 +990,7 @@ fn type_names_are_assigned_by_use_count() {
     );
 }
 
-/// A const composite read through a chain of element picks - arrays of
-/// arrays, an array of structs, an array of matrices - folds to its leaf
-/// once the splice puts the composite under the chain, where naga's
-/// front-end no longer sees it; a runtime index keeps its access.
+/// The splice puts each const composite under its pick chain, past naga's front-end fold.
 #[test]
 fn composite_element_chains_fold_after_splicing() {
     let src = "struct P { a: vec2u, b: u32 }\n\
@@ -1075,8 +1022,6 @@ fn composite_element_chains_fold_after_splicing() {
     );
 }
 
-/// A guard folded into `if !c { .. }` spells the negation without
-/// parentheses around a call, as the same text re-minified would.
 #[test]
 fn negated_guard_condition_spells_a_call_bare() {
     let src = "@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n\
@@ -1092,9 +1037,6 @@ fn negated_guard_condition_spells_a_call_bare() {
     );
 }
 
-/// A void helper whose tail `if` carries the returns naga's front-end
-/// synthesises is spliced once the IR drops them as the text would: one
-/// `fn` survives.
 #[test]
 fn void_helper_with_a_tail_if_is_spliced() {
     let src = "var<private> acc: u32;\n\
@@ -1105,9 +1047,6 @@ fn void_helper_with_a_tail_if_is_spliced() {
     assert_eq!(output.source.matches("fn ").count(), 1, "{}", output.source);
 }
 
-/// A single-call helper whose only early return is a pure guard is merged
-/// into one `select` return and then spliced: no definition survives, and
-/// the guard is spelled as the `select`.
 #[test]
 fn guarded_single_call_helper_is_merged_and_spliced() {
     let src = "fn safe_sqrt(x: f32) -> f32 { if (x < 0.0) { return 0.0; } return sqrt(x); }\n\
@@ -1120,10 +1059,7 @@ fn guarded_single_call_helper_is_merged_and_spliced() {
 
 #[test]
 fn ptr_param_element_chain_root_runs_the_full_pipeline() {
-    // An element-rooted pointer (`&a[i]`) carries a call-site-dependent index
-    // whole-var specialization cannot express, so the parameter survives and
-    // the stand-in validates it.  Two call sites: called once, the helper
-    // would be spliced and the parameter dissolved.
+    // Two call sites: called once, the helper would be spliced and the parameter dissolved.
     let src = "var<workgroup> a: array<f32, 64>;\n\
                fn setf(p: ptr<workgroup, f32>) { *p = 1.0; }\n\
                @compute @workgroup_size(64) fn m(@builtin(local_invocation_id) lid: vec3u) {\n\
@@ -1151,9 +1087,6 @@ fn ptr_param_element_chain_root_runs_the_full_pipeline() {
 
 #[test]
 fn library_module_pointer_helper_runs_the_full_pipeline() {
-    // No entry point, so nothing can be specialized: the stand-in is the only
-    // way in.  The shape of an FFT library module: `ptr<workgroup>` stage
-    // helpers behind a `const` size.
     let src = "const N: u32 = 8u;\n\
                fn cmul(a: vec2f, b: vec2f) -> vec2f {\n\
                  return vec2f(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);\n\
@@ -1231,9 +1164,6 @@ fn storage_pointer_parameter_keeps_its_access_mode_and_array_length() {
 
 #[test]
 fn line_comments_end_at_every_wgsl_line_break() {
-    // A `//` comment ends at any of LF/VT/FF/CR/NEL/LS/PS; ending only at `\n`
-    // swallows the statement after a lone `\r` on the bailout paths (silent
-    // loss, exit 0).
     for brk in [
         '\u{000B}', '\u{000C}', '\r', '\u{0085}', '\u{2028}', '\u{2029}',
     ] {
@@ -1248,8 +1178,6 @@ fn line_comments_end_at_every_wgsl_line_break() {
 
 #[test]
 fn compact_keeps_space_before_non_ascii_identifier() {
-    // U+2118 is XID_Start but fails `is_alphanumeric`; fusing keyword and
-    // identifier ships tint-invalid text on the bailout paths.
     let compacted = compact_wgsl_text("let \u{2118} = subgroupAdd(1.0);");
     assert!(
         compacted.starts_with("let \u{2118}"),
@@ -1257,8 +1185,6 @@ fn compact_keeps_space_before_non_ascii_identifier() {
     );
 }
 
-/// The preamble parses at its own call site, which fails the run the same way
-/// the body's does.
 #[test]
 fn a_directive_naga_cannot_parse_in_the_preamble_is_a_hard_error() {
     let config = Config {
@@ -1279,9 +1205,6 @@ fn a_directive_naga_cannot_parse_in_the_preamble_is_a_hard_error() {
 
 #[test]
 fn int16_fallback_keeps_enable_and_compacted_text_validates() {
-    // The generator has no i16/u16 spelling, so int16 modules ship via the
-    // naga fallback, whose text genuinely uses 16-bit tokens:
-    // `strip_naga_only_enables` must keep `enable wgpu_int16;`.
     let src = "enable wgpu_int16;\n\
                    @group(0) @binding(0) var<storage, read_write> o: u32;\n\
                    @compute @workgroup_size(1) fn m() {\n  var x: i16;\n  o = u32(x);\n}\n";
@@ -1305,8 +1228,6 @@ fn int16_fallback_keeps_enable_and_compacted_text_validates() {
 
 #[test]
 fn output_never_exceeds_input_without_beautify() {
-    // Hand-pre-minified input where the emit's CSE scaffolding costs more
-    // than it saves: the guard must ship the input verbatim.
     let src = "@fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f{\
             let m=mat2x2f(cos(p.x),sin(p.x),-sin(p.x),cos(p.x));return vec4f(m[0],m[1]);}";
     let output = run(src, &Config::default()).expect("run succeeds");
@@ -1316,7 +1237,6 @@ fn output_never_exceeds_input_without_beautify() {
         output.source.len(),
         src.len()
     );
-    // Beautify mode is exempt - it grows output on purpose.
     let pretty = run(
         src,
         &Config {
@@ -1345,9 +1265,6 @@ fn run_auto_enables_f16_when_used() {
 
 #[test]
 fn preprocess_preserves_wgpu_directive_with_cr_only_endings() {
-    // Lone `\r` endings must be normalised before any `.lines()` scan, or the
-    // directive strip and `enable f16;` detection see one line; naga
-    // implements `wgpu_binding_array`, so the directive itself is kept.
     let src =
         "enable wgpu_binding_array;\r@fragment fn m() -> @location(0) vec4f { return vec4f(0); }";
     let out = preprocess_source_for_naga(src);
@@ -1381,8 +1298,6 @@ fn preprocess_injects_for_real_f16_use() {
     );
 }
 
-/// Blanked, not cut: every other byte keeps its offset so naga's diagnostics
-/// still point at the user's columns.  Comments are not scanned.
 #[test]
 fn preprocess_blanks_requires_unrestricted_pointer_parameters() {
     let src = "requires unrestricted_pointer_parameters;\nfn f() {}\n";
@@ -1401,7 +1316,6 @@ fn preprocess_blanks_requires_unrestricted_pointer_parameters() {
         "only the comment's copy survives: {out:?}"
     );
 
-    // A list broken across lines keeps its line count.
     let src =
         "requires\n  unrestricted_pointer_parameters,\n  pointer_composite_access;\nfn f() {}\n";
     let out = preprocess_source_for_naga(src);
@@ -1411,11 +1325,45 @@ fn preprocess_blanks_requires_unrestricted_pointer_parameters() {
 }
 
 #[test]
+fn preprocess_blanks_a_requires_naga_does_not_implement() {
+    let src = "requires uniform_buffer_standard_layout, pointer_composite_access;\n\
+               @compute @workgroup_size(1) fn main() {}\n";
+    let out = preprocess_source_for_naga(src);
+    assert_eq!(out.len(), src.len());
+    assert!(
+        !out.contains("uniform_buffer_standard_layout")
+            && out.contains("pointer_composite_access;"),
+        "{out:?}"
+    );
+    let run = crate::run(src, &Config::default()).expect("run failed");
+    assert!(run.report.bailout.is_none(), "{:?}", run.report.bailout);
+}
+
+#[test]
+fn directives_not_in_compares_enable_names() {
+    let owned = "enable f16, clip_distances;\nrequires pointer_composite_access;";
+    assert_eq!(
+        directives_not_in("enable f16;\nenable clip_distances;", owned),
+        ""
+    );
+    assert_eq!(
+        directives_not_in("enable f16,dual_source_blending;", owned),
+        "enable dual_source_blending;\n"
+    );
+    assert_eq!(
+        directives_not_in("requires pointer_composite_access;", owned),
+        ""
+    );
+    assert_eq!(
+        directives_not_in("diagnostic(off, derivative_uniformity);", owned),
+        "diagnostic(off, derivative_uniformity);\n"
+    );
+}
+
+#[test]
 fn preprocess_does_not_duplicate_enable_f16_with_extra_whitespace() {
     let src = "enable  f16;\nfn f() -> f16 { return 0h; }\n";
     let out = preprocess_source_for_naga(src);
-    // The `enable` count locks against injecting a second normalised
-    // `enable f16;` beside the source's own spelling.
     assert_eq!(
         out.matches("enable").count(),
         1,
@@ -1429,10 +1377,6 @@ fn preprocess_does_not_duplicate_enable_f16_with_extra_whitespace() {
 
 #[test]
 fn preamble_with_enable_f16_shader() {
-    // A preamble owning `enable f16;` plus an f16 body in compact mode: the
-    // body must be directive-free (a directive after the preamble's globals
-    // is illegal WGSL), and the shipped `[preamble, output]` must validate,
-    // which exercises the `;`-aware `split_directives` on one-line output.
     let preamble = "\
             enable f16;\n\
             @group(0) @binding(0) var<uniform> bias: f16;\
@@ -1463,9 +1407,6 @@ fn preamble_with_enable_f16_shader() {
 
 #[test]
 fn preamble_missing_directive_errors_not_silent_ship() {
-    // The directive can neither live in the output (after the preamble's
-    // globals) nor be dropped, so no valid `[preamble, output]` exists; the
-    // error must name the extension.
     let preamble = "\
             @group(0) @binding(0) var<uniform> bias: f32;\
         ";
@@ -1495,8 +1436,6 @@ fn preamble_missing_directive_errors_not_silent_ship() {
 
 #[test]
 fn preamble_declares_f16_in_comma_separated_enable_list() {
-    // `f16` in a comma-separated enable list supplies the directive like a
-    // lone `enable f16;`; the missing-directive guard must not hard-error it.
     let preamble = "\
             enable f16, clip_distances;\n\
             @group(0) @binding(0) var<uniform> bias: f16;\
@@ -1525,8 +1464,6 @@ fn preamble_declares_f16_in_comma_separated_enable_list() {
 
 #[test]
 fn an_opted_in_binding_array_needs_the_enable_in_the_preamble() {
-    // The preamble owns every directive, so a wgpu-facing body whose preamble
-    // never declares the extension would ship a document naga cannot parse.
     let source = "\
             enable wgpu_binding_array;\n\
             @group(0) @binding(0) var tex: binding_array<texture_2d<f32>>;\n\
@@ -1564,9 +1501,6 @@ fn an_opted_in_binding_array_needs_the_enable_in_the_preamble() {
 
 #[test]
 fn binding_array_minifies_under_preamble_without_naga_only_enable() {
-    // tint needs no enable for binding arrays, so the shipped body omits the
-    // naga-only `enable wgpu_binding_array;` and the preamble need not
-    // declare it; the self-check must inject it for its naga re-parse only.
     let preamble = "const SCALE: f32 = 2.0;";
     let source = "\
             @group(0) @binding(0) var tex: binding_array<texture_2d<f32>, 4>;\n\
@@ -1594,7 +1528,7 @@ fn binding_array_minifies_under_preamble_without_naga_only_enable() {
     io::validate_wgsl_text(&shipped).expect("[preamble, body] must round-trip through naga");
 }
 
-// MARK: Splat elision tests
+// MARK: Splat elision
 
 fn minify_and_validate(src: &str) -> String {
     let config = Config {
@@ -1610,12 +1544,8 @@ fn minify_and_validate(src: &str) -> String {
 
 #[test]
 fn run_never_ships_invalid_wgsl_when_fallback_is_also_invalid() {
-    // When both the generator and naga's wgsl-out fallback emit text naga's
-    // frontend rejects, `run()` must error rather than ship; if a naga release
-    // accepts these forms the Ok branch simply validates clean.
     let inputs = [
-        // naga const-substitutes the f64 literal under the cast, then rejects
-        // `f32(<F64 literal>)`.
+        // naga keeps `f32(<f64 literal>)` unfolded and rejects it on re-parse.
         "@group(0) @binding(0) var<storage, read_write> s: f32;\n\
              @compute @workgroup_size(1) fn m() { let a: f64 = 0.5lf; s = f32(a); }",
         // An f16 cast whose `enable f16;` naga's backend drops.
@@ -1636,9 +1566,6 @@ fn run_never_ships_invalid_wgsl_when_fallback_is_also_invalid() {
 
 #[test]
 fn folds_f64_literal_narrowing_cast_to_valid_literal() {
-    // naga const-substitutes `let a: f64 = 2.5lf` into the cast, yielding
-    // `As { Literal(F64), convert }` whose `f32(2.5lf)` rendering naga
-    // rejects on re-parse; const_fold folds it to the converted literal.
     for (decl, stmt) in [
         ("var<storage, read_write> s: f32;", "s = f32(a);"),
         ("var<storage, read_write> s: i32;", "s = i32(a);"),
@@ -1662,9 +1589,6 @@ fn folds_f64_literal_narrowing_cast_to_valid_literal() {
 
 #[test]
 fn folds_f64_vector_narrowing_cast_to_valid_constructor() {
-    // const_fold cannot materialise the converted vector (no arena handles
-    // for the F32 components), so the generator folds the cast to a converted
-    // constructor.
     for (store_ty, decl_a, cast) in [
         ("vec2<f32>", "vec2<f64>(0.5lf, 1.5lf)", "vec2<f32>(a)"),
         (
@@ -1693,12 +1617,7 @@ fn folds_f64_vector_narrowing_cast_to_valid_constructor() {
 
 #[test]
 fn folds_int64_narrowing_cast_to_valid_literal() {
-    // `u32(<U64 literal>)` is rejected on re-parse like the f64 cast and
-    // naga's backend emits the same token; the fold wraps on narrowing
-    // (`u32(i64(-1))` is `4294967295`, not a clamped `0`), matching naga's
-    // conversion semantics.
     let cases = [
-        // (decl, cast, expected substring in the folded output)
         ("let a: u64 = 107lu;", "o = u32(a);", "107"),
         ("let a: u64 = 4294967296lu;", "o = u32(a);", "0"), // 2^32 wraps to 0
         ("let a: i64 = -1li;", "o = u32(a);", "4294967295"), // wrap, not clamp
@@ -1738,7 +1657,6 @@ fn folds_int64_narrowing_cast_to_valid_literal() {
 
 #[test]
 fn splat_elision_add_vec3f() {
-    // Scalar-vector broadcasting makes the splat redundant.
     let src = r#"
             @fragment fn main() -> @location(0) vec4f {
                 var c = vec3f(0.5, 0.6, 0.7);
@@ -1820,7 +1738,6 @@ fn splat_elision_compound_assign() {
 
 #[test]
 fn splat_elision_no_double_elide() {
-    // At most one side may elide or the sum becomes a scalar.
     let src = r#"
             @fragment fn main() -> @location(0) vec4f {
                 let a = 1.0;
@@ -1835,7 +1752,6 @@ fn splat_elision_no_double_elide() {
 
 #[test]
 fn splat_elision_skipped_when_other_is_scalar() {
-    // `1.0 * scalar` would be a scalar.
     let src = r#"
             struct S { b: f32 }
             @group(0) @binding(0) var<uniform> u: S;
@@ -1868,7 +1784,6 @@ fn splat_elision_skipped_when_other_is_scalar_rhs() {
 
 #[test]
 fn splat_elision_non_arithmetic_unchanged() {
-    // A comparison against a bare scalar is not valid WGSL.
     let src = r#"
             @fragment fn main() -> @location(0) vec4f {
                 let v = vec3f(1.0, 2.0, 3.0);
@@ -1879,12 +1794,10 @@ fn splat_elision_non_arithmetic_unchanged() {
     minify_and_validate(src);
 }
 
-// MARK: Last-store inlining tests
+// MARK: Last-store inlining
 
 #[test]
 fn last_store_inlined_when_earlier_loads_keep_var_alive() {
-    // The pre-store load keeps `m` alive; the post-store load still inlines
-    // the stored expression.
     let src = r#"
             fn helper(v: vec3<f32>) -> vec3<f32> { return v; }
             @fragment fn main() -> @location(0) vec4f {
@@ -1917,7 +1830,6 @@ fn last_store_not_inlined_when_escaped() {
 
 #[test]
 fn last_store_not_inlined_with_partial_stores() {
-    // The partial store reads the full value.
     let src = r#"
             @fragment fn main() -> @location(0) vec4f {
                 var v = vec3f(1.0, 2.0, 3.0);
@@ -1934,8 +1846,6 @@ fn last_store_not_inlined_with_partial_stores() {
 
 #[test]
 fn last_store_preserves_other_stores_to_same_var() {
-    // Only the specific dead Store may go: the conditional store feeds the
-    // final `log(1+m)` read.
     let src = r#"
             fn heavy(a: vec3f, b: vec3f) -> vec3f { return a + b; }
             struct U { v: f32 }
@@ -1959,8 +1869,6 @@ fn last_store_preserves_other_stores_to_same_var() {
 
 #[test]
 fn last_store_init_preserved_when_loop_reads_var() {
-    // The init's seeded load is forwarded, but the loop body (cache cleared)
-    // still reads the init on its first iteration.
     let src = r#"
             fn transform(v: vec3f) -> vec3f { return abs(v) - vec3f(0.7); }
             @fragment fn main() -> @location(0) vec4f {
@@ -1981,8 +1889,6 @@ fn last_store_init_preserved_when_loop_reads_var() {
 
 #[test]
 fn last_store_in_loop_not_removed() {
-    // Loads before the Store in the loop body observe it via the back-edge on
-    // the next iteration.
     let src = r#"
             fn complexSquare(a: vec2f) -> vec2f {
                 return vec2f(a.x * a.x - a.y * a.y, 2.0 * a.x * a.y);
@@ -1997,7 +1903,6 @@ fn last_store_in_loop_not_removed() {
             }
         "#;
     let out = minify_and_validate(src);
-    // `.zxy` is the second store's telltale.
     assert!(
         out.contains(".zxy"),
         "second store in loop (with .zxy swizzle) must be preserved: {out}"
@@ -2006,9 +1911,6 @@ fn last_store_in_loop_not_removed() {
 
 // MARK: Name map
 
-/// Every surviving module-scope symbol keyed by ORIGINAL name, values
-/// present in the shipped text, entry points identity, members through
-/// the generator's tables.
 #[test]
 fn name_map_maps_originals_to_shipped_names() {
     let src = "struct Params { scale_factor: f32, offset_amount: f32, }\n\
@@ -2034,8 +1936,6 @@ fn name_map_maps_originals_to_shipped_names() {
         "entry points are identity"
     );
 
-    // `compute_value` may be renamed or inlined away; either way the map
-    // must agree with the text.
     match map.functions.get("compute_value") {
         Some(new) => assert!(output.source.contains(new.as_str())),
         None => assert!(!output.source.contains("compute_value")),
@@ -2054,7 +1954,6 @@ fn name_map_maps_originals_to_shipped_names() {
     );
 }
 
-/// Preserved symbols appear as identity entries.
 #[test]
 fn name_map_preserved_symbols_are_identity() {
     let src = "@group(0) @binding(0) var<uniform> kept_name: f32;\n\
@@ -2071,7 +1970,6 @@ fn name_map_preserved_symbols_are_identity() {
     );
 }
 
-/// Absence means eliminated, never unchanged.
 #[test]
 fn name_map_omits_eliminated_declarations() {
     let src = "fn never_called() -> f32 { return 1.0; }\n\
@@ -2084,7 +1982,61 @@ fn name_map_omits_eliminated_declarations() {
     );
 }
 
-/// Bailouts ship input names: no map.
+#[test]
+fn name_map_keys_no_hoisted_constant() {
+    let src = "const _hoist1 = vec2f(3.0, 4.0);\n\
+               @group(0) @binding(0) var<storage, read_write> o: array<vec4f>;\n\
+               @group(0) @binding(1) var<storage, read_write> p: array<vec2f>;\n\
+               @compute @workgroup_size(1) fn main() {\n\
+                 o[0] = vec4f(0.2126, 0.7152, 0.0722, 0.5) * o[1];\n\
+                 o[2] = vec4f(0.2126, 0.7152, 0.0722, 0.5) + o[3];\n\
+                 o[4] = vec4f(0.2126, 0.7152, 0.0722, 0.5) - o[5];\n\
+                 p[0] = _hoist1 * p[1]; p[2] = _hoist1 + p[3]; p[4] = _hoist1 - p[5]; }";
+    let output = run(src, &Config::default()).expect("valid shader minifies");
+    let map = output.name_map.as_ref().expect("map present");
+    assert_eq!(map.constants.len(), 1, "{:?}", map.constants);
+    let user = &map.constants["_hoist1"];
+    assert!(
+        output.source.contains(&format!("const {user}=vec2f(3,4);")),
+        "{user}: {}",
+        output.source
+    );
+}
+
+#[test]
+fn dropped_abstract_constants_are_reported_where_they_are_contract() {
+    let library = "const TWO_PI = 6.2831853;\n\
+                   const SEGMENTS = 16;\n\
+                   const TINT: vec3f = vec3f(1.0, 0.5, 0.25);\n\
+                   fn angle(i: u32) -> f32 { return TWO_PI * f32(i) / f32(SEGMENTS); }";
+    let output = run(library, &Config::default()).expect("library minifies");
+    assert_eq!(output.report.dropped_constants, ["TWO_PI", "SEGMENTS"]);
+
+    let shader = "const K = 3;\n\
+                  const UNUSED = 2.5;\n\
+                  @group(0) @binding(0) var<storage, read_write> o: array<i32>;\n\
+                  @compute @workgroup_size(1) fn main() { o[0] = K; }";
+    let output = run(shader, &Config::default()).expect("shader minifies");
+    assert!(
+        output.report.dropped_constants.is_empty(),
+        "an unused declaration is no contract: {:?}",
+        output.report.dropped_constants
+    );
+    let preserved = Config {
+        preserve_symbols: vec!["UNUSED".to_owned()],
+        ..Config::default()
+    };
+    let output = run(shader, &preserved).expect("shader minifies");
+    assert_eq!(output.report.dropped_constants, ["UNUSED"]);
+
+    let rejected = "const TWO_PI = 6.2831853;\n\
+                    fn f() -> i32 { var x = 1; return x / 0; }";
+    let output = run(rejected, &Config::default()).expect("bailout returns Ok");
+    assert!(output.report.bailout.is_some(), "fixture must bail");
+    assert!(output.source.contains("TWO_PI"), "{}", output.source);
+    assert!(output.report.dropped_constants.is_empty());
+}
+
 #[test]
 fn name_map_is_none_on_bailout() {
     let src = "@compute @workgroup_size(1) fn m() { var x = 1; let d = x / 0; }";
@@ -2093,11 +2045,8 @@ fn name_map_is_none_on_bailout() {
     assert!(output.name_map.is_none());
 }
 
-// MARK: Review-round regressions
+// MARK: Preamble, name map and interface
 
-/// A preamble-declared banned helper is frozen (its text re-ships verbatim,
-/// so no specialization), and the stand-in still lets the body minify
-/// against it.
 #[test]
 fn preamble_declared_ptr_param_helper_runs_the_pipeline() {
     let preamble = "var<workgroup> sh: array<f32, 8>;\n\
@@ -2127,8 +2076,6 @@ fn preamble_declared_ptr_param_helper_runs_the_pipeline() {
     );
 }
 
-/// A constant whose every use folds away gets no declaration and must not
-/// be mapped.
 #[test]
 fn name_map_omits_constants_folded_out_of_the_text() {
     let src = "const MODULE_CONST: f32 = 3.25;\n\
@@ -2143,8 +2090,6 @@ fn name_map_omits_constants_folded_out_of_the_text() {
     }
 }
 
-/// Dead structs and naga-predeclared result types are never declared, so
-/// never mapped.
 #[test]
 fn name_map_omits_undeclared_structs() {
     let src = "struct Dead { x: f32, }\n\
@@ -2165,8 +2110,6 @@ fn name_map_omits_undeclared_structs() {
     );
 }
 
-/// An `@id` override is renameable and mapped; an `@id`-less one is the
-/// host's pipeline-constant key and must stay identity.
 #[test]
 fn name_map_covers_both_override_flavors() {
     let src = "@id(7) override numbered_override: f32 = 1.0;\n\
@@ -2190,8 +2133,6 @@ fn name_map_covers_both_override_flavors() {
 
 #[test]
 fn an_extracted_literal_never_takes_a_preserved_name() {
-    // A preamble binding that DCE prunes leaves no arena entry, so only the
-    // preserve list stands between the minted `const` and a redefinition.
     let preamble = "var<private> A: f32;\n\
                     @group(0) @binding(0) var<storage, read_write> Buf: array<f32>;";
     let src = "@compute @workgroup_size(1) fn main() {\n\
@@ -2215,10 +2156,6 @@ fn an_extracted_literal_never_takes_a_preserved_name() {
         .expect("the shipped concatenation must be valid");
 }
 
-/// A preamble struct MEMBER name lives in its struct's namespace; it must not
-/// hide a same-named user declaration.  An entry point is the silent case:
-/// nothing in the shader references it by name, so the self-check passed on
-/// the shortened body and the run reported a saving.
 #[test]
 fn preamble_member_names_do_not_hide_user_declarations() {
     let preamble = "struct Inputs { main: f32, size: vec2f }\n\
@@ -2237,10 +2174,6 @@ fn preamble_member_names_do_not_hide_user_declarations() {
     );
 }
 
-/// The preamble owns every directive, so a module-level `diagnostic(...)`
-/// only the body declares would be dropped with the directive block - and
-/// naga's validator has no uniformity analysis to notice.  It is an error;
-/// the same directive in the preamble is fine.
 #[test]
 fn preamble_run_rejects_a_body_only_diagnostic_directive() {
     let decls = "@group(0) @binding(0) var t: texture_2d<f32>;\n\
@@ -2264,10 +2197,26 @@ fn preamble_run_rejects_a_body_only_diagnostic_directive() {
     );
 }
 
-/// A resource stays in the entry point's interface after nagami's own
-/// passes kill its last read - preserved by name or not, as a phony
-/// assignment - and an unused named override stays a valid
-/// pipeline-constant key.
+#[test]
+fn a_preamble_owns_a_body_diagnostic_by_filter_not_spelling() {
+    let decls = "@group(0) @binding(0) var t: texture_2d<f32>;\n\
+                 @group(0) @binding(1) var s: sampler;";
+    let body = "diagnostic(off, derivative_uniformity);\n\
+                @fragment fn main(@location(0) uv: vec2f, @location(1) k: f32) -> @location(0) vec4f {\n\
+                  if (k > 0.5) { return textureSample(t, s, uv); }\n  return vec4f(0.0);\n}";
+    let config = Config {
+        preamble: Some(format!("diagnostic(off, derivative_uniformity,);\n{decls}")),
+        ..Default::default()
+    };
+    let output = run(body, &config).expect("the preamble owns the filter");
+    assert!(
+        output.report.bailout.is_none() && !output.source.contains("diagnostic("),
+        "{:?}: {}",
+        output.report.bailout,
+        output.source
+    );
+}
+
 #[test]
 fn preserved_resources_and_named_overrides_survive_dce() {
     let source = "@group(0) @binding(0) var<storage, read_write> a: array<u32>;\n\
@@ -2296,10 +2245,6 @@ fn preserved_resources_and_named_overrides_survive_dce() {
     );
 }
 
-/// The spec's idiom for putting a resource in the interface: every phony
-/// assignment keeps its binding, spelled `_=N;`, or `_=&N;` where the store
-/// type cannot be loaded.  The text passes the self-check, so no rung of
-/// the ladder was taken.
 #[test]
 fn phony_assignments_keep_their_bindings() {
     let source = "@group(0) @binding(0) var t: texture_2d<f32>;
@@ -2321,13 +2266,11 @@ fn phony_assignments_keep_their_bindings() {
         );
     }
     assert_eq!(output.source.matches("_=").count(), 5, "{}", output.source);
-    assert_eq!(output.source.matches("_=&").count(), 2, "{}", output.source);
+    assert_eq!(output.source.matches("_=&").count(), 3, "{}", output.source);
     let again = run(&output.source, &Config::default()).unwrap();
     assert_eq!(again.source, output.source);
 }
 
-/// A read the passes fold away was a static access: the binding, its
-/// struct and one `_=N;` stay, per entry point that had it.
 #[test]
 fn a_dead_read_keeps_the_binding_accessed_per_entry_point() {
     let source = "struct Inputs { a: f32, b: f32, c: f32 }
@@ -2343,14 +2286,12 @@ fn a_dead_read_keeps_the_binding_accessed_per_entry_point() {
     let dead = output.source.split("fn dead(").nth(1).unwrap();
     assert!(dead.starts_with(")"), "{}", output.source);
     assert!(
-        dead.split('}').next().unwrap().contains("{_="),
+        dead.split('}').next().unwrap().contains("{_=&"),
         "{}",
         output.source
     );
 }
 
-/// What the input never referenced is no access; what it referenced only
-/// beside a live reference needs no phony of its own.
 #[test]
 fn an_unreferenced_binding_goes_and_a_redundant_phony_goes() {
     let unreferenced = "@group(0) @binding(0) var<uniform> u: vec4f;
@@ -2373,8 +2314,43 @@ fn an_unreferenced_binding_goes_and_a_redundant_phony_goes() {
     assert!(output.source.len() < redundant.len());
 }
 
-/// dead_branch rebuilds the arena from the body; the pin, which no
-/// statement reaches, is rooted like naga's compactor roots it.
+#[test]
+fn an_unread_pointer_argument_keeps_its_global_accessed() {
+    for (space, decl, arg) in [
+        (
+            "storage",
+            "@group(0) @binding(0) var<storage, read_write> buf: array<u32>;",
+            "ptr<storage, array<u32>, read_write>",
+        ),
+        (
+            "uniform",
+            "@group(0) @binding(0) var<uniform> buf: mat4x4f;",
+            "ptr<uniform, mat4x4f>",
+        ),
+        (
+            "immediate",
+            "var<immediate> buf: u32;",
+            "ptr<immediate, u32>",
+        ),
+    ] {
+        let source = format!(
+            "{decl}\
+             @group(0) @binding(1) var<storage, read_write> out: array<u32>;\
+             fn f(p: {arg}, i: u32) -> u32 {{ return i * 2u; }}\
+             @compute @workgroup_size(1) fn main() {{ out[0] = f(&buf, 3u); }}"
+        );
+        let output = run(&source, &Config::default()).unwrap();
+        assert!(
+            output.report.fallback.is_none()
+                && output.report.bailout.is_none()
+                && output.source.contains(&format!("var<{space}"))
+                && output.source.contains("{_="),
+            "{space}: {}",
+            output.source
+        );
+    }
+}
+
 #[test]
 fn a_dead_branch_keeps_its_binding_accessed() {
     let source = "const DEBUG = false;
@@ -2389,15 +2365,12 @@ fn a_dead_branch_keeps_its_binding_accessed() {
     assert!(output.report.fallback.is_none() && output.report.bailout.is_none());
     assert!(!output.source.contains("if"), "{}", output.source);
     assert!(
-        output.source.contains("binding(0)") && output.source.contains("{_="),
+        output.source.contains("binding(0)") && output.source.contains("{_=&"),
         "{}",
         output.source
     );
-    assert!(!output.source.contains("_=&"), "{}", output.source);
 }
 
-/// A helper's dead read is pinned where the helper is: one phony serves
-/// every entry point that calls it, and none appears in the entry points.
 #[test]
 fn a_helper_pins_for_its_callers() {
     let source = "@group(0) @binding(0) var<uniform> u: vec4f;
@@ -2426,8 +2399,6 @@ fn a_helper_pins_for_its_callers() {
     );
 }
 
-/// A library function keeps the accesses of its call graph: the host
-/// composes it under an entry point whose interface they join.
 #[test]
 fn a_library_function_keeps_its_accesses() {
     let source = "@group(0) @binding(0) var t: texture_2d<f32>;
@@ -2443,8 +2414,6 @@ fn a_library_function_keeps_its_accesses() {
     assert_eq!(output.source.matches("_=").count(), 2, "{}", output.source);
 }
 
-/// A binding array is neither a texture nor a pointer, so its pin is its
-/// first element, `_=N[0];`, which tint accepts.
 #[test]
 fn a_binding_array_pins_by_its_first_element() {
     let source = "@group(0) @binding(0) var textures: binding_array<texture_2d<f32>, 4>;
@@ -2460,8 +2429,6 @@ fn a_binding_array_pins_by_its_first_element() {
     assert_eq!(again.source, output.source);
 }
 
-/// naga allows an immediate no bare reference, so its pin is the loaded
-/// form, `_=pc;` all the same; a helper's serves every caller.
 #[test]
 fn an_immediate_pins_as_its_load() {
     let source = "var<immediate> a: i32;
@@ -2491,10 +2458,6 @@ fn an_immediate_pins_as_its_load() {
     assert_eq!(again.source, output.source);
 }
 
-/// The emitter drops a statement of its own accord - the no-op `p = p`,
-/// where naga's front end left it - so the pin is decided by what the
-/// text rendered, not by what the arena holds: the generator's own text
-/// keeps the access, and no rung of the ladder is taken.
 #[test]
 fn an_identity_store_the_emitter_drops_keeps_the_binding_accessed() {
     let source = "struct S { m: mat2x2<f32> }
@@ -2507,13 +2470,12 @@ fn an_identity_store_the_emitter_drops_keeps_the_binding_accessed() {
         output.report
     );
     assert!(
-        output.source.contains("binding(0)") && output.source.ends_with("fn f(){_=A;}"),
+        output.source.contains("binding(0)") && output.source.ends_with("fn f(){_=&A;}"),
         "{}",
         output.source
     );
 }
 
-/// The module API carries the accesses in the IR.
 #[test]
 fn run_module_keeps_a_dead_read_accessed() {
     let source = "@group(0) @binding(0) var<uniform> u: vec4f;
@@ -2526,8 +2488,7 @@ fn run_module_keeps_a_dead_read_accessed() {
     assert_eq!(pins.len(), 2);
 }
 
-/// A mesh shader: the generator refuses the stage, so naga's emitter prints
-/// the renamed IR (a known loss) - the fixture for the fallback rung.
+/// A mesh stage, which the generator refuses: the fixture for naga's fallback rung.
 const MESH_FALLBACK_SRC: &str = "enable wgpu_mesh_shader;\n\
     @group(0) @binding(0) var<uniform> tint: vec4f;\n\
     struct V { @builtin(position) p: vec4f, @location(0) c: vec3f }\n\
@@ -2537,10 +2498,6 @@ const MESH_FALLBACK_SRC: &str = "enable wgpu_mesh_shader;\n\
     var<workgroup> mo: M;\n\
     @mesh(mo) @workgroup_size(1) fn ms() { mo.v[0] = V(tint, tint.xyz); mo.nv = 1u; mo.np = 1u; }\n";
 
-/// The naga-emitter fallback prints the RENAMED module: the name map applies
-/// and the report names the fallback (both were `null`; the web build had no
-/// signal), and the `generator_emit` entry reports the fallback as rolled
-/// back and the output as changed, which the renamed text is.
 #[test]
 fn naga_fallback_reports_itself_and_keeps_the_name_map() {
     let src = MESH_FALLBACK_SRC;
@@ -2572,16 +2529,13 @@ fn naga_fallback_reports_itself_and_keeps_the_name_map() {
     );
 }
 
-/// naga's writer failing on the fallback rung is the second diagnosis:
-/// the error names the generator's own failure too, which is the one to
-/// act on.
 #[test]
 fn a_failing_writer_on_the_fallback_rung_keeps_the_generators_diagnosis() {
     let writer_fails = || Err(Error::Emit("writer: no arm for this expression".into()));
     let not_blocked = || None;
     let self_check = |text: &str| io::validate_wgsl_text(text);
-    let err = resolve_generator_output(
-        Err(Error::Emit("generator: unsupported image class".into())),
+    let outcome = resolve_generator_output(
+        Err(Error::Emit("unsupported image class".into())),
         &writer_fails,
         None,
         None,
@@ -2590,9 +2544,8 @@ fn a_failing_writer_on_the_fallback_rung_keeps_the_generators_diagnosis() {
         &not_blocked,
         &self_check,
     )
-    .err()
-    .expect("no rung ships");
-    let text = err.to_string();
+    .expect("the compacted input ships");
+    let text = outcome.untextable_reason.expect("a bailout");
     assert!(
         text.contains("generator: unsupported image class")
             && text.contains("writer: no arm for this expression"),
@@ -2600,27 +2553,31 @@ fn a_failing_writer_on_the_fallback_rung_keeps_the_generators_diagnosis() {
     );
 }
 
-/// naga's namer prints `fs1` as `fs1_`: a fallback that respells an entry
-/// point, a named override or a preserved symbol is refused.
 #[test]
 fn naga_fallback_never_respells_the_interface() {
-    let src = MESH_FALLBACK_SRC.replace("fn ms()", "fn ms1()");
-    let err = run(&src, &Config::default())
-        .err()
-        .expect("no rung ships a respelled entry point");
-    assert!(err.to_string().contains("`ms1` as `ms1_`"), "{err}");
-    let with_override = MESH_FALLBACK_SRC
-        .replace("V(tint,", "V(tint * o1,")
-        .replace("@group(0)", "override o1: f32 = 1.0;\n@group(0)");
-    let err = run(&with_override, &Config::default())
-        .err()
-        .expect("no rung ships a respelled override");
-    assert!(err.to_string().contains("`o1` as `o1_`"), "{err}");
+    for (src, name) in [
+        (MESH_FALLBACK_SRC.replace("fn ms()", "fn ms1()"), "ms1"),
+        (
+            MESH_FALLBACK_SRC
+                .replace("V(tint,", "V(tint * o1,")
+                .replace("@group(0)", "override o1: f32 = 1.0;\n@group(0)"),
+            "o1",
+        ),
+    ] {
+        let out = run(&src, &Config::default()).expect("the compacted input ships");
+        assert!(
+            out.report
+                .bailout
+                .as_deref()
+                .is_some_and(|b| b.contains(&format!("`{name}` as `{name}_`")))
+                && !out.source.contains(&format!("{name}_")),
+            "{:?}: {}",
+            out.report.bailout,
+            out.source
+        );
+    }
 }
 
-/// `@interpolate(per_vertex)` needs naga's `wgpu_per_vertex` extension, and
-/// the generator's directive census carries it: the text stands without
-/// the fallback.
 #[test]
 fn per_vertex_interpolation_keeps_its_enable() {
     let src = "enable wgpu_per_vertex;\n\
@@ -2641,8 +2598,6 @@ fn per_vertex_interpolation_keeps_its_enable() {
     );
 }
 
-/// Preamble member names are preserved as MEMBER names only: a body function
-/// sharing one is renamed and its pointer parameter still specialized.
 #[test]
 fn preamble_member_names_do_not_freeze_body_functions() {
     let preamble = "struct Params { bump: f32, k: u32 }\n\
@@ -2667,9 +2622,6 @@ fn preamble_member_names_do_not_freeze_body_functions() {
     );
 }
 
-/// A parse label reports the caller's coordinates: the `enable f16;` line
-/// `run` injects and a spliced preamble are subtracted out; the preamble's
-/// own labels stay relative to the preamble text.
 #[test]
 fn parse_error_location_is_in_the_callers_coordinates() {
     let Err(err) = run("fn bad { }", &Config::default()) else {
@@ -2700,8 +2652,6 @@ fn parse_error_location_is_in_the_callers_coordinates() {
     assert!(err.location().is_some(), "{err}");
 }
 
-/// `preserve_interface` keeps what a by-name host reads (bound globals,
-/// overrides, reached struct types and members) and nothing else.
 #[test]
 fn preserve_interface_keeps_host_visible_names_only() {
     let src = "struct Light { color: vec3f, radius: f32 }\n\
@@ -2717,8 +2667,7 @@ fn preserve_interface_keeps_host_visible_names_only() {
             return camera.view * vec4f(c, helper(c));\n\
         }";
     let plain = run(src, &Config::default()).expect("minifies").source;
-    // An `@id`-less override is already kept by role (`BIAS`); the rest is
-    // renamed under the default profile.
+    // An `@id`-less override is kept by role (`BIAS`); the rest renames by default.
     for name in ["camera", "Camera", "lights", "SCALE"] {
         assert!(
             !plain.contains(name),
@@ -2747,12 +2696,8 @@ fn preserve_interface_keeps_host_visible_names_only() {
     }
 }
 
-// MARK: Pass-order and driver regressions
+// MARK: Pass order and driver
 
-/// `resugar_short_circuits` rebuilds the arena (renumbering every handle),
-/// so the forwarder's index bounds must be sized after it: a stale table
-/// let a const out-of-bounds forward through and the whole dead_branch run
-/// rolled back, every sweep, until `compact` had culled the dead handle.
 #[test]
 fn dead_branch_sizes_its_index_bounds_after_the_resugar() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\
@@ -2771,10 +2716,6 @@ fn dead_branch_sizes_its_index_bounds_after_the_resugar() {
     );
 }
 
-/// An unevaluable index slot is declined only where a zero-init local's
-/// fold could make it const: `a[select(z + 4u, 0u, runtime)]` stays
-/// runtime whatever `z` folds to, so the fold inside it is free (and the
-/// output is what a second pass would have produced anyway).
 #[test]
 fn an_index_slot_with_a_runtime_leaf_folds_its_zero_local() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\
@@ -2794,10 +2735,6 @@ fn an_index_slot_with_a_runtime_leaf_folds_its_zero_local() {
     assert_eq!(first, second, "idempotent");
 }
 
-/// `const_hoist` counts a vector only where it renders: one `const_fold`
-/// materialised at `arr[1]` and then folded away with its `.z` reader is
-/// emitted but consumed by nothing, and hoisting it made a `const` with a
-/// single live use.
 #[test]
 fn const_hoist_ignores_an_unreferenced_materialised_vector() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<f32>;\
@@ -2813,8 +2750,6 @@ fn const_hoist_ignores_an_unreferenced_materialised_vector() {
     assert_eq!(first, second, "idempotent");
 }
 
-/// Two sites of one long vector pay for a shared `const` once the render
-/// confirms it, so `const_hoist` no longer waits for a third site.
 #[test]
 fn a_two_site_vector_constant_is_hoisted_when_the_output_shrinks() {
     let src = "@group(0) @binding(0) var<storage, read_write> o: array<vec4f>;\
@@ -2831,11 +2766,6 @@ fn a_two_site_vector_constant_is_hoisted_when_the_output_shrinks() {
     assert_eq!(first, second, "idempotent");
 }
 
-/// The zero of a vector type is a `ZeroValue`: pre-emit, so the emitter
-/// never `let`-binds it and every use spells `vec4f()` (or the alias's
-/// `B()`).  Six such uses share one `const`; the shortlist prices them at
-/// the full spelling because the alias they alone justified goes with
-/// them, and the render confirms.  A re-parse keeps the constant.
 #[test]
 fn repeated_zero_vectors_are_hoisted_to_one_constant() {
     let src = "@group(0) @binding(0) var<storage, read_write> o: array<vec4f>;\
@@ -2853,10 +2783,6 @@ fn repeated_zero_vectors_are_hoisted_to_one_constant() {
     assert_eq!(first, second, "idempotent");
 }
 
-/// `let z = vec2f();` names one `ZeroValue` the body uses five times; the
-/// emitter cannot bind it (no `Emit`), so one site rendered five times
-/// hoists as five sites would - the model must not take the `let` the
-/// emitter never writes.
 #[test]
 fn a_zero_vector_bound_in_the_source_is_hoisted() {
     let src = "@group(0) @binding(0) var<storage, read_write> o: array<vec2f>;\
@@ -2873,8 +2799,6 @@ fn a_zero_vector_bound_in_the_source_is_hoisted() {
     assert_eq!(first, second, "idempotent");
 }
 
-/// The same five uses with the zero spelled lane by lane: the fold makes
-/// one `ZeroValue` of the `Compose`, and the constant follows.
 #[test]
 fn a_zero_vector_spelled_with_lanes_hoists_alike() {
     let src = "@group(0) @binding(0) var<storage, read_write> o: array<vec2f>;\
@@ -2891,7 +2815,6 @@ fn a_zero_vector_spelled_with_lanes_hoists_alike() {
     assert_eq!(first, second, "idempotent");
 }
 
-/// Two zero vectors cannot pay for a declaration; no render is spent.
 #[test]
 fn two_zero_vectors_stay_inline() {
     let src = "@group(0) @binding(0) var<storage, read_write> o: array<vec4f>;\
@@ -2902,8 +2825,6 @@ fn two_zero_vectors_stay_inline() {
     assert!(!first.contains("const "), "nothing pays: {first}");
 }
 
-/// A short vector at two sites costs more as a declaration than it saves;
-/// the per-site model declines it before any render.
 #[test]
 fn a_two_site_hoist_that_cannot_pay_is_declined() {
     let src = "@group(0) @binding(0) var<storage, read_write> o: array<vec2f>;\
@@ -2913,11 +2834,6 @@ fn a_two_site_hoist_that_cannot_pay_is_declined() {
     assert!(!first.contains("const "), "nothing pays: {first}");
 }
 
-/// Four `vec3f(.125)` share a `const` (beside a vector operand such a
-/// value collapses to its scalar, which the render sees and the per-site
-/// model does not - that group is declined by the trial), and a matrix
-/// built from constant columns hoists as ONE constant: its columns render
-/// through it, never on their own.
 #[test]
 fn repeated_splat_values_and_nested_constant_constructors_are_hoisted_whole() {
     let splat = "@group(0) @binding(0) var<storage, read_write> o: array<vec3f>;\
@@ -2950,10 +2866,6 @@ fn repeated_splat_values_and_nested_constant_constructors_are_hoisted_whole() {
     );
 }
 
-/// A value the module already declares as a `const` anchors its sites: they
-/// reference it and no twin is minted - the source's own constant here, and
-/// on a re-minification the constant the first pass hoisted, whose value a
-/// fold over it rebuilds.
 #[test]
 fn sites_of_a_declared_constant_reference_it_instead_of_a_twin() {
     let src = "const K = vec3f(1.5, 2.5, 3.5);\
@@ -2969,8 +2881,6 @@ fn sites_of_a_declared_constant_reference_it_instead_of_a_twin() {
     );
 }
 
-/// `var v = K;` needs no `: T` when `K` is a named constant of a concrete
-/// type: its declaration fixes the type the way a constructor would.
 #[test]
 fn a_var_initialised_from_a_named_constant_elides_its_type() {
     let src = "const K = vec3f(1.5, 2.5, 3.5);\
@@ -2991,9 +2901,6 @@ fn a_var_initialised_from_a_named_constant_elides_its_type() {
     );
 }
 
-/// A module-level `diagnostic(...)` directive hands every function the
-/// module's filter leaf, which is the caller's too: the splice is still
-/// free.  Only a helper carrying its own `@diagnostic` keeps its call.
 #[test]
 fn a_module_diagnostic_directive_does_not_block_splicing() {
     let src = "diagnostic(off, derivative_uniformity);\
@@ -3012,10 +2919,6 @@ fn a_module_diagnostic_directive_does_not_block_splicing() {
     );
 }
 
-/// A parse label at the end of a body a preamble splice terminated with a
-/// newline clamps to the source's end instead of dropping the location, and
-/// a lone-CR source resolves its position on the normalised text (the one
-/// naga counted lines in).
 #[test]
 fn parse_locations_survive_a_trailing_label_and_lone_cr_endings() {
     let config = Config {
@@ -3037,7 +2940,6 @@ fn parse_locations_survive_a_trailing_label_and_lone_cr_endings() {
     assert_eq!(loc.line_number, 3);
 }
 
-/// A run cut short by `opt_bisect_limit` is no fixed point.
 #[test]
 fn a_bisect_cut_reports_not_converged() {
     let src = "@group(0) @binding(0) var<storage, read_write> out: array<f32>;\
@@ -3054,12 +2956,28 @@ fn a_bisect_cut_reports_not_converged() {
     assert!(!output.report.converged, "{:?}", output.report.sweeps);
 }
 
-/// naga is `no_std` and folds `f32` builtins through the `libm` crate; if
-/// any dependency in its closure links `std` (`half` with its default
-/// features would), rustc resolves the same calls to the platform's libm,
-/// whose `coshf(1)` is a last ULP off on macOS - a parse-time fold the
-/// wasm build cannot follow.  `Cargo.toml` keeps `half` at
-/// `default-features = false`; this pins the fold that showed it.
+#[test]
+fn a_bisect_cut_between_forwarding_and_folding_keeps_a_builtin_typed() {
+    // Forwarded, not yet folded: `reverseBits(1)` would be an i32 (-2^31 where the u32 is 2^31).
+    let src = "@group(0) @binding(0) var<storage, read_write> o: array<f32>;\
+        @compute @workgroup_size(1) fn main() { var v = 1u; o[0] = f32(reverseBits(v)); }";
+    for limit in 0..6 {
+        let config = Config {
+            trace: config::TraceConfig {
+                opt_bisect_limit: Some(limit),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let out = run(src, &config).expect("minifies").source;
+        assert!(!out.contains("reverseBits(1)"), "limit {limit}: {out}");
+    }
+}
+
+/// naga is `no_std` and folds `f32` builtins through the `libm` crate; a dependency linking
+/// `std` (`half` with default features) routes them to the platform's libm, whose `coshf(1)`
+/// is a last ULP off on macOS, a parse-time fold the wasm build cannot follow.  `Cargo.toml`
+/// keeps `half` at `default-features = false`.
 #[test]
 fn nagas_f32_builtins_fold_through_the_libm_crate() {
     let module = io::parse_wgsl(
@@ -3079,5 +2997,311 @@ fn nagas_f32_builtins_fold_through_the_libm_crate() {
     assert_eq!(
         folded, [0x3fc5_83aa; 4],
         "cosh(1f) must fold to 1.5430806 (libm), not the platform's 1.5430807"
+    );
+}
+
+/// `A` leaves a payload pin in this thread's cached validator, so `B` takes the fresh retry.
+#[test]
+fn a_fresh_validator_retry_keeps_the_static_error_check() {
+    const A: &str = r#"
+enable wgpu_ray_tracing_pipeline;
+struct HitCounters { hit_num: u32, selected_hit: u32 }
+var<ray_payload> hit_num: HitCounters;
+@group(0) @binding(0) var acc_struct: acceleration_structure;
+@ray_generation fn ray_gen_main(@builtin(ray_invocation_id) id: vec3<u32>) {
+    hit_num = HitCounters();
+    traceRay(acc_struct, RayDesc(RAY_FLAG_NONE, 0xff, 0.01, 100.0, vec3(0.0), vec3(f32(id.x))), &hit_num);
+}
+"#;
+    const B: &str = r#"
+enable wgpu_ray_tracing_pipeline;
+struct Pad { a: vec4<f32>, b: vec2<i32> }
+@group(0) @binding(1) var<uniform> pad: Pad;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+struct HitCounters { hit_num: u32, selected_hit: u32 }
+var<ray_payload> hit_num: HitCounters;
+@group(0) @binding(0) var acc_struct: acceleration_structure;
+@ray_generation fn ray_gen_main(@builtin(ray_invocation_id) id: vec3<u32>) {
+    hit_num = HitCounters();
+    let x = pad.b + vec2<i32>(i32(id.x), 1);
+    let z = vec2<i32>();
+    out[1] = u32((x / z).y);
+    traceRay(acc_struct, RayDesc(RAY_FLAG_NONE, 0xff, 0.01, 100.0, vec3(0.0), pad.a.xyz), &hit_num);
+}
+"#;
+    let alone = std::thread::spawn(|| run(B, &Config::default()).map(|o| o.report.bailout))
+        .join()
+        .expect("the run returns");
+    assert!(matches!(alone, Ok(Some(_))), "{alone:?}");
+    run(A, &Config::default()).expect("A minifies");
+    let after = run(B, &Config::default()).expect("B bails out after A too");
+    assert!(after.report.bailout.is_some());
+}
+
+/// `test` on the stack the library runs on (the wasm build's 16 MB; the CLI's worker has more):
+/// a debug build's frames overflow a test thread's 2 MB on a nest past tint's depth.
+fn on_a_deep_stack(test: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(test)
+        .expect("spawns")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// A store at each level keeps the nest past tint's statement depth unmerged.
+#[test]
+fn a_doubly_failing_run_names_both_failures() {
+    on_a_deep_stack(|| {
+        let levels = 70;
+        let nested: String = (0..levels)
+            .map(|i| format!("if o[{i}] > 0u {{ o[{}] = 1u; ", i + 100))
+            .collect();
+        let src = format!(
+            "@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n\
+             @compute @workgroup_size(1) fn main() {{ {nested}o[0] = 2u;{} }}",
+            " }".repeat(levels)
+        );
+        let out = run(&src, &Config::default()).expect("the compacted input ships");
+        let bailout = out.report.bailout.unwrap_or_default();
+        assert!(
+            bailout.contains("generator output fails the self-check: statement nesting depth")
+                && bailout.contains("; naga's text fails it too: statement nesting depth"),
+            "{bailout}"
+        );
+    });
+}
+
+/// The never-grow guard ships the input only where tint takes it: 127 nested calls pass naga but
+/// not tint's parser, so the larger generator text (depth 66) ships.
+#[test]
+fn a_larger_output_ships_over_an_input_past_tint_depth() {
+    on_a_deep_stack(|| {
+        let src = format!(
+            "@group(0)@binding(0)var<storage,read_write>o:array<f32>;\
+             @compute@workgroup_size(1)fn main(){{o[0]={}o[1]{};}}",
+            "sin(".repeat(127),
+            ")".repeat(127)
+        );
+        assert!(text::parse_depth(&src) > text::TINT_MAX_PARSE_DEPTH);
+        let out = run(&src, &Config::default()).expect("run failed");
+        assert_ne!(out.source, src);
+        assert!(text::parse_depth(&out.source) <= text::TINT_MAX_PARSE_DEPTH);
+    });
+}
+
+#[test]
+fn a_verbatim_ship_keeps_the_generator_failure() {
+    let failure = "generator output fails the self-check: statement nesting depth 161 exceeds tint's limit \
+         of 127";
+    let fallback = || Some(failure.to_string());
+    let mut report = Report::new(10);
+    assert_eq!(
+        settle_fallback(fallback(), false, &mut report).as_deref(),
+        Some(failure)
+    );
+    assert!(report.bailout.is_none());
+    assert_eq!(settle_fallback(fallback(), true, &mut report), None);
+    assert!(
+        report.bailout.as_deref().is_some_and(
+            |b| b.starts_with(&format!("{failure};")) && b.ends_with("larger than the input")
+        ),
+        "{:?}",
+        report.bailout
+    );
+    let mut clean = Report::new(10);
+    assert_eq!(settle_fallback(None, true, &mut clean), None);
+    assert!(
+        clean.bailout.is_none(),
+        "a clean verbatim ship stays silent"
+    );
+}
+
+/// The generator cannot spell `i16`, and naga's writer would respell `val_i16_2` as `val_i16_2_`.
+#[test]
+fn a_blocked_naga_rung_falls_to_the_compacted_input() {
+    let src = "enable wgpu_int16;\n\
+               struct S { val_i16_2: vec2<i16>, other: u32 }\n\
+               @group(0) @binding(0) var<storage, read_write> buf: S;\n\
+               @compute @workgroup_size(1) fn main() { buf.other = u32(buf.val_i16_2.x) + 1u; }";
+    let config = Config {
+        preserve_interface: true,
+        ..Config::default()
+    };
+    let out = run(src, &config).expect("a valid input ships");
+    assert!(
+        out.report
+            .bailout
+            .as_deref()
+            .is_some_and(|b| b.contains("cannot stand in"))
+            && out.source.contains("val_i16_2:"),
+        "{:?}: {}",
+        out.report.bailout,
+        out.source
+    );
+}
+
+#[test]
+fn the_compacted_input_takes_the_bailouts_preamble_rule() {
+    let body = "struct S { val_i16_2: vec2<i16>, other: u32 }\n\
+                @group(0) @binding(0) var<storage, read_write> buf: S;\n\
+                @compute @workgroup_size(1) fn main() { buf.other = u32(buf.val_i16_2.x) + 1u; }";
+    let config = |preamble: &str| Config {
+        preserve_interface: true,
+        preamble: Some(preamble.to_string()),
+        ..Config::default()
+    };
+    let directives_only = config("enable wgpu_int16; // the preamble's\n");
+    let out = run(body, &directives_only).expect("a body without directives ships");
+    assert!(
+        out.report
+            .bailout
+            .as_deref()
+            .is_some_and(|b| b.contains("cannot stand in"))
+            && out.source.contains("val_i16_2:")
+            && !out.source.contains("enable"),
+        "{:?}: {}",
+        out.report.bailout,
+        out.source
+    );
+    let with_directive = format!("enable wgpu_int16;\n{body}");
+    let out = run(&with_directive, &directives_only).expect("its directives follow directives");
+    assert!(
+        out.report.bailout.is_some() && out.source.starts_with("enable wgpu_int16;"),
+        "{:?}: {}",
+        out.report.bailout,
+        out.source
+    );
+    match run(
+        &with_directive,
+        &config("enable wgpu_int16;\nconst K = 1u;"),
+    ) {
+        Err(err) => assert!(err.to_string().contains("cannot stand in"), "{err}"),
+        Ok(out) => panic!("a body directive ships after the preamble: {}", out.source),
+    }
+}
+
+#[test]
+fn an_f16_literal_after_a_trailing_dot_is_seen() {
+    // (naga rejects a hex f16 literal whatever the enable.)
+    for lit in ["1.h", "1.e4h"] {
+        let src = format!(
+            "@group(0) @binding(0) var<storage, read_write> o: array<f16>;\
+             @compute @workgroup_size(1) fn main() {{ let a = {lit}; o[0] = a * o[1]; }}"
+        );
+        let out = run(&src, &Config::default()).unwrap_or_else(|e| panic!("{lit}: {e}"));
+        assert!(
+            out.source.starts_with("enable f16;") && out.report.bailout.is_none(),
+            "{lit}: {}",
+            out.source
+        );
+    }
+}
+
+#[test]
+fn a_64_bit_shift_by_a_literal_past_32_runs_the_pipeline() {
+    let src = "@group(0) @binding(0) var<storage, read_write> sb: array<i64, 4>;\n\
+               @compute @workgroup_size(1) fn main() {\n\
+                 var one = 1li; var k = 40u; sb[0] = one << 40u; sb[1] = one << k; sb[2] = sb[0] + sb[1]; }";
+    let out = run(src, &Config::default()).expect("run failed");
+    assert!(
+        out.report.bailout.is_none() && out.source.contains("=1099511627776;"),
+        "{:?} {}",
+        out.report.bailout,
+        out.source
+    );
+}
+
+#[test]
+fn a_bodys_directives_ship_under_a_preamble_that_declares_nothing() {
+    let config = |preamble: &str| Config {
+        preamble: Some(preamble.to_string()),
+        ..Config::default()
+    };
+    let f16 = "enable f16;\n@group(0) @binding(0) var<storage, read_write> o: array<f16>;\n\
+               @compute @workgroup_size(1) fn main() { o[0] = o[1] * 2.0h; }";
+    for preamble in [
+        "diagnostic(off, derivative_uniformity);\n",
+        "// a comment\n",
+    ] {
+        let out = run(f16, &config(preamble)).expect("the body's own enable is valid here");
+        assert!(
+            out.report.bailout.is_none()
+                && out.report.fallback.is_none()
+                && out.source.starts_with("enable f16;")
+                && !out.source.contains("diagnostic"),
+            "{preamble:?}: {:?} {}",
+            out.report.bailout,
+            out.source
+        );
+    }
+    let diag = "diagnostic(off, derivative_uniformity);\n\
+                @group(0) @binding(1) var t: texture_2d<f32>; @group(0) @binding(2) var s: sampler;\n\
+                @fragment fn fs(@location(0) uv: vec2f, @location(1) k: f32) -> @location(0) vec4f {\n\
+                  var c = vec4f(0.0); if (uv.x > k) { c = textureSample(t, s, uv); } return c; }";
+    let out = run(diag, &config("enable f16;\n")).expect("the body's own diagnostic is valid here");
+    assert!(
+        out.report.bailout.is_none()
+            && out.report.fallback.is_none()
+            && out
+                .source
+                .starts_with("diagnostic(off,derivative_uniformity);")
+            && !out.source.contains("enable"),
+        "{:?} {}",
+        out.report.bailout,
+        out.source
+    );
+    // The compacted rung: naga rejects the body, which ships with its enable.
+    let rejected = "enable f16;\n@group(0) @binding(0) var<storage, read_write> o: array<i32>;\n\
+                    var<private> h: f16;\n\
+                    @compute @workgroup_size(1) fn main() { var x = o[0]; let z = 0; o[1] = x / z + i32(h); }";
+    let out = run(
+        rejected,
+        &config("diagnostic(off, derivative_uniformity);\n"),
+    )
+    .expect("the compacted body keeps its enable");
+    assert!(
+        out.report.bailout.is_some() && out.source.starts_with("enable f16;"),
+        "{:?} {}",
+        out.report.bailout,
+        out.source
+    );
+    for src in [f16, rejected] {
+        let err = match run(src, &config("const K = 1u;")) {
+            Err(err) => err,
+            Ok(out) => panic!("a declaring preamble owns them: {}", out.source),
+        };
+        assert!(err.to_string().contains("preamble"), "{err}");
+    }
+}
+
+#[test]
+fn the_compacted_input_needs_the_preamble_to_enable_its_extensions() {
+    let body = "struct V { @builtin(position) p: vec4f }\n\
+                struct P { @builtin(point_index) i: u32 }\n\
+                struct M { @builtin(vertices) v: array<V, 1>, @builtin(primitives) q: array<P, 1>, \
+                @builtin(vertex_count) nv: u32, @builtin(primitive_count) np: u32 }\n\
+                var<workgroup> mo: M;\n\
+                var<workgroup> h: f16;\n\
+                @mesh(mo) @workgroup_size(1) fn ms() {\
+                  h = f16(t.x); mo.v[0] = V(t * f32(h)); mo.nv = 1u; mo.np = 1u; }";
+    let config = |preamble: String| Config {
+        preamble: Some(preamble),
+        ..Config::default()
+    };
+    let pre = "enable wgpu_mesh_shader;\n@group(0) @binding(0) var<uniform> t: vec4f;";
+    match run(body, &config(pre.to_string())) {
+        Err(err) => assert!(
+            err.to_string().contains("the preamble lacks `enable f16;`"),
+            "{err}"
+        ),
+        Ok(out) => panic!("an f16 body ships without `enable f16;`: {}", out.source),
+    }
+    let out = run(body, &config(format!("enable f16;\n{pre}"))).expect("the preamble enables f16");
+    assert!(
+        out.report.bailout.is_some() && out.source.contains("h:f16"),
+        "{:?}: {}",
+        out.report.bailout,
+        out.source
     );
 }

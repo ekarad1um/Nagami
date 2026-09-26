@@ -14,6 +14,7 @@
     outputBytes: number;
     bailout: string | null;
     fallback: string | null;
+    dropped: string[];
     nameMap: NameMap | null;
     wrap: boolean;
   }
@@ -23,6 +24,7 @@
     outputBytes: 0,
     bailout: null,
     fallback: null,
+    dropped: [],
     nameMap: null,
     wrap: true,
   };
@@ -83,6 +85,11 @@
           // field; the report is read structurally so both type-check.
           fallback:
             (r.output.report as { fallback?: string | null }).fallback ?? null,
+          // Packages up to 2026.10.2 have no `droppedConstants`: read
+          // structurally, as `fallback` is.
+          dropped:
+            (r.output.report as { droppedConstants?: string[] | null })
+              .droppedConstants ?? [],
           nameMap: r.output.nameMap,
           wrap: config.beautify !== true,
         }
@@ -190,6 +197,7 @@
   {error}
   bailout={result.bailout}
   fallback={result.fallback}
+  dropped={result.dropped}
   {loading}
   {optionsOpen}
   onToggleOptions={() => (optionsOpen = !optionsOpen)}

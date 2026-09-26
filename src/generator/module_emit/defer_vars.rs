@@ -1,15 +1,11 @@
-//! Deferred-variable and for-loop-variable analysis: which locals can
-//! defer their declaration to their first whole store (any initializer
-//! is provably dead there), and which loop counters can be absorbed
-//! into a `for` header.
+//! Which locals declare at their first whole store instead of the body's top, and which a `for`
+//! header declares.
 
 use crate::handle_set::HandleSet;
 use crate::passes::expr_util::root_local_var;
 
-/// Mark in `seen` every local `block` references anywhere in its subtree.  A
-/// value read is a `Load` in an `Emit` range (`expr_reads`); every other
-/// reference is a pointer chain in a statement operand, which
-/// `root_local_var` roots (value operands root nothing).
+/// Marks in `seen` every local `block`'s subtree references: a value read is a `Load` in an
+/// `Emit` range, any other reference a pointer operand `root_local_var` roots.
 fn collect_block_local_refs(
     block: &naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -32,9 +28,7 @@ fn collect_block_local_refs(
     });
 }
 
-/// Per-expression: the local a `Load` reads through.  Both scans below index
-/// by expression and building it is a whole pass over the arena, so it is
-/// built once here.
+/// Per expression, the local a `Load` reads through.
 fn load_source_locals(func: &naga::Function) -> Vec<Option<naga::Handle<naga::LocalVariable>>> {
     let mut expr_reads = vec![None; func.expressions.len()];
     for (eh, expr) in func.expressions.iter() {
@@ -47,15 +41,10 @@ fn load_source_locals(func: &naga::Function) -> Vec<Option<naga::Handle<naga::Lo
     expr_reads
 }
 
-/// `(deferrable, dead)` bitmaps indexed by local handle: locals whose
-/// declaration can defer to their first `Store` (at any depth), and locals never
-/// referenced.  A local defers when its first reference in a block (reads,
-/// writes and sub-block references alike) is a direct whole-variable `Store`
-/// at that level and every reference stays inside that block, so the `var`
-/// emitted at the store stays in scope.  The first condition is what makes any
-/// initialiser dead: a full overwrite precedes every observation, so the
-/// deferred `var` drops the init; a live init means the first reference is a
-/// read, which fails it.
+/// `(deferrable, dead)` per local: a dead one is never referenced; a deferrable one declares at
+/// its first `Store`, at any depth.  A local defers when its first reference in a block is a
+/// direct whole-variable `Store` at that level, which makes any initializer dead, and every
+/// reference stays inside that block, so the `var` emitted at the store stays in scope.
 pub(in crate::generator) fn find_deferrable_vars(func: &naga::Function) -> (Vec<bool>, Vec<bool>) {
     let local_len = func.local_variables.len();
     let expr_reads = load_source_locals(func);
@@ -83,18 +72,13 @@ pub(in crate::generator) fn find_deferrable_vars(func: &naga::Function) -> (Vec<
     (deferrable, dead)
 }
 
-/// What [`for_each_owned_arm`] hands each arm it descends into: the arm, the
-/// candidates that may still resolve inside it, whether the descent crossed a
-/// `Loop`, and the per-local result table to record into.
+/// A [`for_each_owned_arm`] visitor: the arm, its candidates, whether the descent crossed a
+/// `Loop`, and the result table.
 type OwnedArmVisit<'v, R> = dyn FnMut(&naga::Block, &[bool], bool, &mut R) + 'v;
 
-/// Descend into each compound statement that SOLELY owns a candidate, handing
-/// `visit` the arm and the candidates that may still resolve inside it.  A
-/// candidate survives into an arm only where that arm alone references it: an
-/// `If` arm its sibling also touches, or a `Switch` case another case touches,
-/// would move the declaration out from under one of the uses.  A `Block` owns
-/// its candidates outright, and a `Loop`'s `continuing` is a sibling of its
-/// body.
+/// Hands `visit` each arm of a statement that solely owns a candidate, with the candidates that
+/// arm alone references: a candidate a sibling also touches (another `If` arm or `Switch` case, a
+/// loop's `continuing`) would have its declaration moved out from under a use.
 #[allow(clippy::too_many_arguments)]
 fn for_each_owned_arm<R>(
     block: &naga::Block,
@@ -124,11 +108,8 @@ fn for_each_owned_arm<R>(
                 .map(|i| owned[i] && mine[i] && !theirs[i])
                 .collect()
         };
-        // Choosing every arm's candidates from one `owned` snapshot before any
-        // `visit` runs is exact: the arms of a statement are DISJOINT in their
-        // candidates (each keeps only what it alone references) and a recursion
-        // resolves nothing outside the candidates it was handed, so no arm can
-        // change what a later arm of the same statement would have taken.
+        // One `owned` snapshot for every arm is exact: the arms' candidates are disjoint, and a
+        // recursion resolves nothing outside the candidates it was handed.
         let arms: Vec<(&naga::Block, Vec<bool>, bool)> = match stmt {
             naga::Statement::If { accept, reject, .. } => {
                 let (seen_a, seen_r) = (seen_in(accept), seen_in(reject));
@@ -170,10 +151,7 @@ fn for_each_owned_arm<R>(
     }
 }
 
-/// Mark a candidate deferrable when its first program-order touch at this
-/// block level is a direct whole-variable `Store`, recursing into sub-blocks
-/// that own all of a candidate's references.  `candidates[i]`: local `i` has
-/// every reference within `block` and is not yet deferrable.
+/// `candidates[i]`: every reference of local `i` lies within `block`.
 fn scan_block_deferrable_vars(
     block: &naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -243,15 +221,9 @@ fn scan_block_deferrable_vars(
     );
 }
 
-/// Per local, the guard of the for-shaped `Loop` (at any depth) whose header
-/// declares it - `for(var x=init;...)` / `for(var x:type;...)` - because the
-/// loop alone references it.  One local per loop, the most loop-variable-like:
-/// the one `continuing` stores, else - unless `deferred` declares it at its
-/// first store (`var G=i;` there beats `for(var G=0i;..){G=i;`) or a pre-loop
-/// `[Store, Loop]` init holds the header - the one the guard reads, else one
-/// the body whole-stores, ties to the one the body touches first.  The
-/// emitter keys the header on the same guard; loops may share one, so it
-/// also checks the local is its own.
+/// Per local, the guard of the for-shaped `Loop` (at any depth) whose header declares it, the
+/// loop alone referencing it; one local per loop.  The emitter keys the header on the same guard;
+/// loops may share one, so it also checks the local is its own.
 pub(super) fn find_for_loop_vars(
     func: &naga::Function,
     must_bind: &HandleSet<naga::Expression>,
@@ -260,8 +232,7 @@ pub(super) fn find_for_loop_vars(
     let local_len = func.local_variables.len();
     let expr_reads = load_source_locals(func);
 
-    // A local without an explicit init is zero-initialised and still a
-    // candidate.
+    // A local without an init is zero-initialised and a candidate all the same.
     let candidates = vec![true; local_len];
 
     let mut result = vec![None; local_len];
@@ -334,7 +305,6 @@ fn compute_block_ownership(
     ref_owner
 }
 
-/// `true` when `condition`'s cone loads through `local`.
 fn guard_reads(
     condition: naga::Handle<naga::Expression>,
     local: naga::Handle<naga::LocalVariable>,
@@ -387,9 +357,7 @@ fn first_reference(
     first
 }
 
-/// Find for-shaped `Loop`s that fully confine candidate locals, recursing into
-/// nested blocks.  `candidates[i]`: local `i` has every reference within
-/// `block` and is eligible for absorption.
+/// `candidates[i]`: every reference of local `i` lies within `block`.
 #[allow(clippy::too_many_arguments)]
 fn scan_block_for_loop_vars(
     block: &naga::Block,
@@ -400,12 +368,9 @@ fn scan_block_for_loop_vars(
     result: &mut Vec<Option<naga::Handle<naga::Expression>>>,
     must_bind: &HandleSet<naga::Expression>,
     deferred: &[bool],
-    // `true` once the walk has descended through a `Loop`.  Absorbing a counter
-    // via its declaration / zero-init (not an explicit pre-loop `Store`) is
-    // sound only at top level: nested in another loop that init would
-    // re-execute every outer iteration, whereas the source declared the
-    // counter once.  Nested `for`s re-init via a `Store` (the deferred-var
-    // path, which ignores this flag).
+    // Past a `Loop`: a declaration's init moved into a nested `for` header would re-run every
+    // outer iteration where the source ran it once; nested `for`s re-init through a `Store` (the
+    // deferred-var path).
     inside_loop: bool,
 ) {
     let local_len = result.len();
@@ -416,11 +381,9 @@ fn scan_block_for_loop_vars(
     let ref_owner = compute_block_ownership(block, expressions, expr_reads, local_len);
     let stmts: Vec<_> = block.iter().collect();
 
-    // A whole `Store` to a deferred local right before the loop is the
-    // emitter's `[Store, Loop]` init.  It keeps the header unless the loop's
-    // counter claims it: handing the slot to another local is byte-neutral
-    // and detaches the counter from the header, which costs tint its
-    // finiteness proof.
+    // A whole `Store` to a deferred local right before the loop is the emitter's `[Store, Loop]`
+    // init, and keeps the header unless the loop's counter claims it: handing it to another
+    // local gains no byte and detaches the counter, which costs tint its finiteness proof.
     let external_init = |owner: usize| {
         if owner > 0
             && let naga::Statement::Store { pointer, .. } = stmts[owner - 1]
@@ -434,14 +397,12 @@ fn scan_block_for_loop_vars(
         }
     };
 
-    // Per loop, the most loop-variable-like of the locals it alone references
-    // takes the header: the one `continuing` stores, else the one the guard
-    // reads, else one the body whole-stores; ties go to the one the body
-    // touches first, then the first declared.  A `for(var i=0;i<n;){..i=i+1..}`
-    // re-parsed from this emitter's own text (naga lowers a top-level `for`
-    // init to a declaration) would otherwise render `var i=0;for(;i<n;)`,
-    // and the rank keeps the choice stable across passes (declaration order
-    // is not).  The header holds one declaration.
+    // Per loop, the most loop-variable-like local it alone references takes the header: the one
+    // `continuing` stores; else, unless deferred (`var G=i;` at its first store beats
+    // `for(var G=0i;..){G=i;`) or held by that `[Store, Loop]` init, the one the guard reads, then
+    // one the body whole-stores, then any; ties to the one the body touches first, then the first
+    // declared.  Declaration order alone is unstable across passes (naga lowers a top-level `for`
+    // init to a declaration); the rank is not.
     type Key = (u8, std::cmp::Reverse<usize>);
     let mut best: Vec<Option<(Key, usize, naga::Handle<naga::Expression>)>> =
         vec![None; stmts.len()];
@@ -472,12 +433,10 @@ fn scan_block_for_loop_vars(
             continue;
         };
         let stores_whole = |block: &naga::Block| {
-            let mut hit = false;
-            crate::ir::visit::for_each_statement(block, &mut |s| {
-                hit |= matches!(s, naga::Statement::Store { pointer, .. }
-                    if matches!(expressions[*pointer], naga::Expression::LocalVariable(lh) if lh == h));
-            });
-            hit
+            crate::ir::visit::any_statement(block, &mut |s| {
+                matches!(s, naga::Statement::Store { pointer, .. }
+                    if matches!(expressions[*pointer], naga::Expression::LocalVariable(lh) if lh == h))
+            })
         };
         let rank = if stores_whole(continuing) {
             3

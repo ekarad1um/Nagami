@@ -1,10 +1,6 @@
-//! Grammar-aware helpers every emit site consults: literal formatting (the
-//! shortest round-tripping decimal/hex/scientific form under the per-type
-//! [`PrecisionMode`] rounding) with the extraction key
-//! [`super::literal_extract`] shares, and type/attribute/enum-name rendering
-//! (alias lookup, `binding_attrs`, builtins, math names).  Struct-member
-//! `@align`/`@size` layout belongs to the struct emitter, operator precedence
-//! to `super::expr_emit`.
+//! Token-level rendering: literals (the shortest spelling that round-trips under the per-type
+//! [`PrecisionMode`] rounding) and their extraction key, binding costs, and type, attribute and
+//! enum names.
 
 use crate::config::{FloatPrecision, PrecisionMode};
 use crate::error::Error;
@@ -13,8 +9,7 @@ use naga::proc::TypeResolution;
 
 // MARK: Literal formatting
 
-/// Deduplication key for extracted literals: expression text plus
-/// declaration text, so literals that render alike share one `const`.
+/// Literals that render alike share one extracted `const`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct LiteralExtractKey {
     pub(super) expr_text: String,
@@ -74,26 +69,16 @@ fn compact_float_literal_token(token: String) -> String {
     format!("{sign}{compact_mantissa}{exponent}{suffix}")
 }
 
-/// Round `v` (finite, non-zero) to `sig_figs >= 1` significant figures.
-///
-/// With `scale_exp` in `0..=22`, `10^scale_exp` is exact, so the value is
-/// scaled to put the requested figures left of the decimal point, rounded
-/// half-away-from-zero and scaled back cleanly.  Outside that window the
-/// power is inexact: both the scale and the scale-back leave binary noise
-/// that mis-rounds (`1.495e-308` at 2 figures lands near `1.0e-308`, not
-/// `1.5e-308`) and bloats the mantissa (`1.2300000000000007e300`), so the
-/// rounding goes through `{:.*e}` with `sig_figs - 1` mantissa digits, which
-/// `core::fmt` computes correctly (half-to-even, differing from half-away
-/// only on exact ties this extreme range never hits), parsed back to the
-/// nearest `f64`.
-///
-/// The scale-back can overflow near `f64::MAX`, so callers treat a
-/// non-finite result as "leave unrounded"; a lossy round must also never
-/// collapse a nonzero value to zero, so both paths fall back to `v` if they
-/// would.
+/// Round finite non-zero `v` to `sig_figs` significant figures (at least one). With `scale_exp`
+/// in `0..=22`, `10^scale_exp` is exact: scale, round half away from zero, scale back. Outside
+/// that window the power is inexact and the scaling leaves binary noise that mis-rounds
+/// (`1.495e-308` at two figures lands near `1.0e-308`) and bloats the mantissa
+/// (`1.2300000000000007e300`), so the rounding goes through `{:.*e}` (correctly rounded, half to
+/// even, which differs only on exact ties this range never hits) and parses back. Neither path
+/// rounds a nonzero value to zero (both return `v`); the scale-back can overflow near `f64::MAX`,
+/// so callers keep `v` on a non-finite result.
 fn round_sig_figs_f64(v: f64, sig_figs: i32) -> f64 {
-    // `sig_figs - 1` becomes an unsigned digit count; `0` would underflow it
-    // to an enormous width.
+    // `sig_figs - 1` becomes an unsigned digit count, which `0` would underflow.
     let sig_figs = sig_figs.max(1);
     let e = v.abs().log10().floor() as i32;
     // Clamp to f64's power-of-ten range even for an f32 caller: the math
@@ -119,12 +104,10 @@ fn round_sig_figs_f64(v: f64, sig_figs: i32) -> f64 {
     mantissa / scale
 }
 
-/// Round an `f32` per `mode`; `Full` and non-finite inputs pass through.
-/// Rounding runs in `f64`, but the final narrowing can still overflow, so a
-/// finite input that rounds out of `f32` range keeps its original value - a
-/// lossy round must never manufacture an `inf`.  Call once per literal arm
-/// and feed the rounded value to every candidate form, or an alternative
-/// could emit the precise original of a value the user asked to truncate.
+/// Round an `f32` per `mode`; `Full` and non-finite inputs pass through, and a finite input that
+/// rounds out of `f32` range keeps its value (a lossy round never manufactures an `inf`). Call
+/// once per literal and feed every candidate form the rounded value, or one could spell the
+/// precise original of a value the user asked to truncate.
 pub(super) fn round_f32(v: f32, mode: PrecisionMode) -> f32 {
     if !v.is_finite() {
         return v;
@@ -132,9 +115,8 @@ pub(super) fn round_f32(v: f32, mode: PrecisionMode) -> f32 {
     match mode {
         PrecisionMode::Full => v,
         PrecisionMode::DecimalPlaces(p) => {
-            // Past `f32::MAX_10_EXP` no f32 has a fractional part left to
-            // round; the product cannot overflow f64 (`f32::MAX * 1e38 ~=
-            // 3.4e76`), so no finite-result guard is needed.
+            // Past `f32::MAX_10_EXP` no f32 has a fraction left to round, and the product stays
+            // far inside f64 (`f32::MAX * 1e38`), so it needs no finite-result guard.
             let exp = (p as i32).min(f32::MAX_10_EXP);
             let scale = 10f64.powi(exp);
             (((v as f64) * scale).round() / scale) as f32
@@ -143,17 +125,13 @@ pub(super) fn round_f32(v: f32, mode: PrecisionMode) -> f32 {
             if v == 0.0 {
                 return v;
             }
-            // `0` figures would always round to zero; treat as `1`.
             let rounded = round_sig_figs_f64(v as f64, s.max(1) as i32) as f32;
             if rounded.is_finite() { rounded } else { v }
         }
     }
 }
 
-/// `f64` sibling of [`round_f32`]: the `|v| >= f64::MAX / scale` guard keeps
-/// `v * scale` from overflowing, and a `SignificantFigures` scale-back that
-/// overflowed near `f64::MAX` falls back to the original rather than an
-/// `inflf` / `inf` token.
+/// `f64` sibling of [`round_f32`]; the `f64::MAX / scale` guard keeps `v * scale` finite.
 pub(super) fn round_f64(v: f64, mode: PrecisionMode) -> f64 {
     if !v.is_finite() {
         return v;
@@ -178,20 +156,16 @@ pub(super) fn round_f64(v: f64, mode: PrecisionMode) -> f64 {
     }
 }
 
-/// `f16` sibling of [`round_f32`], on the `f32`-widened value the IR carries.
-/// A lossy round can leave `f16`'s finite range (`SignificantFigures(1)` of
-/// `65504` is `70000`, finite as `f32`), and `70000h` makes naga reject the
-/// whole output, so an out-of-range result falls back to the original.
+/// `f16` sibling of [`round_f32`] on the `f32`-widened value; a round past `f16`'s range
+/// (`SignificantFigures(1)` of `65504` is `70000`, and naga rejects `70000h`) keeps `v`.
 pub(super) fn round_f16(v: f32, mode: PrecisionMode) -> f32 {
-    // `f16::MAX`, inlined to avoid a `half` dependency.
     const F16_MAX: f32 = 65504.0;
     let rounded = round_f32(v, mode);
     if rounded.abs() <= F16_MAX { rounded } else { v }
 }
 
-/// Append `.` to a bare float token that would otherwise lex as an integer
-/// (`1` -> `1.`); tokens with a dot, exponent, hex marker or letters (`inf`,
-/// `NaN`) pass through.
+/// Append `.` to a float token that would lex as an integer (`1` -> `1.`); one with a dot, an
+/// exponent, a hex marker or letters (`inf`, `NaN`) passes through.
 pub(super) fn ensure_bare_float(s: String) -> String {
     if s.contains('.') || s.contains('e') || s.contains('E') || s.contains('x') || s.contains('X') {
         return s;
@@ -209,14 +183,12 @@ fn fmt_f64_debug(v: f64) -> String {
     format!("{v:?}")
 }
 
-/// Shorter of decimal and lower-case hex, `suffix` included in both.
 fn shortest_uint_repr(v: u64, suffix: &str) -> String {
     let dec = format!("{v}{suffix}");
     let hex = format!("0x{v:x}{suffix}");
     if hex.len() < dec.len() { hex } else { dec }
 }
 
-/// Signed sibling of [`shortest_uint_repr`].
 fn shortest_int_repr(v: i64, suffix: &str) -> String {
     if v >= 0 {
         shortest_uint_repr(v as u64, suffix)
@@ -269,37 +241,28 @@ fn hex_float_f64(v: f64, suffix: &str) -> Option<String> {
     })
 }
 
-/// Bit-exact hex for `+/-f32::MAX`, the one f32 whose shortest decimal
-/// (`3.4028235e38`) exceeds the true maximum: naga rounds it back and accepts
-/// it, so the self-check passes, but tint/Dawn reject a literal whose exact
-/// magnitude is out of range - a silent portability miscompile.  Only the
-/// largest finite value has a rounding interval reaching past the maximum
-/// (its upper neighbour is infinity); `f16::MAX` and `f64::MAX` have shortest
-/// decimals at or below their maxima and need no guard.  `None` for every
-/// other value.
+/// Bit-exact hex for `+/-f32::MAX`, the one f32 whose shortest decimal exceeds the true maximum
+/// (its rounding interval reaches infinity): naga rounds it back, so the self-check passes, but
+/// tint/Dawn reject a literal whose exact magnitude is out of range. `f16::MAX` and `f64::MAX`
+/// have shortest decimals at or below their maxima.
 fn f32_overshoot_safe_hex(v: f32, suffix: &str) -> Option<String> {
     (v.abs() == f32::MAX)
         .then(|| hex_float_f32(v, suffix))
         .flatten()
 }
 
-/// `true` when a decimal/scientific candidate recovers `v` bit-for-bit
-/// through WGSL's concretization path (lexed as an AbstractFloat `f64`, then
-/// narrowed).  Rust's shortest formatting only guarantees the direct
-/// `str -> f32` parse (naga's path); tint/Dawn double-round through f64, and
-/// for some bit patterns the two differ by 1 ULP (`7.038531e-26` narrows to
-/// `0x15ae43fe` via f64, the value is `0x15ae43fd`), shipping a different
-/// constant invisibly to the naga self-check.
+/// Whether a decimal/scientific candidate recovers `v` bit-for-bit through WGSL's path (lexed as
+/// an abstract `f64`, then narrowed): Rust's shortest form guarantees only the direct
+/// `str -> f32` parse (naga's), and tint/Dawn's double rounding can land one ULP off
+/// (`7.038531e-26` narrows to `0x15ae43fe`, not `0x15ae43fd`), unseen by the self-check.
 fn f32_candidate_narrows_exactly(token: &str, suffix: &str, v: f32) -> bool {
     let numeric = token.strip_suffix(suffix).unwrap_or(token);
     numeric.parse::<f64>().map(|d| (d as f32).to_bits()) == Ok(v.to_bits())
 }
 
-/// Shortest f32 token that narrows exactly: a decimal/scientific candidate is
-/// adopted only when [`f32_candidate_narrows_exactly`], else the exact hex.
-/// The final `dec` fallthrough is defensive - every finite f32 narrows
-/// exactly (normals via hex, every subnormal via its shortest decimal,
-/// verified exhaustively), so only a NaN could reach it.
+/// Shortest f32 token that narrows exactly ([`f32_candidate_narrows_exactly`]), else the exact
+/// hex. Only a NaN reaches the final `dec`: every finite f32 narrows exactly, a normal via hex, a
+/// subnormal via its shortest decimal (verified exhaustively).
 fn f32_shortest_exact(
     v: f32,
     suffix: &str,
@@ -319,13 +282,9 @@ fn f32_shortest_exact(
     }
 }
 
-/// `{v:e}{suffix}` for a finite non-zero `f32` (`0e0` never beats `0`).
-/// Subnormals are included, unlike [`hex_float_f32`]: their scientific form
-/// is valid WGSL and round-trips, while the leading-`1` hex form cannot
-/// represent them.  Rust's `{:e}` picks the shortest round-tripping mantissa
-/// and omits the exponent's `+`, matching WGSL grammar; it wins where decimal
-/// and hex are both long (`1e20f` vs `100000000000000000000f` or
-/// `0x1.5af1d8p66f`).
+/// `{v:e}{suffix}` for a finite non-zero `f32` (`0e0` never beats `0`), subnormals included,
+/// which the leading-`1` hex form cannot spell. `{:e}` gives the shortest round-tripping mantissa
+/// and no exponent `+`, as WGSL's grammar wants.
 fn scientific_float_f32(v: f32, suffix: &str) -> Option<String> {
     if !v.is_finite() || v == 0.0 {
         return None;
@@ -333,7 +292,6 @@ fn scientific_float_f32(v: f32, suffix: &str) -> Option<String> {
     Some(format!("{v:e}{suffix}"))
 }
 
-/// `f64` sibling of [`scientific_float_f32`].
 fn scientific_float_f64(v: f64, suffix: &str) -> Option<String> {
     if !v.is_finite() || v == 0.0 {
         return None;
@@ -341,8 +299,7 @@ fn scientific_float_f64(v: f64, suffix: &str) -> Option<String> {
     Some(format!("{v:e}{suffix}"))
 }
 
-/// Shortest of `decimal` and the present `alternatives`; an alternative
-/// wins only when strictly shorter, so ties keep the decimal.
+/// Ties keep `decimal`.
 fn pick_shortest<I>(decimal: String, alternatives: I) -> String
 where
     I: IntoIterator<Item = Option<String>>,
@@ -356,11 +313,9 @@ where
     best
 }
 
-/// Decimal candidate for a bare float from its `Display` token.  Whole
-/// numbers collapse to bare integers (`1.0` -> `1`) because the enclosing
-/// constructor pins the type; negative zero is the exception, since `-0`
-/// re-parses as the integer `0` and drops the sign bit (observable through
-/// `1.0 / x`), so it keeps a trailing dot (`-0.`).
+/// Decimal candidate for a bare float from its `Display` token: the enclosing constructor pins
+/// the type, so a whole number collapses (`1.0` -> `1`), but negative zero keeps its dot (`-0.`):
+/// `-0` re-parses as the integer `0`, dropping the sign `1.0 / x` would see.
 fn bare_float_decimal(token: String, is_negative_zero: bool) -> String {
     let compact = compact_float_literal_token(token);
     if is_negative_zero {
@@ -370,10 +325,8 @@ fn bare_float_decimal(token: String, is_negative_zero: bool) -> String {
     }
 }
 
-/// A literal with its concrete type suffix (`1.5f`, `42i`, `3u`), safe
-/// wherever it must carry its own type; floats are rounded per `precision`.
-/// [`literal_to_wgsl_bare`] drops the suffix where an enclosing constructor
-/// pins the type.
+/// A literal with its concrete type suffix (`1.5f`, `42i`, `3u`), safe wherever it must carry its
+/// own type; floats are rounded per `precision`.
 pub(super) fn literal_to_wgsl(literal: naga::Literal, precision: &FloatPrecision) -> String {
     match literal {
         naga::Literal::F16(v) => {
@@ -397,9 +350,7 @@ pub(super) fn literal_to_wgsl(literal: naga::Literal, precision: &FloatPrecision
             })
         }
         naga::Literal::F64(v) => {
-            // `Debug` keeps a whole number's `.0` (`1.lf` re-parses as a
-            // float, `1lf` is rejected); hex-float and scientific `lf`
-            // literals are accepted and cannot collapse to a bare int.
+            // naga accepts hex-float and scientific `lf` literals.
             let v = round_f64(v, precision.f64);
             let dec = compact_float_literal_token(format!("{}lf", fmt_f64_debug(v)));
             pick_shortest(dec, [hex_float_f64(v, "lf"), scientific_float_f64(v, "lf")])
@@ -426,39 +377,20 @@ pub(super) fn literal_to_wgsl(literal: naga::Literal, precision: &FloatPrecision
             }
         }
         naga::Literal::Bool(v) => v.to_string(),
-        naga::Literal::AbstractInt(v) => {
-            if v == i64::MIN {
-                let inner = shortest_int_repr(v + 1, "");
-                format!("({inner} - 1)")
-            } else {
-                shortest_int_repr(v, "")
-            }
-        }
-        naga::Literal::AbstractFloat(v) => {
-            let v = round_f64(v, precision.abstract_float);
-            let dec = compact_float_literal_token(format!("{v}"));
-            ensure_bare_float(pick_shortest(
-                dec,
-                [hex_float_f64(v, ""), scientific_float_f64(v, "")],
-            ))
-        }
+        // naga's validator rejects an abstract literal in every arena
+        // (`WidthError::Abstract`), so none reaches emission.
+        naga::Literal::AbstractInt(v) => v.to_string(),
+        naga::Literal::AbstractFloat(v) => format!("{v:?}"),
     }
 }
 
-/// A literal without its type suffix (`1.5`, `42`); floats are rounded per
-/// `precision`.
-///
-/// Invariant: the caller's context must pin the type, because a bare token
-/// re-parses as an abstract literal and a whole-number float (`F32(1.0)`)
-/// collapses to a bare integer (`1`).  Two positions qualify: inside a
-/// concrete type constructor `T(...)`, whose signature types every argument,
-/// and the RHS of an extracted `const NAME = ...;`, which is abstract-typed
-/// and valid only where each use pins a concrete type by coercion (a use
-/// that cannot, such as a scalar `bitcast` source, bypasses the const for
-/// the typed inline form).  Every other position - binary operands where
-/// either side is a literal, overload-resolution arguments (`atan2(1.0, x)`),
-/// standalone `let`/`var` initialisers - takes [`literal_to_wgsl`], or an
-/// abstract-coercion surprise could flip overload resolution.
+/// A literal without its type suffix (`1.5`, `42`), floats rounded per `precision`. The context
+/// must pin the type, since a bare token re-parses abstract and a whole float prints `1`: inside
+/// a concrete constructor `T(...)`, or as the RHS of an extracted `const`, valid only where every
+/// use pins a type by coercion (a use that cannot, a scalar `bitcast` source, takes the typed
+/// form inline). Anywhere else (an operand beside a literal, an overload argument such as
+/// `atan2(1.0, x)`, a bare `let` / `var` initializer) takes [`literal_to_wgsl`], or abstract
+/// coercion could flip overload resolution.
 pub(super) fn literal_to_wgsl_bare(literal: naga::Literal, precision: &FloatPrecision) -> String {
     match literal {
         naga::Literal::F16(v) => {
@@ -484,8 +416,6 @@ pub(super) fn literal_to_wgsl_bare(literal: naga::Literal, precision: &FloatPrec
             let dec = bare_float_decimal(format!("{v}"), v == 0.0 && v.is_sign_negative());
             pick_shortest(dec, [hex_float_f64(v, ""), scientific_float_f64(v, "")])
         }
-        // The constructor form is the only 16-bit integer spelling; bare
-        // equals typed.
         naga::Literal::U16(v) => format!("u16({v})"),
         naga::Literal::I16(v) => format!("i16({v})"),
         naga::Literal::U32(v) => shortest_uint_repr(v as u64, ""),
@@ -506,44 +436,26 @@ pub(super) fn literal_to_wgsl_bare(literal: naga::Literal, precision: &FloatPrec
             }
         }
         naga::Literal::Bool(v) => v.to_string(),
-        naga::Literal::AbstractInt(v) => {
-            if v == i64::MIN {
-                let inner = shortest_int_repr(v + 1, "");
-                format!("({inner} - 1)")
-            } else {
-                shortest_int_repr(v, "")
-            }
-        }
-        naga::Literal::AbstractFloat(v) => {
-            let v = round_f64(v, precision.abstract_float);
-            let dec = bare_float_decimal(format!("{v}"), v == 0.0 && v.is_sign_negative());
-            pick_shortest(dec, [hex_float_f64(v, ""), scientific_float_f64(v, "")])
-        }
+        naga::Literal::AbstractInt(v) => v.to_string(),
+        naga::Literal::AbstractFloat(v) => format!("{v:?}"),
     }
 }
 
-/// Fixed overhead of one `<keyword> <name>=<body>;` module-scope declaration
-/// (`const` and `alias` are both 5 characters): compact `const N=D;` = 8,
-/// beautify `const N = D;\n` = 11.  Callers pass their actual output style;
-/// pricing compact under beautify accepts borderline extractions that
-/// net-cost two bytes per use.
+/// `const N=D;` (`alias` is as long), or `const N = D;\n` under beautify: pricing the compact
+/// form under beautify would accept extractions that lose bytes.
 fn decl_boilerplate(beautify: bool) -> usize {
     if beautify { 11 } else { 8 }
 }
 
-/// Fixed overhead of one body binding around its name and value: compact
-/// `let N=E;` = 6, beautify `let N = E;\n` = 9 (its indent is not counted).
+/// `let N=E;`, or `let N = E;\n` under beautify, its indent uncounted.
 fn let_boilerplate(beautify: bool) -> usize {
     if beautify { 9 } else { 6 }
 }
 
-/// Bytes a value costs once bound: the declaration around `name` and `body`
-/// (`boilerplate` its fixed part) plus the name at each of `uses` sites.
-/// Every binding decision - a `let`, an extracted literal, a hoisted
-/// constant, a type alias, a call's clone - is the bytes the uses spell
-/// today against this and pays when today is the larger.  What a use
-/// spells today and what a new name costs the other names differ between
-/// the decisions and stay with them; this sum does not.
+/// Bytes a value costs bound: the declaration around `name` and `body` plus `name` at each of
+/// `uses` sites. Every binding decision (a `let`, an extracted literal, a hoisted constant, a
+/// type alias, a call's clone) weighs this against what the uses spell today; that side, and
+/// what a new name costs the other names, stay with each decision.
 fn bound_cost(uses: usize, name: usize, boilerplate: usize, body: usize) -> usize {
     boilerplate + name + body + uses * name
 }
@@ -560,18 +472,16 @@ pub(super) fn let_cost(uses: usize, name: usize, value: usize, beautify: bool) -
 
 // MARK: Type rendering
 
-/// The `(expr, decl)` [`LiteralExtractKey`] for [`super::literal_extract`]:
-/// `expr_text` is the bare form (every use of an extracted `NAME` re-binds
-/// by abstract coercion), `decl_text` the RHS of `const NAME = ...;`.
+/// `expr_text` is the bare form (a use of the extracted name re-binds by abstract coercion),
+/// `decl_text` the RHS of `const NAME = ...;`.
 pub(super) fn literal_extract_key(
     literal: naga::Literal,
     precision: &FloatPrecision,
 ) -> LiteralExtractKey {
     let expr_text = literal_to_wgsl_bare(literal, precision);
-    // A bare decl is abstract and re-binds by the i32/f32 defaults, correct
-    // for `I32`/`U32`/`F32`/`Bool`; `F16`/`F64`/`I64`/`U64` keep the typed
-    // form so the const carries its type (an f32 default refuses an f16
-    // context, an i32 default loses i64 range).  Must agree with
+    // A bare decl is abstract and re-binds by the i32 / f32 defaults, right for i32, u32, f32 and
+    // bool; the others keep the typed form so the const carries its type (an f32 default refuses
+    // an f16 context, an i32 default loses i64 range). Must agree with
     // `literal_needs_typed_form_outside_constructor`.
     let decl_text = match literal {
         naga::Literal::U64(v) if v > i64::MAX as u64 => literal_to_wgsl(literal, precision),
@@ -609,23 +519,14 @@ pub(super) fn scalar_name(kind: naga::ScalarKind, width: u8) -> Result<&'static 
     })
 }
 
-/// Predeclared alias spellings a surviving declaration has taken, so
-/// emission falls back to the long form instead of naming the user's type:
-/// `struct vec4f {...}` is legal WGSL, and after it `vec4f` is that struct.
-/// Empty for any shader that shadows nothing, which is nearly all of them.
-///
-/// std-hashed like the sibling name sets in `core`; `FxHashSet` here would
-/// be a second hashbrown instantiation for `String` keys, and measurement
-/// separates none of the candidates.
+/// Predeclared alias spellings a declaration has taken (`struct vec4f {...}` is legal WGSL, and
+/// after it `vec4f` is that struct), where emission spells the long form. std-hashed like the
+/// name sets in `core`: an `FxHashSet` would instantiate hashbrown again for `String` keys.
 pub(super) type ShadowedAliases = std::collections::HashSet<String>;
 
-/// The suffix set mirrors [`scalar_short_suffix`] rather than WGSL's shorter
-/// one, so a new suffix cannot arrive on one side only; the unreachable
-/// spellings it admits (WGSL has no integer matrix) cost nothing.
-///
-/// Only alias spellings need reserving: the long forms (`vec4<f32>`,
-/// `array`, `f32`) are grammar or predeclared types naga refuses to see
-/// redeclared and then used.
+/// The suffixes mirror [`scalar_short_suffix`], so a new one cannot arrive on one side only (the
+/// integer matrices this admits do not exist and cost nothing). Only aliases need reserving:
+/// naga refuses a long form (`vec4<f32>`, `array`, `f32`) redeclared and then used.
 pub(super) fn is_predeclared_type_alias(name: &str) -> bool {
     let suffix = |s: &u8| matches!(s, b'f' | b'h' | b'i' | b'u');
     let dim = |c: &u8| (b'2'..=b'4').contains(c);
@@ -636,13 +537,11 @@ pub(super) fn is_predeclared_type_alias(name: &str) -> bool {
     }
 }
 
-/// `short` unless shadowed, in which case the caller's long form stands.
 fn unshadowed(short: String, shadowed: &ShadowedAliases) -> Option<String> {
     (!shadowed.contains(&short)).then_some(short)
 }
 
-/// Suffix of the predeclared `vec3f` / `mat2x2f` aliases; `None` for
-/// bool/i64/u64/f64, which have none.
+/// Suffix of the predeclared `vec3f` / `mat2x2f` aliases; bool and 64-bit scalars have none.
 fn scalar_short_suffix(kind: naga::ScalarKind, width: u8) -> Option<&'static str> {
     match (kind, width) {
         (naga::ScalarKind::Float, 2) => Some("h"),
@@ -713,11 +612,9 @@ pub(super) fn type_resolution_name(
     }
 }
 
-/// WGSL name of a [`naga::TypeInner`], aliases substituted where a handle
-/// has one and `shadowed` has not claimed the spelling.  `shadowed` is
-/// module-wide though a function-local shadows only inside its function: a
-/// spelling that varied by function would be harder to reason about than the
-/// few characters it saves in a shader that already collides.
+/// WGSL name of a [`naga::TypeInner`], aliases substituted where a handle has one and `shadowed`
+/// has not claimed the spelling. `shadowed` is module-wide though a local shadows only its
+/// function: a per-function spelling is not worth its complexity in a shader that collides.
 pub(super) fn type_inner_name(
     inner: &naga::TypeInner,
     module: &naga::Module,
@@ -885,11 +782,9 @@ pub(super) fn type_ref_from_handle(
 
 // MARK: Diagnostic names
 
-// Variant names for "cannot emit this" errors, so those messages never
-// `{:?}` the value: deriving `Debug` for `naga::Expression` / `Statement` /
-// `TypeInner` drags the whole recursive formatter into the binary to serve
-// paths that already fall back to naga's emitter, and a variant name beats
-// the multi-line tree dump as a diagnostic anyway.
+// Variant names for "cannot emit this" errors, which never `{:?}` the value: `Debug` of
+// `naga::Expression` / `Statement` / `TypeInner` pulls the whole recursive formatter into the
+// binary for paths that fall back to naga's writer anyway.
 
 pub(super) fn expression_kind(expression: &naga::Expression) -> &'static str {
     use naga::Expression as E;
@@ -982,9 +877,7 @@ pub(crate) fn type_inner_kind(inner: &naga::TypeInner) -> &'static str {
 
 // MARK: Attribute and qualifier rendering
 
-/// WGSL keyword.  `Function` renders `function` because `ptr<function, T>`
-/// requires it; a `var<function>` declaration leaves the space implicit but
-/// does not use this helper.
+/// `Function` renders `function`, which `ptr<function, T>` requires.
 pub(crate) fn address_space(space: naga::AddressSpace) -> &'static str {
     match space {
         naga::AddressSpace::Function => "function",
@@ -998,16 +891,13 @@ pub(crate) fn address_space(space: naga::AddressSpace) -> &'static str {
         // (it rejects `push_constant`); `private` would silently swap host
         // data for zero-init per-invocation memory.
         naga::AddressSpace::Immediate => "immediate",
-        // No `var<...>` spelling exists.  `Handle` globals are intercepted
-        // upstream (bare `var`) and a `TaskPayload` global fails naga
-        // validation, so `private` is an unreachable placeholder, not a
-        // semantic pick.
+        // Unreachable placeholder: a `Handle` global prints a bare `var`, and a `TaskPayload`
+        // global fails naga validation.
         naga::AddressSpace::Handle | naga::AddressSpace::TaskPayload => "private",
     }
 }
 
-/// The `,mode` tail of a `ptr<storage,T,mode>` type.  A storage pointer
-/// defaults to `read`, so only a writable one spells its mode; every other
+/// The `,mode` tail of `ptr<storage,T,mode>`: the default `read` is dropped, and every other
 /// space fixes the mode.
 fn pointer_access_suffix(space: naga::AddressSpace) -> String {
     match space {
@@ -1018,9 +908,8 @@ fn pointer_access_suffix(space: naga::AddressSpace) -> String {
     }
 }
 
-/// WGSL access mode.  `ATOMIC` takes precedence: naga sets it on atomic
-/// storage textures (`texture_storage_2d<r32uint, atomic>`) and the frontend
-/// rejects any other mode there; `var<storage>` never carries it.
+/// `ATOMIC` wins: naga sets it on an atomic storage texture, where the front-end rejects any
+/// other mode (`texture_storage_2d<r32uint, atomic>`); `var<storage>` never carries it.
 pub(crate) fn storage_access(access: naga::StorageAccess) -> &'static str {
     if access.contains(naga::StorageAccess::ATOMIC) {
         return "atomic";
@@ -1035,15 +924,10 @@ pub(crate) fn storage_access(access: naga::StorageAccess) -> &'static str {
     }
 }
 
-/// Render the binding attributes attached to a struct member, function
-/// parameter, or return type (`@location`, `@builtin`, `@interpolate`,
-/// `@invariant`, `@blend_src`, `@per_primitive`), omitting defaults, and
-/// gap-terminated for the identifier that follows.  In `compact` mode the
-/// attributes join directly - `@` always ends the previous token, so
-/// `@invariant@builtin(position)` lexes identically - and the trailing gap
-/// survives only after a bare-word attribute (`@per_primitive`), where
-/// joining with the following identifier would fuse tokens; a `)` joins
-/// safely.
+/// The binding attributes of a struct member, parameter or return type, defaults omitted and
+/// a gap before the identifier that follows. `compact` joins them (`@` always ends the previous
+/// token: `@invariant@builtin(position)`) and keeps the gap only after a bare-word attribute
+/// (`@per_primitive`), which would fuse with the identifier; a `)` joins safely.
 pub(crate) fn binding_attrs(binding: &naga::Binding, compact: bool) -> Result<String, Error> {
     let sep = if compact { "" } else { " " };
     let mut out = match binding {
@@ -1114,8 +998,7 @@ pub(super) fn sampling_name(s: naga::Sampling) -> &'static str {
     }
 }
 
-/// `@builtin(...)` keyword.  Infallible for WGSL-frontend input; the `Result`
-/// keeps callers uniform with the other renderers.
+/// Infallible; the `Result` keeps callers uniform with the other renderers.
 pub(super) fn builtin_name(bi: naga::BuiltIn) -> Result<&'static str, Error> {
     Ok(match bi {
         naga::BuiltIn::PrimitiveIndex => "primitive_index",
@@ -1382,8 +1265,7 @@ pub(crate) fn math_name(fun: naga::MathFunction) -> &'static str {
     }
 }
 
-/// `@early_depth_test(...)`, naga's extension, spelled as its front-end
-/// reads it.
+/// naga's extension, spelled as its front-end reads it.
 pub(crate) fn early_depth_test_attr(test: naga::EarlyDepthTest) -> &'static str {
     use naga::{ConservativeDepth as D, EarlyDepthTest as T};
     match test {
@@ -1438,10 +1320,8 @@ mod tests {
     };
     use half::f16;
 
-    /// The one sum every binding decision prices against: the declaration
-    /// in the output's own style plus the name at every use; the emitter's
-    /// `let` rule is its inline renderings, wrapped ones counted twice,
-    /// against it.
+    /// `binding_pays` weighs the inline renderings, a parenthesised one with its parentheses,
+    /// against the bound cost.
     #[test]
     fn a_bound_value_costs_its_declaration_and_a_name_per_use() {
         assert_eq!(decl_cost(3, 1, 9, false), 8 + 1 + 9 + 3);
@@ -1521,10 +1401,6 @@ mod tests {
     #[test]
     fn compacts_float_literal_variants() {
         assert_eq!(literal_to_wgsl(naga::Literal::F32(0.25), &full()), ".25f");
-        assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractFloat(0.5), &full()),
-            ".5"
-        );
         assert_eq!(literal_to_wgsl(naga::Literal::F64(0.5), &full()), ".5lf");
         assert_eq!(literal_to_wgsl(naga::Literal::I32(42), &full()), "42i");
         assert_eq!(literal_to_wgsl(naga::Literal::U32(7), &full()), "7u");
@@ -1575,32 +1451,15 @@ mod tests {
     }
 
     #[test]
-    fn literal_bool_and_abstract_int() {
+    fn literal_bool() {
         assert_eq!(literal_to_wgsl(naga::Literal::Bool(true), &full()), "true");
         assert_eq!(
             literal_to_wgsl(naga::Literal::Bool(false), &full()),
             "false"
         );
         assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractInt(42), &full()),
-            "42"
-        );
-        assert_eq!(
             literal_to_wgsl_bare(naga::Literal::Bool(true), &full()),
             "true"
-        );
-        assert_eq!(
-            literal_to_wgsl_bare(naga::Literal::AbstractInt(-7), &full()),
-            "-7"
-        );
-        // Same overflow-safe form for `AbstractInt`.
-        assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractInt(i64::MIN), &full()),
-            "(-0x7fffffffffffffff - 1)"
-        );
-        assert_eq!(
-            literal_to_wgsl_bare(naga::Literal::AbstractInt(i64::MIN), &full()),
-            "(-0x7fffffffffffffff - 1)"
         );
     }
 
@@ -1632,8 +1491,8 @@ mod tests {
             ".88"
         );
         assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractFloat(7.65432198), &dp(4)),
-            "7.6543"
+            literal_to_wgsl(naga::Literal::F64(7.65432198), &dp(4)),
+            "7.6543lf"
         );
         assert_eq!(literal_to_wgsl(naga::Literal::I32(42), &dp(2)), "42i");
         assert_eq!(literal_to_wgsl(naga::Literal::U32(7), &dp(2)), "7u");
@@ -1645,8 +1504,7 @@ mod tests {
 
     #[test]
     fn precision_preserves_whole_number_shortest_form() {
-        // With precision enabled a whole-number float still drops the `.0`:
-        // the suffix pins the type.
+        // The suffix pins the type.
         assert_eq!(literal_to_wgsl(naga::Literal::F32(1.0), &dp(6)), "1f");
         assert_eq!(literal_to_wgsl(naga::Literal::F32(-2.0), &dp(2)), "-2f");
         assert_eq!(literal_to_wgsl(naga::Literal::F32(0.0), &dp(6)), "0f");
@@ -1660,20 +1518,9 @@ mod tests {
         assert_eq!(literal_to_wgsl(naga::Literal::F32(0.999), &dp(2)), "1f");
         assert_eq!(literal_to_wgsl_bare(naga::Literal::F32(0.999), &dp(2)), "1");
 
-        // Half-away-from-zero rounding at the boundary.
+        // Half away from zero.
         assert_eq!(literal_to_wgsl(naga::Literal::F32(0.5), &dp(0)), "1f");
         assert_eq!(literal_to_wgsl(naga::Literal::F32(0.49), &dp(0)), "0f");
-
-        // The typed AbstractFloat keeps a dot so it does not re-parse as
-        // AbstractInt.
-        assert_eq!(
-            literal_to_wgsl_bare(naga::Literal::AbstractFloat(1.0), &dp(6)),
-            "1"
-        );
-        assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractFloat(1.0), &dp(6)),
-            "1."
-        );
 
         // F64 keeps the dot: naga rejects `1lf`.
         assert_eq!(literal_to_wgsl(naga::Literal::F64(1.0), &dp(6)), "1.lf");
@@ -1681,8 +1528,7 @@ mod tests {
 
     #[test]
     fn precision_hex_path_still_wins_when_shorter() {
-        // Rounding leaves 2^20 intact, so hex (`0x1p20f`) still beats the
-        // 8-char decimal.
+        // Rounding leaves 2^20 intact, and its hex beats the decimal.
         assert_eq!(
             literal_to_wgsl(naga::Literal::F32(1048576.0), &dp(6)),
             "0x1p20f"
@@ -1703,8 +1549,6 @@ mod tests {
 
     #[test]
     fn f32_max_emits_exact_hex_not_overshooting_decimal() {
-        // `f32::MAX`'s shortest decimal overshoots the maximum and tint/Dawn
-        // reject it.
         assert_eq!(
             literal_to_wgsl(naga::Literal::F32(f32::MAX), &full()),
             "0x1.fffffep127f"
@@ -1731,10 +1575,7 @@ mod tests {
 
     #[test]
     fn precision_hex_form_uses_rounded_value() {
-        // Every candidate passed to `pick_shortest` must encode the same
-        // value: hex of the rounded 1048576 is `0x1p20f`, while hex of the
-        // original 1048575.9 would describe a value the user asked to
-        // truncate away.
+        // Hex of the unrounded value would keep what the user truncated.
         let s = literal_to_wgsl(naga::Literal::F32(1048575.9), &dp(0));
         assert_eq!(s, "0x1p20f");
         let s = literal_to_wgsl_bare(naga::Literal::F32(1048575.9), &dp(0));
@@ -1758,7 +1599,7 @@ mod tests {
             "1e10"
         );
 
-        // `ensure_bare_float` accepts the `e` as the float marker.
+        // An abstract float prints through `Debug`, scientific at these magnitudes.
         assert_eq!(
             literal_to_wgsl(naga::Literal::AbstractFloat(1e20), &full()),
             "1e20"
@@ -1792,8 +1633,7 @@ mod tests {
 
     #[test]
     fn scientific_form_aligns_with_rounding() {
-        // Rounding precedes candidate formation: 999999.5 rounds away from
-        // zero to 1e6 and picks `1e6f`.
+        // Rounding precedes the candidates: 999999.5 rounds away from zero to 1e6.
         assert_eq!(
             literal_to_wgsl(naga::Literal::F32(999999.5), &dp(0)),
             "1e6f"
@@ -1802,7 +1642,6 @@ mod tests {
 
     #[test]
     fn significant_figures_round_independent_of_magnitude() {
-        // Significant figures pin the digit count regardless of magnitude.
         assert_eq!(
             literal_to_wgsl(naga::Literal::F32(1234567.9), &sf(3)),
             "1.23e6f"
@@ -1818,8 +1657,7 @@ mod tests {
         assert_eq!(literal_to_wgsl(naga::Literal::I32(42), &sf(2)), "42i");
     }
 
-    /// The inexact-power range must round correctly and render short, and
-    /// `sig_figs <= 0` must not underflow the fractional-digit count.
+    /// Covers `sig_figs <= 0` too, which must not underflow the digit count.
     #[test]
     fn round_sig_figs_f64_extreme_magnitudes() {
         let tiny = round_sig_figs_f64(1.495e-308, 2);
@@ -1852,12 +1690,9 @@ mod tests {
 
     #[test]
     fn significant_figures_covers_f16_and_f64_kinds() {
-        // f16 rounds through `round_f32` with the f16 mode.
         let s = literal_to_wgsl(naga::Literal::F16(f16::from_f32(0.456)), &sf(2));
         assert_eq!(s, ".46h", "got {s:?}");
 
-        // Both f64 paths offer the scientific candidate (naga accepts
-        // `...e...lf`).
         let s = literal_to_wgsl(naga::Literal::F64(1234567.89_f64), &sf(3));
         assert_eq!(s, "1.23e6lf");
         let s = literal_to_wgsl_bare(naga::Literal::F64(1234567.89_f64), &sf(3));
@@ -1866,21 +1701,17 @@ mod tests {
 
     #[test]
     fn significant_figures_preserves_precision_at_f32_boundaries() {
-        // Near `f32::MIN_POSITIVE` the figures survive: the scale exponent
-        // is clamped to f64's range, not f32's.
         let s = literal_to_wgsl(naga::Literal::F32(1.18e-38), &sf(2));
         assert!(
             s.starts_with("1.2e-38") || s == "1.2e-38f",
             "expected 2 sig figs of 1.18e-38, got {s:?}"
         );
-        // A subnormal survives; exact f32 subnormals are not short decimals,
-        // so any nearby rendering is accepted.
+        // An f32 subnormal has no short decimal, so any nearby rendering passes.
         let s = literal_to_wgsl(naga::Literal::F32(1e-40), &sf(2));
         assert!(
             !s.starts_with("0") && (s.contains("e-40") || s.contains("e-41")),
             "expected sf=2 of 1e-40 subnormal to be preserved, got {s:?}"
         );
-        // An extreme figure count on f32::MAX still yields a finite token.
         let s = literal_to_wgsl(naga::Literal::F32(f32::MAX), &sf(255));
         assert!(s.contains("e38f") || s.contains("0x"), "got {s:?}");
     }
@@ -1901,7 +1732,6 @@ mod tests {
             ".123456lf"
         );
 
-        // f16 has its own slot, routed through `round_f32`.
         let precision = FloatPrecision {
             f16: PrecisionMode::DecimalPlaces(1),
             f32: PrecisionMode::Full,
@@ -1914,21 +1744,6 @@ mod tests {
         assert_eq!(
             literal_to_wgsl(naga::Literal::F32(0.876), &precision),
             ".876f"
-        );
-
-        // The AbstractFloat slot is independent of f32.
-        let precision = FloatPrecision {
-            abstract_float: PrecisionMode::SignificantFigures(2),
-            f32: PrecisionMode::Full,
-            ..Default::default()
-        };
-        assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractFloat(1234.5678), &precision),
-            "1200."
-        );
-        assert_eq!(
-            literal_to_wgsl(naga::Literal::F32(1234.5678), &precision),
-            "1234.5677f"
         );
     }
 
@@ -1952,14 +1767,11 @@ mod tests {
             "0x7fffffffffffffffli"
         );
         assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractInt(1_000_000_000_000), &full()),
-            "0xe8d4a51000"
+            literal_to_wgsl(naga::Literal::I64(1_000_000_000_000), &full()),
+            "0xe8d4a51000li"
         );
         assert_eq!(literal_to_wgsl(naga::Literal::U64(255), &full()), "255lu");
-        assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractInt(42), &full()),
-            "42"
-        );
+        assert_eq!(literal_to_wgsl(naga::Literal::I64(42), &full()), "42li");
         assert_eq!(literal_to_wgsl(naga::Literal::I32(-5), &full()), "-5i");
         // u32: hex is never shorter (10 decimal digits at most).
         assert_eq!(
@@ -1989,8 +1801,7 @@ mod tests {
             literal_to_wgsl(naga::Literal::F32(2.0_f32.powi(-14)), &full()),
             "0x1p-14f"
         );
-        // f32::MAX is the exception: its shorter decimal overshoots the
-        // maximum and tint rejects it, so the bit-exact hex is forced.
+        // Forced, though the decimal is shorter.
         assert_eq!(
             literal_to_wgsl(naga::Literal::F32(f32::MAX), &full()),
             "0x1.fffffep127f"
@@ -2009,12 +1820,10 @@ mod tests {
             literal_to_wgsl_bare(naga::Literal::F64(2.0_f64.powi(50)), &full()),
             "0x1p50"
         );
-        // naga accepts a hex-float `lf` literal.
         assert_eq!(
             literal_to_wgsl(naga::Literal::F64(2.0_f64.powi(50)), &full()),
             "0x1p50lf"
         );
-        // naga rejects hex `h`, so a power of two stays decimal.
         assert_eq!(
             literal_to_wgsl(naga::Literal::F16(f16::from_f32(1024.0)), &full()),
             "1024h"
@@ -2025,14 +1834,6 @@ mod tests {
                 &full()
             ),
             "0x1p-14"
-        );
-        assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractFloat(1125899906842624.0), &full()),
-            "0x1p50"
-        );
-        assert_eq!(
-            literal_to_wgsl_bare(naga::Literal::AbstractFloat(1125899906842624.0), &full()),
-            "0x1p50"
         );
         assert_eq!(literal_to_wgsl(naga::Literal::F32(0.0), &full()), "0f");
         assert_eq!(literal_to_wgsl(naga::Literal::F32(-0.0), &full()), "-0f");
@@ -2047,7 +1848,6 @@ mod tests {
             "-1"
         );
         assert_eq!(literal_to_wgsl_bare(naga::Literal::F32(3.0), &full()), "3");
-        // `-0` would re-parse as the integer 0 and drop the sign bit.
         assert_eq!(
             literal_to_wgsl_bare(naga::Literal::F32(-0.0), &full()),
             "-0."
@@ -2062,25 +1862,6 @@ mod tests {
             "0"
         );
 
-        assert_eq!(
-            literal_to_wgsl_bare(naga::Literal::AbstractFloat(1.0), &full()),
-            "1"
-        );
-        assert_eq!(
-            literal_to_wgsl_bare(naga::Literal::AbstractFloat(0.0), &full()),
-            "0"
-        );
-
-        // A standalone AbstractFloat keeps its dot so it is not AbstractInt.
-        assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractFloat(1.0), &full()),
-            "1."
-        );
-        assert_eq!(literal_to_wgsl_bare(naga::Literal::F32(1.0), &full()), "1");
-        assert_eq!(
-            literal_to_wgsl_bare(naga::Literal::AbstractFloat(1.0), &full()),
-            "1"
-        );
         assert_eq!(literal_to_wgsl_bare(naga::Literal::I32(42), &full()), "42");
         assert_eq!(literal_to_wgsl_bare(naga::Literal::U32(7), &full()), "7");
         assert_eq!(
@@ -2117,9 +1898,8 @@ mod tests {
 
     #[test]
     fn significant_figures_never_overflows_finite_input_to_infinity() {
-        // A finite literal near the type maximum can round UP across its
-        // leading decade (f32::MAX at 4 figures is 3.403e38); the overflow
-        // must fall back to the original, never `inff` / `inflf` / `inf`.
+        // Near the type's maximum a round can cross a decade (f32::MAX at four figures is
+        // 3.403e38).
         for s in 1..=8u8 {
             let typed = literal_to_wgsl(naga::Literal::F32(f32::MAX), &sf(s));
             let bare = literal_to_wgsl_bare(naga::Literal::F32(f32::MAX), &sf(s));
@@ -2143,7 +1923,6 @@ mod tests {
             literal_to_wgsl(naga::Literal::F32(f32::MAX), &sf(4)),
             "0x1.fffffep127f"
         );
-        // Negative extremes keep their sign through the fallback.
         for s in 1..=8u8 {
             let f32n = literal_to_wgsl(naga::Literal::F32(f32::MIN), &sf(s));
             let f64n = literal_to_wgsl(naga::Literal::F64(f64::MIN), &sf(s));
@@ -2160,9 +1939,6 @@ mod tests {
 
     #[test]
     fn significant_figures_keeps_f16_within_representable_range() {
-        // f16::MAX (65504) rounds to 66000 / 70000, finite as f32 but past
-        // f16::MAX, and `66000h` makes naga reject the whole output; the
-        // original is kept.
         let max16 = f16::from_f32(65504.0);
         assert_eq!(literal_to_wgsl(naga::Literal::F16(max16), &sf(1)), "65504h");
         assert_eq!(literal_to_wgsl(naga::Literal::F16(max16), &sf(2)), "65504h");
@@ -2170,7 +1946,6 @@ mod tests {
             literal_to_wgsl_bare(naga::Literal::F16(max16), &sf(1)),
             "65504"
         );
-        // In-range rounding is unaffected.
         assert_eq!(
             literal_to_wgsl(naga::Literal::F16(f16::from_f32(61234.0)), &sf(2)),
             "61000h"
@@ -2179,8 +1954,7 @@ mod tests {
 
     #[test]
     fn significant_figures_emits_clean_powers_of_ten() {
-        // A power of ten must not pick up scale-back noise (`100000` at one
-        // figure as `99999.99999999999lf`).
+        // Not `99999.99999999999lf`.
         assert_eq!(
             literal_to_wgsl(naga::Literal::F64(100000.0), &sf(1)),
             "1e5lf"
@@ -2190,8 +1964,8 @@ mod tests {
             "1e5"
         );
         assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractFloat(1000000.0), &sf(2)),
-            "1e6"
+            literal_to_wgsl(naga::Literal::F64(1000000.0), &sf(2)),
+            "1e6lf"
         );
         assert_eq!(
             literal_to_wgsl(naga::Literal::F32(100000.0), &sf(1)),
@@ -2201,29 +1975,22 @@ mod tests {
 
     #[test]
     fn significant_figures_stays_clean_at_large_magnitudes() {
-        // Large magnitudes stay clean too: `2.5e25` at one figure is `3e25`,
-        // not `3.0000000000000005e25`.
+        // Not `3.0000000000000005e25`.
         assert_eq!(
             literal_to_wgsl_bare(naga::Literal::F64(2.5e25), &sf(1)),
-            "3e25"
-        );
-        assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractFloat(2.5e25), &sf(1)),
             "3e25"
         );
         assert_eq!(
             literal_to_wgsl(naga::Literal::F64(2.5e25), &sf(1)),
             "3e25lf"
         );
-        // The rounded token must never be longer than the unrounded input.
         let rounded = literal_to_wgsl_bare(naga::Literal::F64(1.223e21), &sf(4));
         assert!(
             !rounded.contains("000000000"),
             "expected a clean token, got {rounded:?}"
         );
 
-        // Tiny magnitudes (`scale_exp > 22`): `9e-25` must not become
-        // `8.999...e-25`.
+        // `scale_exp > 22`: not `8.999...e-25`.
         assert_eq!(
             literal_to_wgsl_bare(naga::Literal::F64(9e-25), &sf(1)),
             "9e-25"
@@ -2232,25 +1999,16 @@ mod tests {
             literal_to_wgsl(naga::Literal::F64(9e-25), &sf(1)),
             "9e-25lf"
         );
-        assert_eq!(
-            literal_to_wgsl(naga::Literal::AbstractFloat(9e-25), &sf(1)),
-            "9e-25"
-        );
     }
 
     #[test]
     fn bare_negative_zero_keeps_float_marker() {
-        // A bare `-0` re-parses as the integer 0 and drops the sign bit.
         assert_eq!(
             literal_to_wgsl_bare(naga::Literal::F32(-0.0), &full()),
             "-0."
         );
         assert_eq!(
             literal_to_wgsl_bare(naga::Literal::F16(f16::from_f32(-0.0)), &full()),
-            "-0."
-        );
-        assert_eq!(
-            literal_to_wgsl_bare(naga::Literal::AbstractFloat(-0.0), &full()),
             "-0."
         );
         assert_eq!(
@@ -2262,7 +2020,7 @@ mod tests {
             literal_to_wgsl_bare(naga::Literal::F32(-2.0), &full()),
             "-2"
         );
-        // A small negative that ROUNDS to -0.0 also keeps the marker.
+        // A small negative that rounds to -0.0 too.
         assert_eq!(
             literal_to_wgsl_bare(naga::Literal::F32(-0.0001), &dp(2)),
             "-0."
@@ -2271,7 +2029,6 @@ mod tests {
 
     #[test]
     fn bare_f64_collapses_whole_numbers() {
-        // The constructor pins the type, so F64 collapses like its siblings.
         assert_eq!(literal_to_wgsl_bare(naga::Literal::F64(2.0), &full()), "2");
         assert_eq!(literal_to_wgsl_bare(naga::Literal::F64(0.0), &full()), "0");
         assert_eq!(
@@ -2291,9 +2048,8 @@ mod tests {
 
     #[test]
     fn significant_figures_does_not_zero_f64_subnormals() {
-        // A nonzero f64 subnormal scaled by the clamped power rounds its
-        // mantissa to 0 and must fall back to the original (f32/f16
-        // subnormals widen to f64 normals and never hit this).
+        // The clamped power rounds an f64 subnormal's mantissa to 0; f32 and f16 subnormals
+        // widen to f64 normals.
         let s = literal_to_wgsl_bare(naga::Literal::F64(1e-310), &sf(1));
         assert!(!s.starts_with('0'), "f64 subnormal zeroed under sf: {s:?}");
         let s = literal_to_wgsl(naga::Literal::AbstractFloat(1e-310), &sf(1));
@@ -2305,8 +2061,6 @@ mod tests {
 
     #[test]
     fn typed_f64_and_f16_use_valid_short_suffix_forms() {
-        // naga accepts hex-float and scientific `lf` and scientific `h`, but
-        // not hex `h`.
         assert_eq!(
             literal_to_wgsl(naga::Literal::F64(2.0_f64.powi(50)), &full()),
             "0x1p50lf"

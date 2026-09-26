@@ -1,38 +1,55 @@
-//! Read-only and in-place walks over naga's IR: the children of an
-//! expression, the handles a statement reads or writes through, the blocks a
-//! statement nests, and the functions a module holds.  Every match here is
-//! exhaustive with no `_` arm, so a new naga variant fails the build at this
-//! single point of truth instead of drifting silently through consumers'
-//! private deny-lists.
+//! Read-only and in-place walks over naga's IR: the children of an expression, the handles a
+//! statement reads or writes through, the blocks a statement nests, and the functions a module
+//! holds. Every match here is exhaustive with no `_` arm, so a new naga variant fails the build
+//! at this single point of truth instead of drifting through consumers' private deny-lists.
 //!
-//! A pass that only needs "every statement", "every handle" or "every
-//! statement, edited in place" reads those off [`walk_block`] and its
-//! adapters; a walk stays hand-written where its order or its state is the
-//! analysis itself: the dead-branch eliminator (a `Break` binds to the loop
-//! or the switch case it sits in), the tail-return rewrites (they split a
-//! block), the per-arm dataflow walks (`must_bind::LoadAnalysis`,
-//! `find_inlineable_calls_in_block`, `collect_redundant_loads`,
-//! `remove_dead_stores_in_block`, coalescing's `scan_block_usage`) and the
-//! tint-behaviour classifiers, which all carry a state that changes at
-//! block entry and exit in a way no hook order reproduces.
+//! A pass reads "every statement", "every handle" or "every statement, edited in place" off
+//! `walk_block` and its adapters; a walk stays hand-written where its order or state is the
+//! analysis itself (a `Break` binding to its loop or case, a split block, per-arm dataflow):
+//! state that changes at block entry and exit in a way no hook order reproduces.
 
 // MARK: Module traversal
 
-/// Every function body: free functions, then entry points - the order the
-/// generator's per-function caches are indexed by, and one walk so a pass
-/// cannot optimise one arena and silently skip the other.
-pub(crate) fn all_functions(module: &naga::Module) -> impl Iterator<Item = &naga::Function> {
-    module
-        .functions
-        .iter()
-        .map(|(_, f)| f)
-        .chain(module.entry_points.iter().map(|ep| &ep.function))
+/// Every function body, free functions then entry points (the order the generator's per-function
+/// caches index): one walk, so no pass optimises one arena and silently skips the other.
+pub(crate) fn all_functions(
+    module: &naga::Module,
+) -> AllFunctions<'_, impl ExactSizeIterator<Item = (naga::Handle<naga::Function>, &naga::Function)>>
+{
+    AllFunctions {
+        functions: module.functions.iter(),
+        entry_points: module.entry_points.iter(),
+    }
 }
 
-/// Mutable [`all_functions`].  A callback, not an iterator: a `Chain` leaves
-/// one call site per pass, which tips LLVM into inlining each per-function
-/// worker into the pass body.  Takes the arenas rather than the module so a
-/// caller can hold `&module.types` across the walk.
+/// [`all_functions`]'s iterator: adapters share one `next`, not a fresh `Chain` of two `Map`s.
+pub(crate) struct AllFunctions<'m, F> {
+    functions: F,
+    entry_points: std::slice::Iter<'m, naga::EntryPoint>,
+}
+
+impl<'m, F> Iterator for AllFunctions<'m, F>
+where
+    F: ExactSizeIterator<Item = (naga::Handle<naga::Function>, &'m naga::Function)>,
+{
+    type Item = &'m naga::Function;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.functions.next() {
+            Some((_, function)) => Some(function),
+            None => self.entry_points.next().map(|ep| &ep.function),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.functions.len() + self.entry_points.len();
+        (n, Some(n))
+    }
+}
+
+/// Mutable [`all_functions`]: a callback, since a `Chain` leaves one call site per pass and LLVM
+/// then inlines each per-function worker into the pass body. Takes the arenas, not the module, so
+/// a caller can hold `&module.types` across the walk.
 pub(crate) fn for_each_function_mut(
     functions: &mut naga::Arena<naga::Function>,
     entry_points: &mut [naga::EntryPoint],
@@ -46,12 +63,9 @@ pub(crate) fn for_each_function_mut(
     }
 }
 
-/// [`for_each_function_mut`] with the module readable beside the function:
-/// each body is taken out of the module while `visit` rewrites it, so a
-/// pass can size its tables against the module at the point of use (the
-/// typifier resolves a call's result through `functions`, and no pass here
-/// changes a signature, so the taken-out body's own slot - a default
-/// function - is never the one asked).
+/// [`for_each_function_mut`] with the module readable beside the body, taken out while `visit`
+/// rewrites it: the typifier reads a call's result type from `functions`, `visit` changes no
+/// signature, and a body never calls itself, so its emptied slot is never asked.
 pub(crate) fn for_each_function_taken(
     module: &mut naga::Module,
     visit: &mut dyn FnMut(usize, &mut naga::Function, &naga::Module),
@@ -71,10 +85,9 @@ pub(crate) fn for_each_function_taken(
 
 // MARK: Handle remapping
 
-/// Invoke `visit` for every child handle of `expression` in naga's IR order.
-/// Reference counting and liveness rely on it being complete: a missed child
-/// understates a count and green-lights an unsafe clone or a live-argument
-/// drop.
+/// Every child handle of `expression`, in naga's field order. Reference counting and liveness
+/// rely on completeness: a missed child understates a count and admits an unsafe clone or a live
+/// argument's removal.
 #[inline]
 pub fn visit_expression_children(
     expression: &naga::Expression,
@@ -83,10 +96,8 @@ pub fn visit_expression_children(
     visit_expression_children_dyn(expression, &mut visit)
 }
 
-/// A `dyn` callback keeps this match from being instantiated per call-site
-/// closure, and `inline(never)` keeps LLVM from copying it into its callers
-/// anyway: with the attribute off, both targets held a copy at most of the
-/// forty-odd call sites.
+/// A `dyn` callback keeps this match from being instantiated per call-site closure, and
+/// `inline(never)` keeps LLVM from copying it into its callers anyway.
 #[inline(never)]
 fn visit_expression_children_dyn(
     expression: &naga::Expression,
@@ -230,9 +241,8 @@ fn visit_expression_children_dyn(
     }
 }
 
-/// Remap every child handle of `expression` through `remap`, or `None` as
-/// soon as `remap` declines, leaving `expression` partially remapped
-/// (callers abandon it).  One copy, as [`visit_expression_children_dyn`].
+/// Remap every child handle through `remap`; `None` once it declines, leaving `expression`
+/// partially remapped for the caller to abandon. One copy, as [`visit_expression_children_dyn`].
 #[inline(never)]
 pub fn try_map_expression_handles_in_place(
     expression: &mut naga::Expression,
@@ -403,8 +413,7 @@ pub fn try_map_expression_handles_in_place(
     Some(())
 }
 
-/// Remap the compare-exchange operand, the only handle an
-/// [`naga::AtomicFunction`] carries.
+/// Remap the compare-exchange operand, an [`naga::AtomicFunction`]'s only handle.
 fn map_atomic_function_handles(
     fun: &mut naga::AtomicFunction,
     remap: &mut dyn FnMut(naga::Handle<naga::Expression>) -> naga::Handle<naga::Expression>,
@@ -446,7 +455,6 @@ pub fn visit_atomic_function_handles(
     }
 }
 
-/// Remap the per-lane operand of a subgroup gather mode.
 fn map_gather_mode_handles(
     mode: &mut naga::GatherMode,
     remap: &mut dyn FnMut(naga::Handle<naga::Expression>) -> naga::Handle<naga::Expression>,
@@ -464,7 +472,6 @@ fn map_gather_mode_handles(
     }
 }
 
-/// Remap every operand handle of a [`naga::RayQueryFunction`].
 fn map_ray_query_function_handles(
     fun: &mut naga::RayQueryFunction,
     remap: &mut dyn FnMut(naga::Handle<naga::Expression>) -> naga::Handle<naga::Expression>,
@@ -487,7 +494,6 @@ fn map_ray_query_function_handles(
     }
 }
 
-/// Remap every operand handle of a [`naga::RayPipelineFunction`].
 fn map_ray_pipeline_function_handles(
     fun: &mut naga::RayPipelineFunction,
     remap: &mut dyn FnMut(naga::Handle<naga::Expression>) -> naga::Handle<naga::Expression>,
@@ -505,8 +511,6 @@ fn map_ray_pipeline_function_handles(
     }
 }
 
-/// Remap the `pointer` and `stride` operands of a cooperative-matrix load /
-/// store.
 fn map_cooperative_data_handles(
     data: &mut naga::CooperativeData,
     remap: &mut dyn FnMut(naga::Handle<naga::Expression>) -> naga::Handle<naga::Expression>,
@@ -517,11 +521,9 @@ fn map_cooperative_data_handles(
 
 // MARK: Statement walkers
 
-/// Remap the expression handles in `statement`'s own fields; nested blocks
-/// are the caller's.  `Emit` is deliberately a no-op: its range members are
-/// not remapped, because callers that renumber the arena rebuild Emit ranges
-/// themselves and callers that filter in place never renumber.  Kept in
-/// lockstep with [`walk_statement_fields`].
+/// Remap the handles in `statement`'s own fields; nested blocks are the caller's. `Emit` ranges
+/// stay: a caller that renumbers the arena rebuilds them, one that filters in place never
+/// renumbers. Kept in lockstep with [`walk_statement_fields`].
 pub fn remap_statement_handles(
     statement: &mut naga::Statement,
     remap: &mut dyn FnMut(naga::Handle<naga::Expression>) -> naga::Handle<naga::Expression>,
@@ -640,9 +642,8 @@ pub fn remap_statement_handles(
     }
 }
 
-/// What a handle is to the statement that holds it.  A pointer a statement
-/// may write through is reported twice, as an `Operand` and then as a
-/// `WritePointer`.
+/// What a handle is to the statement holding it; a pointer the statement may write through is
+/// reported as an `Operand`, then again as a `WritePointer`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Slot {
     /// Covered by an `Emit` range: sequencing, not a use.
@@ -652,27 +653,21 @@ pub(crate) enum Slot {
     /// Defined by the statement (`CallResult`, `AtomicResult`, ...): only
     /// a whole-function reference count wants these.
     Result,
-    /// A pointer the statement may WRITE through: `Store` / `Atomic`
-    /// pointers, every `Call` argument (a `ptr<function>` parameter lets
-    /// the callee write the pointee), `traceRay`'s payload, a cooperative
-    /// store's destination, and the ray-query object.
+    /// A pointer the statement may write through: `Store` / `Atomic` pointers, every `Call`
+    /// argument (a pointer parameter lets the callee write the pointee), `traceRay`'s payload, a
+    /// cooperative store's destination, and the ray-query object.
     WritePointer,
 }
 
-/// The hooks of a read-only walk over a block ([`walk_block`]).  Default
-/// hooks do nothing, so a consumer implements the ones it reads; `&mut dyn`
-/// keeps the walk one copy.
+/// The hooks of [`walk_block`], each a no-op by default; `&mut dyn` keeps the walk one copy.
 pub(crate) trait Visitor {
-    /// Each statement, before its fields and its nested blocks; `false`
-    /// skips both.
+    /// Each statement, before its fields and nested blocks; `false` skips both.
     fn stmt(&mut self, _statement: &naga::Statement, _scope: Scope) -> bool {
         true
     }
     /// Each handle in the statement's own fields, in naga's field order.
     fn handle(&mut self, _handle: naga::Handle<naga::Expression>, _slot: Slot) {}
-    /// A block, before its statements.
     fn enter_block(&mut self, _block: &naga::Block, _scope: Scope) {}
-    /// A block, after its statements.
     fn exit_block(&mut self, _block: &naga::Block, _scope: Scope) {}
 }
 
@@ -694,10 +689,9 @@ pub(crate) fn walk_block(block: &naga::Block, scope: Scope, visitor: &mut dyn Vi
     visitor.exit_block(block, scope);
 }
 
-/// The handles in `statement`'s own fields, in naga's field order, each
-/// with its [`Slot`]; nested blocks are the caller's.  THE exhaustive
-/// read-only statement match: kept in lockstep with
-/// [`remap_statement_handles`].  A `dyn` callback, one copy.
+/// The handles in `statement`'s own fields, in naga's field order, each with its [`Slot`]; nested
+/// blocks are the caller's. The one read-only statement match, kept in lockstep with
+/// [`remap_statement_handles`].
 fn walk_statement_fields(
     statement: &naga::Statement,
     visit: &mut dyn FnMut(naga::Handle<naga::Expression>, Slot),
@@ -855,12 +849,10 @@ fn walk_statement_fields(
     }
 }
 
-/// The [`Slot`]s a handle callback reads: `Emitted` when `emits` (right for
-/// liveness - an emitted expression is a reachable let-bound name; wrong for
-/// reference counting, where counting the `Emit` gives every emitted
-/// expression a count >= 1 and defeats unique-owner gates), `Result` when
-/// `results`, `Operand` always, `WritePointer` never (the same handle was
-/// just reported as an operand).
+/// The [`Slot`]s a handle callback reads: `Operand` always, `Result` when `results`, `Emitted`
+/// when `emits` (right for liveness, where an emitted expression is a reachable name; wrong for
+/// reference counts, where it gives every emitted expression a count and defeats unique-owner
+/// gates), `WritePointer` never (already reported as an `Operand`).
 fn reads(slot: Slot, emits: bool, results: bool) -> bool {
     match slot {
         Slot::Operand => true,
@@ -870,12 +862,9 @@ fn reads(slot: Slot, emits: bool, results: bool) -> bool {
     }
 }
 
-/// Every expression handle `block` references, nested blocks included:
-/// operands and results, plus each `Emit` range handle when
-/// `include_emit_handles` (semantics on [`reads`]).  Direct recursion with
-/// [`visit_statement_expression_handles`] rather than a [`walk_block`]
-/// adapter: it is asked per statement on the generator's hot path, where
-/// the adapter's second indirection per handle shows in the profile.
+/// Every expression handle `block` references, nested blocks included: operands and results,
+/// plus `Emit` range handles when `include_emit_handles` ([`reads`]). Direct recursion, not a
+/// [`walk_block`] adapter: the generator's hot path asks it per statement.
 pub fn visit_block_expression_handles(
     block: &naga::Block,
     include_emit_handles: bool,
@@ -903,9 +892,8 @@ pub fn visit_statement_expression_handles(
     }
 }
 
-/// The handles `stmt` reads directly: operands, not the results it defines
-/// or its nested blocks; `include_emit_handles` also visits each `Emit`
-/// range handle (semantics on [`reads`]).
+/// The handles `stmt` reads directly: operands, not its results or nested blocks, plus `Emit`
+/// range handles when `include_emit_handles` ([`reads`]).
 pub fn visit_statement_operands(
     stmt: &naga::Statement,
     include_emit_handles: bool,
@@ -930,19 +918,46 @@ pub fn visit_statement_write_pointers(
     });
 }
 
-/// A `Return` at ANY depth of `statements`, nested loops and switches
-/// included: it exits the function, hence every enclosing loop.  `Kill` is not
-/// one: `discard` demotes the invocation and falls through.
+/// A `Return` at any depth of `statements`, which exits every enclosing loop; `Kill` is not one:
+/// `discard` demotes the invocation and falls through.
 pub(crate) fn contains_return(statements: &[naga::Statement]) -> bool {
-    statements.iter().any(|stmt| {
+    any_statement(statements, &mut |stmt| {
         matches!(stmt, naga::Statement::Return { .. })
-            || nested_blocks(stmt).any(|block| contains_return(block))
     })
 }
 
-/// Mutable [`for_each_statement`]: `f` edits each statement in place before
-/// the walk descends into its nested blocks, so a statement `f` replaces is
-/// descended into as replaced.
+/// Whether `pred` holds for a statement of `statements` or of a block nested
+/// in one, pre-order as [`for_each_statement`] walks, stopping at the first.
+pub(crate) fn any_statement(
+    statements: &[naga::Statement],
+    pred: &mut dyn FnMut(&naga::Statement) -> bool,
+) -> bool {
+    for stmt in statements {
+        if any_in_statement(stmt, pred) {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`any_statement`] over `stmt` itself and the blocks nested in it.
+pub(crate) fn any_in_statement(
+    stmt: &naga::Statement,
+    pred: &mut dyn FnMut(&naga::Statement) -> bool,
+) -> bool {
+    if pred(stmt) {
+        return true;
+    }
+    for nested in nested_blocks(stmt) {
+        if any_statement(nested, pred) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Mutable [`for_each_statement`]: `f` edits each statement before the walk descends, so a
+/// replaced statement is descended into as replaced.
 pub(crate) fn for_each_statement_mut(
     block: &mut naga::Block,
     f: &mut dyn FnMut(&mut naga::Statement),
@@ -965,10 +980,8 @@ pub(crate) fn remap_block_handles(
     });
 }
 
-/// Pre-order, syntactic-order walk of `block` and its nested blocks: the
-/// [`walk_block`] of a [`Visitor`] with only `stmt`, spelled out because it
-/// is the hottest walk (every pass asks it every sweep) and the field walk
-/// its hooks would ignore shows in the profile.
+/// [`walk_block`] with only a `stmt` hook, spelled out because it is the hottest walk and the
+/// field walk it would skip shows in the profile.
 pub fn for_each_statement(block: &naga::Block, f: &mut dyn FnMut(&naga::Statement)) {
     for stmt in block.iter() {
         f(stmt);
@@ -980,10 +993,8 @@ pub fn for_each_statement(block: &naga::Block, f: &mut dyn FnMut(&naga::Statemen
 
 // MARK: Scope
 
-/// Where in a function body a walk stands, as far as the passes and the
-/// generator ask: how many `Loop`s enclose the statement.  A `for` body, its
-/// `continuing` and its `break_if` are all inside the loop; a switch case or
-/// an `if` arm adds nothing.
+/// Where a walk stands: how many `Loop`s enclose the statement. A `for` body, its `continuing`
+/// and its `break_if` are inside the loop; a switch case or an `if` arm adds nothing.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Scope {
     pub(crate) loop_depth: u16,
@@ -998,8 +1009,7 @@ impl Scope {
         }
     }
 
-    /// Inside at least one loop: the statement may run more than once per
-    /// invocation of the function.
+    /// Inside a loop: the statement may run more than once per invocation.
     pub(crate) fn in_loop(self) -> bool {
         self.loop_depth > 0
     }
@@ -1007,14 +1017,10 @@ impl Scope {
 
 // MARK: Nested-block traversal
 
-/// The blocks nested directly inside one statement, in syntactic order;
-/// from [`nested_blocks`].
+/// [`nested_blocks`]'s iterator.
 pub enum NestedBlocks<'a> {
-    /// Block-free statement.
     None,
-    /// Up to two fixed blocks (`Block` yields one; `If` / `Loop` two).
     Pair(Option<&'a naga::Block>, Option<&'a naga::Block>),
-    /// One body per switch case, in declaration order.
     Cases(std::slice::Iter<'a, naga::SwitchCase>),
 }
 
@@ -1030,13 +1036,10 @@ impl<'a> Iterator for NestedBlocks<'a> {
     }
 }
 
-/// Mutable [`NestedBlocks`]; from [`nested_blocks_mut`].
+/// [`nested_blocks_mut`]'s iterator.
 pub enum NestedBlocksMut<'a> {
-    /// Block-free statement.
     None,
-    /// Up to two fixed blocks (`Block` yields one; `If` / `Loop` two).
     Pair(Option<&'a mut naga::Block>, Option<&'a mut naga::Block>),
-    /// One body per switch case, in declaration order.
     Cases(std::slice::IterMut<'a, naga::SwitchCase>),
 }
 
@@ -1052,18 +1055,11 @@ impl<'a> Iterator for NestedBlocksMut<'a> {
     }
 }
 
-/// Every block nested directly inside `stmt`, in syntactic order (`If`:
-/// accept then reject; `Switch`: cases in declaration order; `Loop`: body
-/// then continuing).  The order is part of the contract: order-sensitive
-/// accumulation (naming, first-appearance ranking) relies on it matching
-/// source order.
-///
-/// This match is THE crate-wide answer to which statement variants carry
-/// blocks: recursive walkers delegate their descent here, so a new naga
-/// variant fails the build once instead of being silently treated as a leaf
-/// by hand-written walkers, a miscompile.  A walker-local `_` arm is then
-/// safe for recursion; a variant needing special treatment still needs its
-/// own arm.
+/// Every block nested directly inside `stmt`, in syntactic order (`If`: accept, reject; `Switch`:
+/// cases in declaration order; `Loop`: body, continuing), which order-sensitive accumulation
+/// (naming, first-appearance ranking) relies on. The crate's one answer to which variants carry
+/// blocks: a walker descending through here may keep a `_` arm for recursion, while a variant
+/// needing special treatment still needs its own arm.
 pub fn nested_blocks(stmt: &naga::Statement) -> NestedBlocks<'_> {
     match stmt {
         naga::Statement::Block(inner) => NestedBlocks::Pair(Some(inner), None),
@@ -1131,16 +1127,16 @@ pub fn nested_blocks_mut(stmt: &mut naga::Statement) -> NestedBlocksMut<'_> {
 
 // MARK: naga variant tripwire
 
-/// Compile-time tripwire: none of naga's IR enums are `#[non_exhaustive]`,
-/// so a wildcard-free match makes any new variant a build error HERE instead
-/// of a construct that existing walkers' `_ => {}` arms swallow and liveness
-/// / effect analysis never sees (a miscompile).  `Expression` is covered by
-/// [`crate::analysis::ExprClass::node`], which every classifier reads.  When
-/// it breaks on a naga upgrade: add the variant here (or its class there),
-/// audit every wildcard arm on `Statement` / `Expression` across the passes
-/// and the generator (the shared walkers in this file first) for handles,
-/// effects, or nested blocks it must handle, and extend the generator if the
-/// variant reaches emission.  Never called.
+/// Never called: none of naga's IR enums is `#[non_exhaustive]`, so this wildcard-free match
+/// makes a new variant a build error here rather than a construct the walkers' `_` arms swallow
+/// unseen by liveness and effect analysis; [`crate::analysis::ExprClass::node`] covers
+/// `Expression`. When a naga upgrade breaks it: add the variant here (or its class there), audit
+/// every wildcard arm on `Statement` / `Expression` in the passes and the generator (this file's
+/// walkers first) for handles, effects or nested blocks, and extend the generator if the variant
+/// reaches emission. Also re-check the validator rules the generator relies on in place of code,
+/// which no build error flags: no abstract literal in a validated arena (`WidthError::Abstract`),
+/// image atomics limited to add / and / xor / or / min / max (`InvalidImageAtomicFunction`), and
+/// a depth comparison sampled at level `Auto` or `Zero` only (`InvalidDepthSampleLevel`).
 #[allow(dead_code)]
 fn naga_variant_tripwire(
     statement: &naga::Statement,
@@ -1182,7 +1178,7 @@ fn naga_variant_tripwire(
 mod tests {
     use super::*;
 
-    /// A real handle for variants whose fields the classifiers never inspect.
+    /// A real handle whose expression no walk here reads.
     fn dummy_handles() -> (
         naga::Arena<naga::Expression>,
         naga::Handle<naga::Expression>,

@@ -1,9 +1,3 @@
-//! `generate_reusing`: the prior render ships again only when it is the
-//! text this render would produce, so the result always equals a fresh
-//! render under the same options.  `generate_after`: the prior render's
-//! analyses serve a render of the same arenas under other names, so the
-//! result equals a fresh render of those.
-
 use super::super::{GenerateOptions, TypeUses, generate, generate_after, generate_reusing};
 
 const SRC: &str = "struct P { a: vec3<f32>, b: vec3<f32>, c: vec3<f32> }
@@ -92,11 +86,8 @@ fn reuse_declines_when_the_options_differ() {
     assert_ne!(reused, prior_source);
 }
 
-/// Every analysis a body's context is built from has work here: a single
-/// use inside a loop of work done before it and a `for` header (must-bind,
-/// for-loop vars), a value spelled twice (twins), a splat under a compose
-/// (compose-fold discount), a single-use call (inlineable calls), and a
-/// literal spelled often enough to extract.
+/// Work for every analysis a body's context is built from: must-bind and for-loop vars, twins,
+/// a splat under a compose, an inlineable call, an extractable literal.
 const ANALYSED: &str = "struct P { a: vec3<f32>, b: vec3<f32> }
 @group(0) @binding(0) var<storage, read_write> buf: array<vec3<f32>>;
 @group(0) @binding(1) var<uniform> k: vec4<f32>;
@@ -113,7 +104,6 @@ fn f(x: vec3<f32>, y: vec3<f32>) -> vec3<f32> {
 }
 @compute @workgroup_size(1) fn main() { buf[0] = f(vec3<f32>(1.0), vec3<f32>(2.0)); }";
 
-/// `ANALYSED` and a copy of it under the names the rename would give it.
 fn renamed_fixture() -> (
     naga::Module,
     naga::valid::ModuleInfo,

@@ -1,7 +1,4 @@
-//! The pins the emitter prints (`crate::pins`): decided by what the body's
-//! text mentions, so a statement the emitter itself elides - the no-op
-//! `p = p`, a vacuous tail - leaves the access to the pin.  The generator
-//! alone, no pass: the shapes reach it as the front end lowers them.
+//! Pins (`crate::pins`) with no pass run: the emitter meets each shape as the front end lowers it.
 
 use super::super::{GenerateOptions, generate};
 use super::helpers::assert_valid_wgsl;
@@ -25,7 +22,7 @@ fn a_vacuous_tail_the_emitter_skips_leaves_its_pin() {
         @compute @workgroup_size(1) fn main() {{ o[0] = 1.0; if u.x > 0.0 {{ return; }} }}"
     );
     let out = pinned(&src);
-    assert!(out.ends_with("fn main(){_=u;o[0]=1;}"), "{out}");
+    assert!(out.ends_with("fn main(){_=&u;o[0]=1;}"), "{out}");
     assert_valid_wgsl(&out);
 }
 

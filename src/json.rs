@@ -1,8 +1,5 @@
-//! One JSON rendering of a run, printed by the CLI and parsed by the wasm
-//! binding, so both surfaces share a schema by construction.  Hand-rolled:
-//! the shapes are tiny and fixed (`BTreeMap` orders keys) and serde is not
-//! worth a dependency for this.  The wasm TypeScript interfaces document
-//! the schema.
+//! The JSON documents the CLI prints and the wasm binding parses, one schema for both (its wasm
+//! TypeScript declarations document it).  Hand-rolled: the shapes are small and fixed.
 
 use std::collections::BTreeMap;
 use std::fmt::{Display, Write};
@@ -31,7 +28,14 @@ pub fn render_output(output: &Output) -> String {
         None => out.push_str("null"),
         Some(reason) => push_string(reason, &mut out),
     }
-    out.push_str(",\"passReports\":[");
+    out.push_str(",\"droppedConstants\":[");
+    for (i, name) in report.dropped_constants.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_string(name, &mut out);
+    }
+    out.push_str("],\"passReports\":[");
     for (i, p) in report.pass_reports.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -57,9 +61,9 @@ pub fn render_output(output: &Output) -> String {
     out
 }
 
-/// `{"error":{code,message,line,column}}`: the failure document the CLI's
-/// `--format json` prints, the same fields the wasm binding's thrown `Error`
-/// carries; `line` / `column` are `null` unless a parse label has them.
+/// `{"error":{code,message,line,column}}`, the CLI's `--format json` failure document: `code` is
+/// [`crate::error::Error::kind`], `message` the prefix-free [`crate::error::Error::message`] (the
+/// wasm binding throws the `Display` text), `line` / `column` `null` without a parse label.
 pub fn render_error(err: &crate::error::Error) -> String {
     let mut out = String::from("{\"error\":{\"code\":");
     push_string(err.kind(), &mut out);
@@ -130,9 +134,8 @@ fn push_string_map(key: &str, entries: &BTreeMap<String, String>, out: &mut Stri
     out.push('}');
 }
 
-/// Only `"`, `\` and control characters need escaping (the latter as
-/// `\uXXXX`, keeping shader text on one line); everything else, non-ASCII
-/// included, is copied by span.
+/// Escapes only `"`, `\` and control chars (as `\uXXXX`); the rest, non-ASCII included, is
+/// copied by span.
 fn push_string(s: &str, out: &mut String) {
     out.push('"');
     let mut plain = 0;
@@ -197,7 +200,8 @@ mod tests {
         assert!(
             doc.contains(",\"report\":{\"inputBytes\":")
                 && doc.contains(
-                    ",\"bailout\":null,\"fallback\":null,\"passReports\":[{\"passName\":\""
+                    ",\"bailout\":null,\"fallback\":null,\"droppedConstants\":[],\
+                     \"passReports\":[{\"passName\":\""
                 ),
             "{doc}"
         );

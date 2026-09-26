@@ -1,35 +1,61 @@
-//! Repeated-literal extraction: literals whose textual emission count across
-//! the module pays for a shared `const NAME = ...;` are bound to one.  The
-//! count must mirror every emission-time literal-collapsing rule exactly:
-//! overcounting emits unused constants, undercounting misses profitable shares.
+//! Repeated-literal extraction: a literal whose spellings across the module pay for a shared
+//! `const` is bound to one. The count mirrors every emission-time rule that spells a literal
+//! without consulting the extraction: overcounting emits unused constants, undercounting misses
+//! paying ones.
 
 use rustc_hash::FxHashMap;
 
 use crate::passes::expr_util::{KeyToken, RefCount, lit_key};
 
 use super::core::Generator;
-use super::expr_emit::{
-    ConcretizedAbstract, as_operand_keeps_suffix, compose_is_splat,
-    concretize_abstract_literal_via_inner, literal_bare_form_changes_type, literal_is_width8,
-    literal_needs_typed_form_outside_constructor,
+use super::expr_emit::{compose_is_splat, literal_is_width8};
+use super::literal_site::{
+    LiteralSite, Positions, for_each_literal_slot, for_each_stmt_literal_slot, inline_literal,
+    site, stmt_site,
 };
 use super::syntax::{LiteralExtractKey, literal_extract_key};
+use crate::config::FloatPrecision;
 use crate::handle_set::HandleSet;
 
+/// [`Positions`] before any render: nothing bound, no text abstract.
+struct Census<'a> {
+    module: &'a naga::Module,
+    arena: &'a naga::Arena<naga::Expression>,
+    func_info: &'a naga::valid::FunctionInfo,
+    precision: &'a FloatPrecision,
+}
+
+impl Positions for Census<'_> {
+    fn module(&self) -> &naga::Module {
+        self.module
+    }
+    fn arena(&self) -> &naga::Arena<naga::Expression> {
+        self.arena
+    }
+    fn precision(&self) -> &FloatPrecision {
+        self.precision
+    }
+    fn inner(&self, h: naga::Handle<naga::Expression>) -> &naga::TypeInner {
+        self.func_info[h].ty.inner_with(&self.module.types)
+    }
+    fn bound(&self, _: naga::Handle<naga::Expression>) -> bool {
+        false
+    }
+    fn may_print_abstract(&self, _: naga::Handle<naga::Expression>) -> bool {
+        false
+    }
+}
+
 impl<'a> Generator<'a> {
-    /// How often the text spells each literal over every body, and whether
-    /// ever bare (`Analyses::literal_counts`): a function of the arenas and
-    /// the float precision, counted over the prepared census.
+    /// `Analyses::literal_counts`, a function of the arenas and the float precision, counted over
+    /// the prepared census.
     fn literal_census(&self) -> FxHashMap<LiteralExtractKey, (usize, bool)> {
         let precision = &self.options.float_precision;
         let module = &self.module;
 
-        // Textual literal emissions in one function.  Literal-like handles are
-        // `Literal`s and unnamed `Constant`s with a `Literal` init (naga inlines
-        // the text at every reference).  Neither ever sits in an `Emit` range,
-        // so each is inlined at every use and its emission count starts at
-        // `ref_counts[h]` (live handles only), then drops by the emission-time
-        // bypasses tallied in `adjust`.
+        // A literal handle is a `Literal` or an unnamed `Constant` with a `Literal` init (inlined
+        // at every reference). Neither sits in an `Emit` range, so each renders at every use: its
+        // count is `ref_counts[h]` (live handles only) less the bypasses tallied in `adjust`.
         let count_literals =
             |func: &naga::Function,
              func_info: &naga::valid::FunctionInfo,
@@ -38,49 +64,27 @@ impl<'a> Generator<'a> {
              deferrable: &[bool],
              rendered: &mut FxHashMap<KeyToken, LiteralExtractKey>,
              literal_counts: &mut FxHashMap<LiteralExtractKey, (usize, bool)>| {
-                let literal_lit = |h: naga::Handle<naga::Expression>| -> Option<naga::Literal> {
-                    match func.expressions[h] {
-                        naga::Expression::Literal(lit) => Some(lit),
-                        naga::Expression::Constant(ch) => {
-                            let c = &module.constants[ch];
-                            if c.name.is_some() {
-                                return None;
-                            }
-                            match module.global_expressions[c.init] {
-                                naga::Expression::Literal(lit) => Some(lit),
-                                _ => None,
-                            }
-                        }
-                        _ => None,
-                    }
+                let view = Census {
+                    module,
+                    arena: &func.expressions,
+                    func_info,
+                    precision,
                 };
+                let literal_lit = |h| inline_literal(&view, h);
 
-                // Bumps to subtract from `ref_counts[h]` for uses the emitter
-                // renders without consulting `extracted_literals`: splat-collapsed
-                // `Compose` slots, width-8 narrowing folds, and operands forced to
-                // typed form (Select / Derivative branches, bitcast, shift and
-                // bit-op operands, atomic arguments, a deferred local's first
-                // store, a switch selector).  Select / Derivative force only a
-                // direct `Literal`; an unnamed `Constant` there takes the normal,
-                // extraction-aware path and needs no adjustment.
+                // Uses the emitter spells without consulting `extracted_literals`: a site whose
+                // `takes_name` refuses the literal, the lanes a narrowing fold prints converted,
+                // and the lanes a splat collapse never prints.
                 let mut adjust: Vec<RefCount> = vec![0; func.expressions.len()];
 
-                // `bare_handle[h]`: `h` is emitted somewhere in a bare
-                // constructor slot (`Compose` component or `Splat` value).  A
-                // needs-typed literal (F16/F64/I64/U64) used only standalone emits
-                // the longer suffixed form and is priced there; one that also
-                // appears bare is priced at the bare length so extraction never
-                // nets larger.
+                // `h` renders in a bare constructor slot (a `Compose` component, a `Splat` value).
                 let mut bare_handle: Vec<bool> = vec![false; func.expressions.len()];
 
-                // Operands of the const width-8 vector-narrowing fold: an
-                // `As { convert: Some }` over a single-use inlined vector
-                // `Compose` / `Splat` of width-8 literals emits each component's
-                // CONVERTED text and never consults `extracted_literals`, so
-                // those literals contribute no substitutable emission under their
-                // suffixed key; counting them would extract a `const` no use site
-                // references.  `ref_counts == 1` mirrors the emitter's
-                // not-`let`-bound gate; over-matching only forgoes an extraction.
+                // The width-8 vector-narrowing fold: an `As { convert: Some }` over a single-use
+                // vector `Compose` / `Splat` of width-8 literals spells each component converted,
+                // never under its key, so counting them would extract a `const` nothing reads.
+                // `ref_counts == 1` mirrors the emitter's unbound gate; over-matching only forgoes
+                // an extraction.
                 let is_width8_lit = |h: naga::Handle<naga::Expression>| matches!(func.expressions[h], naga::Expression::Literal(l) if literal_is_width8(l));
                 let mut narrow_folded: HandleSet<naga::Expression> = Default::default();
                 for (ch, expr) in func.expressions.iter() {
@@ -115,242 +119,80 @@ impl<'a> Generator<'a> {
                     if !live[ch.index()] {
                         continue;
                     }
-                    match expr {
-                        naga::Expression::Compose { ty, components } => {
-                            // Every slot renders as converted text under another
-                            // key: drop all per-slot bumps, skip the splat
-                            // accounting.
-                            if narrow_folded.contains(ch) {
+                    // Every slot renders converted, under another key.
+                    if narrow_folded.contains(ch) {
+                        match expr {
+                            naga::Expression::Compose { components, .. } => {
                                 for &comp in components.iter() {
                                     adjust[comp.index()] += 1;
                                 }
-                                continue;
                             }
-                            // Every slot is emitted bare; mark before the splat
-                            // early-outs.
-                            for &comp in components.iter() {
-                                if literal_lit(comp).is_some() {
-                                    bare_handle[comp.index()] = true;
-                                }
-                            }
-                            if components.len() < 2 {
-                                continue;
-                            }
-                            // Only vector composes splat-collapse.
-                            if !matches!(module.types[*ty].inner, naga::TypeInner::Vector { .. }) {
-                                continue;
-                            }
-                            if !compose_is_splat(components, &func.expressions, &|_| false) {
-                                continue;
-                            }
-                            // Only slot 0 is emitted; one subtraction per later
-                            // slot, repeated handles included, exactly cancels
-                            // the census's per-slot bumps.
-                            for (i, &comp) in components.iter().enumerate() {
-                                if i == 0 {
-                                    continue;
-                                }
-                                if literal_lit(comp).is_some() {
-                                    adjust[comp.index()] += 1;
-                                }
-                            }
+                            naga::Expression::Splat { value, .. } => adjust[value.index()] += 1,
+                            _ => {}
                         }
-                        naga::Expression::Select { accept, reject, .. } => {
-                            if matches!(func.expressions[*reject], naga::Expression::Literal(_)) {
-                                adjust[reject.index()] += 1;
-                            }
-                            if matches!(func.expressions[*accept], naga::Expression::Literal(_)) {
-                                adjust[accept.index()] += 1;
-                            }
-                        }
-                        naga::Expression::Derivative { expr: e, .. } => {
-                            if matches!(func.expressions[*e], naga::Expression::Literal(_)) {
-                                adjust[e.index()] += 1;
-                            }
-                        }
-                        // Forced typed by the emitter (no sibling pins them).
-                        naga::Expression::Binary {
-                            op: naga::BinaryOperator::ShiftLeft | naga::BinaryOperator::ShiftRight,
-                            left,
-                            ..
-                        } => {
-                            if literal_lit(*left).is_some_and(literal_bare_form_changes_type) {
-                                adjust[left.index()] += 1;
-                            }
-                        }
-                        naga::Expression::Math {
-                            fun: naga::MathFunction::ExtractBits,
-                            arg,
-                            ..
-                        } => {
-                            if literal_lit(*arg).is_some_and(literal_bare_form_changes_type) {
-                                adjust[arg.index()] += 1;
-                            }
-                        }
-                        naga::Expression::Math {
-                            fun: naga::MathFunction::InsertBits,
-                            arg,
-                            arg1,
-                            ..
-                        } => {
-                            for a in [Some(*arg), *arg1].into_iter().flatten() {
-                                if literal_lit(a).is_some_and(literal_bare_form_changes_type) {
-                                    adjust[a.index()] += 1;
-                                }
-                            }
-                        }
-                        // A float builtin whose every argument is a bare literal
-                        // spells its first one typed (the emitter's pin against
-                        // an abstract const-expression), so that occurrence
-                        // never renders an extracted name.
-                        naga::Expression::Math {
-                            arg,
-                            arg1,
-                            arg2,
-                            arg3,
-                            ..
-                        } => {
-                            let float_scalar = matches!(
-                                func_info[*arg].ty.inner_with(&module.types),
-                                naga::TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Float
-                            );
-                            if float_scalar
-                                && [Some(*arg), *arg1, *arg2, *arg3].into_iter().flatten().all(
-                                    |a| {
-                                        literal_lit(a).is_some_and(|l| {
-                                            !literal_needs_typed_form_outside_constructor(l)
-                                        })
-                                    },
-                                )
-                            {
-                                adjust[arg.index()] += 1;
-                            }
-                        }
-                        // Kept-suffix operands bypass `extracted_literals`.
-                        naga::Expression::As {
-                            expr: src,
-                            kind,
-                            convert,
-                        } => {
-                            if literal_lit(*src)
-                                .is_some_and(|l| as_operand_keeps_suffix(l, *kind, *convert))
-                            {
-                                adjust[src.index()] += 1;
-                            }
-                        }
-                        // The value is emitted bare inside the vector constructor.
-                        naga::Expression::Splat { value, .. } if literal_lit(*value).is_some() => {
-                            // Width-8 narrowing fold: converted text, never under
-                            // its key.
-                            if narrow_folded.contains(ch) {
-                                adjust[value.index()] += 1;
-                            } else {
-                                bare_handle[value.index()] = true;
-                            }
-                        }
-                        _ => {}
+                        continue;
                     }
-                }
-                // Atomic statement arguments: `emit_expr_for_atomic` pins only
-                // INTEGER literals to the atomic's scalar type; float / bool
-                // literals reach `emit_expr` and stay extraction-aware.
-                fn is_int_lit(lit: naga::Literal) -> bool {
-                    matches!(
-                        lit,
-                        naga::Literal::U32(_)
-                            | naga::Literal::I32(_)
-                            | naga::Literal::U64(_)
-                            | naga::Literal::I64(_)
-                            | naga::Literal::AbstractInt(_)
-                    )
-                }
-                // A `Store` through an `atomic<T>` pointer lowers to `atomicStore`
-                // and pins its integer literal the same way.
-                fn pointer_is_atomic(
-                    pointer: naga::Handle<naga::Expression>,
-                    func_info: &naga::valid::FunctionInfo,
-                    types: &naga::UniqueArena<naga::Type>,
-                ) -> bool {
-                    match func_info[pointer].ty.inner_with(types) {
-                        naga::TypeInner::Atomic(_) => true,
-                        naga::TypeInner::Pointer { base, .. } => {
-                            matches!(types[*base].inner, naga::TypeInner::Atomic(_))
+                    for_each_literal_slot(expr, &mut |slot, child| {
+                        let Some(lit) = literal_lit(child) else {
+                            return;
+                        };
+                        let site = site(&view, expr, slot, lit);
+                        if !site.takes_name(lit, precision) {
+                            adjust[child.index()] += 1;
                         }
-                        _ => false,
-                    }
-                }
-                fn walk_block_for_atomic_lits<F: FnMut(naga::Handle<naga::Expression>)>(
-                    block: &naga::Block,
-                    func_info: &naga::valid::FunctionInfo,
-                    types: &naga::UniqueArena<naga::Type>,
-                    visit: &mut F,
-                ) {
-                    crate::ir::visit::for_each_statement(block, &mut |stmt| match stmt {
-                        naga::Statement::Atomic { fun, value, .. } => {
-                            crate::ir::visit::visit_atomic_function_handles(fun, visit);
-                            visit(*value);
+                        if site == LiteralSite::Lane {
+                            bare_handle[child.index()] = true;
                         }
-                        naga::Statement::Store { pointer, value }
-                            if pointer_is_atomic(*pointer, func_info, types) =>
-                        {
-                            visit(*value);
-                        }
-                        naga::Statement::ImageAtomic { fun, value, .. } => {
-                            crate::ir::visit::visit_atomic_function_handles(fun, visit);
-                            visit(*value);
-                        }
-                        _ => {}
                     });
-                }
-                walk_block_for_atomic_lits(&func.body, func_info, &module.types, &mut |h| {
-                    if let Some(lit) = literal_lit(h)
-                        && is_int_lit(lit)
+                    // Only slot 0 of a vector splat renders: one subtraction per later slot,
+                    // repeated handles included, cancels the census's per-slot bumps.
+                    if let naga::Expression::Compose { ty, components } = expr
+                        && components.len() >= 2
+                        && matches!(module.types[*ty].inner, naga::TypeInner::Vector { .. })
+                        && compose_is_splat(components, &func.expressions, &|_| false)
                     {
-                        adjust[h.index()] += 1;
+                        for &comp in &components[1..] {
+                            if literal_lit(comp).is_some() {
+                                adjust[comp.index()] += 1;
+                            }
+                        }
                     }
-                });
+                }
 
-                // Two statement paths render a direct `Literal` through
-                // `literal_to_wgsl`, bypassing substitution: the FIRST store to a
-                // deferred local (`var X = <lit>;`, for-init form included; later
-                // stores are extraction-aware, hence the `consumed` gate) and a
-                // literal switch selector, forced to match the typed case labels.
-                // Both force every literal kind, and only a direct `Literal` (an
-                // unnamed `Constant` takes the extraction-aware path), so this
-                // must not use `literal_lit`.
-                fn walk_typed_form_lits<F: FnMut(naga::Handle<naga::Expression>)>(
-                    block: &naga::Block,
-                    expressions: &naga::Arena<naga::Expression>,
-                    deferrable: &[bool],
-                    consumed: &mut [bool],
-                    visit: &mut F,
-                ) {
-                    crate::ir::visit::for_each_statement(block, &mut |stmt| match stmt {
-                        naga::Statement::Store { pointer, value } => {
-                            if let naga::Expression::LocalVariable(lh) = expressions[*pointer]
-                                && deferrable[lh.index()]
-                                && !consumed[lh.index()]
+                // A local's literal initializer is an open site.
+                for (_, local) in func.local_variables.iter() {
+                    if let Some(init) = local.init
+                        && let Some(lit) = literal_lit(init)
+                        && !LiteralSite::Open.takes_name(lit, precision)
+                    {
+                        adjust[init.index()] += 1;
+                    }
+                }
+
+                // Statement positions in emission order: a deferred local's first store declares
+                // it (`var X = <lit>;`, for-init included; later stores are extraction-aware).
+                let mut consumed = vec![false; func.local_variables.len()];
+                crate::ir::visit::for_each_statement(&func.body, &mut |stmt| {
+                    let first_store = match *stmt {
+                        naga::Statement::Store { pointer, .. } => match func.expressions[pointer] {
+                            naga::Expression::LocalVariable(lh)
+                                if deferrable[lh.index()] && !consumed[lh.index()] =>
                             {
                                 consumed[lh.index()] = true;
-                                visit(*value);
+                                true
                             }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    for_each_stmt_literal_slot(stmt, &mut |slot, child| {
+                        if let Some(lit) = literal_lit(child)
+                            && !stmt_site(&view, stmt, slot, first_store).takes_name(lit, precision)
+                        {
+                            adjust[child.index()] += 1;
                         }
-                        naga::Statement::Switch { selector, .. } => visit(*selector),
-                        _ => {}
                     });
-                }
-                let mut deferred_consumed = vec![false; func.local_variables.len()];
-                walk_typed_form_lits(
-                    &func.body,
-                    &func.expressions,
-                    deferrable,
-                    &mut deferred_consumed,
-                    &mut |h| {
-                        if matches!(func.expressions[h], naga::Expression::Literal(_)) {
-                            adjust[h.index()] += 1;
-                        }
-                    },
-                );
+                });
 
                 for (h, _expr) in func.expressions.iter() {
                     let refs = ref_counts[h.index()];
@@ -358,31 +200,18 @@ impl<'a> Generator<'a> {
                         continue;
                     }
                     let Some(lit) = literal_lit(h) else { continue };
-                    // `adjust[h]` counts a strict subset of the bumps behind
-                    // `refs`; saturate anyway.
+                    // `adjust[h]` counts a subset of the bumps behind `refs`; saturate anyway.
                     let emissions = refs.saturating_sub(adjust[h.index()]);
                     if emissions == 0 {
                         continue;
                     }
-                    // Key abstract literals by their concrete form, the key the
-                    // emitter looks up; a bare-form key would never match and the
-                    // `const` would sit unreferenced.  A `Text` concretization
-                    // (`f16(...)`, `i32(<huge>)`) bypasses `extracted_literals`.
-                    let key_lit = match concretize_abstract_literal_via_inner(
-                        lit,
-                        func_info[h].ty.inner_with(&module.types),
-                    ) {
-                        Some(ConcretizedAbstract::Lit(c)) => c,
-                        Some(ConcretizedAbstract::Text(_)) => continue,
-                        None => lit,
-                    };
-                    // Rendered once per value: a module spells its few
-                    // literals many times over, and a float's shortest
-                    // spelling is three candidates and a parse back.
+                    // Rendered once per value: a module repeats its few literals, and a float's
+                    // shortest spelling is three candidates and a parse back.
                     let emitted = rendered
-                        .entry(lit_key(key_lit))
-                        .or_insert_with(|| literal_extract_key(key_lit, precision));
-                    let bare = bare_handle[h.index()];
+                        .entry(lit_key(lit))
+                        .or_insert_with(|| literal_extract_key(lit, precision));
+                    // A converting site spells an integer-shaped half or wide literal bare too.
+                    let bare = bare_handle[h.index()] || LiteralSite::Default.bare(lit, precision);
                     let emissions = emissions as usize;
                     if let Some(entry) = literal_counts.get_mut(emitted) {
                         entry.0 += emissions;
@@ -393,9 +222,8 @@ impl<'a> Generator<'a> {
                 }
             };
 
-        // `all_functions` is also the order `compute_expression_ref_counts`
-        // filled `ref_count_cache` in; `ModuleInfo` has no iterator spanning
-        // both arenas, so the two are zipped rather than indexed apart.
+        // `ref_count_cache` is in `all_functions` order; `ModuleInfo` has no iterator spanning
+        // both arenas, so the infos are chained to zip alongside.
         let (module, info) = (self.module, self.info);
         debug_assert_eq!(
             self.ref_count_cache.len(),
@@ -426,8 +254,7 @@ impl<'a> Generator<'a> {
         literal_counts
     }
 
-    /// Bind module-wide repeated literals to shared `const`s where the
-    /// emission count beats the break-even threshold.
+    /// Bind each literal whose spellings pay for a shared `const` to one.
     pub(super) fn scan_and_extract_literals(&mut self) {
         if self.analyses.literal_counts.is_none() {
             self.analyses.literal_counts = Some(self.literal_census());
@@ -438,27 +265,18 @@ impl<'a> Generator<'a> {
             .as_ref()
             .expect("counted above");
 
-        // Names the extracted `const` must avoid: every module-scope name
-        // (the preserve list among them: a pruned preamble binding is in no
-        // arena yet stands in the consumer's spliced document) and, since
-        // function-scope names shadow them, every argument and local.
-        let mut forbidden: crate::name_gen::NameScope =
-            self.emitted_module_names().map(str::to_owned).collect();
-        forbidden.extend(
-            crate::ir::visit::all_functions(self.module)
-                .flat_map(crate::name_gen::function_local_names)
-                .map(str::to_owned),
-        );
+        // Every module-scope name and, since they shadow one, every argument and local.
+        let mut forbidden = crate::name_gen::NameScope::default();
+        let mut forbid = |name: &str| forbidden.insert(name.to_owned());
+        self.emitted_module_names(&mut forbid);
+        for function in crate::ir::visit::all_functions(self.module) {
+            crate::name_gen::for_each_local_name(function, &mut forbid);
+        }
 
-        // Estimated savings: the `count` uses as they render today against
-        // the `const` (`decl_cost`: the declaration text under a name, the
-        // name at every use; a one-letter name for this filter).  A
-        // needs-typed literal (F16/F64/I64/U64, the only kinds whose
-        // `decl_text` carries a suffix `expr_text` lacks) emits the typed
-        // form at every standalone use and is priced there, unless it also
-        // appears bare (`has_bare`), where the shorter `expr_text` keeps the
-        // estimate conservative; for every other kind the two texts are
-        // equal.
+        // The `count` uses as they render today against the `const` under a one-letter name. A
+        // literal whose `decl_text` carries a suffix `expr_text` lacks (f16, f64, i64, u64) spells
+        // the typed form at every standalone use and is priced there, unless it also renders bare
+        // (`has_bare`), where the shorter `expr_text` keeps the estimate conservative.
         let beautify = self.options.beautify;
         let mut candidates: Vec<(isize, LiteralExtractKey, usize, bool)> = literal_counts
             .iter()
@@ -479,8 +297,7 @@ impl<'a> Generator<'a> {
                 }
             })
             .collect();
-        // Ties break on the full key for a total order independent of map
-        // iteration order.
+        // Ties break on the full key: a total order, whatever the map's iteration order.
         candidates.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| a.1.expr_text.cmp(&b.1.expr_text))

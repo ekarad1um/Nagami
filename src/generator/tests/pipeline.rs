@@ -1,7 +1,3 @@
-//! End-to-end IR-pass integration: each case runs the full pipeline through
-//! [`super::helpers::compact_with_passes`] and pins emitted-text properties
-//! that regress when a pass's invariants drift from the emitter.
-
 use super::helpers::*;
 
 // MARK: IR pass integration tests
@@ -132,8 +128,8 @@ fn dead_branch_strips_code_after_both_branches_terminate() {
 
 #[test]
 fn or_chain_redundant_true_stores_eliminated() {
-    // `a || b || c` lowers to two ifs with separate locals; once coalescing
-    // merges them the `else { d = true; }` arms are redundant.
+    // Once coalescing gives both joins one local, the second `else { d = true; }` stores what `d`
+    // already holds.
     let src = r#"
         fn or3(a: bool, b: bool, c: bool) -> bool {
             return a || b || c;
@@ -144,7 +140,6 @@ fn or_chain_redundant_true_stores_eliminated() {
     "#;
     let out = compact_with_passes(src, Profile::Aggressive);
     println!("or_chain: {out}");
-    // At most the first if's else survives.
     let true_stores = out.matches("=true").count() + out.matches("= true").count();
     assert!(
         true_stores <= 1,
@@ -189,8 +184,7 @@ fn matrix_cast_emits_and_validates() {
     assert_valid_wgsl(&out);
 }
 
-/// An `f16` constant under a builtin folds in the pass, not only at naga's
-/// re-parse of the output, so a second run has nothing left to shrink.
+/// Folded in the pass, not only at naga's re-parse, so a second run has nothing left to shrink.
 #[test]
 fn an_f16_constant_under_a_builtin_folds_in_one_pass() {
     let src = r#"
@@ -205,7 +199,7 @@ fn an_f16_constant_under_a_builtin_folds_in_one_pass() {
         }
     "#;
     let out = compact_with_passes(src, Profile::Max);
-    assert!(out.contains("= 1h + length(vec3h());"), "{out}");
+    assert!(out.contains("= 1 + length(vec3h());"), "{out}");
     assert_valid_wgsl(&out);
 }
 
@@ -303,10 +297,6 @@ fn workgroup_uniform_load_can_appear_in_for_header() {
 
 #[test]
 fn workgroup_uniform_load_reused_in_condition_not_duplicated() {
-    // For-reconstruction re-emits a guard preload's `workgroupUniformLoad(&p)`
-    // at every occurrence; a result reused in the condition would run the
-    // barrier twice per iteration, which re-validation cannot catch, so
-    // emission must fall back to a plain `loop` with one `let`.
     let src = r#"
         var<workgroup> a: u32;
         @group(0) @binding(0) var<storage, read_write> outv: array<u32, 64>;
@@ -331,9 +321,6 @@ fn workgroup_uniform_load_reused_in_condition_not_duplicated() {
     assert_valid_wgsl(&out);
 }
 
-/// A preload is materialised only where its result is emitted, so a barrier
-/// kept purely for its side effect would vanish from a for-header; the
-/// preload-safety predicate requires exactly one emission.
 #[test]
 fn workgroup_uniform_load_dead_preload_barrier_not_dropped() {
     let src = r#"
@@ -362,8 +349,6 @@ fn workgroup_uniform_load_dead_preload_barrier_not_dropped() {
     assert_valid_wgsl(&out);
 }
 
-/// With no core update statement a continuing preload has no for-update
-/// clause to land in, so conversion must be refused.
 #[test]
 fn workgroup_uniform_load_dead_continuing_preload_not_dropped() {
     let src = r#"
@@ -392,9 +377,6 @@ fn workgroup_uniform_load_dead_continuing_preload_not_dropped() {
 
 #[test]
 fn for_loop_preload_used_via_expression_in_tail_not_dropped() {
-    // The tail-use oracle must recurse into expression children; a flat
-    // operand check would drop the preload's `let` and emit an undeclared
-    // `_e<n>`.
     let src = r#"
         var<workgroup> wg: u32;
         @group(0) @binding(0) var<storage, read_write> outv: array<u32, 64>;
@@ -415,8 +397,6 @@ fn for_loop_preload_used_via_expression_in_tail_not_dropped() {
 
 #[test]
 fn for_loop_preload_used_as_atomic_compare_in_tail_not_dropped() {
-    // The `compare` operand of `atomicCompareExchangeWeak` is a
-    // statement-operand position the tail-use oracle must cover.
     let src = r#"
         var<workgroup> wg: u32;
         @group(0) @binding(0) var<storage, read_write> a: atomic<u32>;
@@ -439,8 +419,6 @@ fn for_loop_preload_used_as_atomic_compare_in_tail_not_dropped() {
 
 #[test]
 fn for_loop_counter_declared_when_preload_used_after_guard() {
-    // `try_emit_for_loop` bails to a plain loop here, so the counter analysis
-    // must read the same `emittable_for_loop_shape`.
     let src = r#"
         var<workgroup> wg_limit: u32;
         @group(0) @binding(0) var<storage, read_write> sink: array<u32, 64>;
@@ -461,8 +439,6 @@ fn for_loop_counter_declared_when_preload_used_after_guard() {
 
 #[test]
 fn workgroup_uniform_load_reused_in_update_not_duplicated() {
-    // An update preload reused within its statement (`outv[w] = w`) would
-    // materialise the barrier twice.
     let src = r#"
         var<workgroup> b: u32;
         @group(0) @binding(0) var<storage, read_write> outv: array<u32, 64>;
@@ -488,10 +464,7 @@ fn workgroup_uniform_load_reused_in_update_not_duplicated() {
     assert_valid_wgsl(&out);
 }
 
-/// A counter both absorbed into the for-init and still flagged deferred is
-/// re-declared by its in-body update; the body `var b` shadows the for-init
-/// counter (valid WGSL) and freezes it, an infinite loop re-validation cannot
-/// catch.
+/// A counter absorbed into the for-init yet still deferred would re-declare itself in the body.
 #[test]
 fn nested_loop_counter_not_redeclared_in_for_body() {
     let src = r#"
@@ -533,9 +506,8 @@ fn nested_loop_counter_not_redeclared_in_for_body() {
 
 // MARK: Mutated-load binding
 
-/// After passes the IR is `let _a = A[0]; let _b = A[1]; A[0] = _b; A[1] = _a;`;
-/// `_a` is read after `A[0]` was overwritten, so inlining it yields
-/// `A[1] = A[0]`.
+/// The passes leave `let a = A[0]; let b = A[1]; A[0] = b; A[1] = a;`: inlined, `a` reads the
+/// new `A[0]`.
 #[test]
 fn global_swap_load_not_inlined_across_store() {
     let src = r#"
@@ -558,9 +530,6 @@ fn global_swap_load_not_inlined_across_store() {
     assert_valid_wgsl(&out);
 }
 
-/// The for-update clause is emitted into the header, before the body binding,
-/// so a continuing update reading a body snapshot of a body-mutated place
-/// would inline the post-write place; conversion must bail to a plain `loop`.
 #[test]
 fn for_loop_update_must_not_inline_mutated_load() {
     let src = r#"
@@ -589,8 +558,6 @@ fn for_loop_update_must_not_inline_mutated_load() {
     assert_valid_wgsl(&out);
 }
 
-/// The back-edge lets a later iteration's write reach the post-loop use, so
-/// the pre-loop snapshot must bind.
 #[test]
 fn load_before_loop_used_after_must_bind() {
     let src = r#"
@@ -617,7 +584,6 @@ fn load_before_loop_used_after_must_bind() {
     assert_valid_wgsl(&out);
 }
 
-/// The must-bind bail must not block ordinary counted loops.
 #[test]
 fn counted_loop_still_reconstructs_for() {
     let src = r#"
@@ -634,9 +600,6 @@ fn counted_loop_still_reconstructs_for() {
     assert_valid_wgsl(&out);
 }
 
-/// The preload pointer is relocated into the for-update slot ahead of the
-/// body binding, so `&W[snap]` would inline `snap` as its post-write place;
-/// conversion must bail.
 #[test]
 fn for_loop_update_preload_pointer_must_not_inline_mutated_load() {
     let src = r#"
@@ -669,10 +632,6 @@ fn for_loop_update_preload_pointer_must_not_inline_mutated_load() {
     assert_valid_wgsl(&out);
 }
 
-/// A guard preload relocated into the for-condition runs the barrier at
-/// iteration top, so a must-bind load defined before it (`A[0]`, read by guard
-/// and body) would be re-read post-barrier with a different cross-invocation
-/// value; conversion must bail.
 #[test]
 fn for_loop_guard_preload_must_not_read_must_bind_load_post_barrier() {
     let src = r#"
@@ -708,8 +667,6 @@ fn for_loop_guard_preload_must_not_read_must_bind_load_post_barrier() {
     assert_valid_wgsl(&out);
 }
 
-/// `A[0]` is read only by the body tail, so the bail must key on loads defined
-/// in the pre-guard region, not on the condition's operand cone.
 #[test]
 fn for_loop_guard_preload_body_only_must_bind_load_snapshotted_before_barrier() {
     let src = r#"
@@ -747,8 +704,6 @@ fn for_loop_guard_preload_body_only_must_bind_load_snapshotted_before_barrier() 
 
 // MARK: Call-result inlining (reads_locals)
 
-/// Exercises the `reads_locals` path of `find_inlineable_calls`; counting a
-/// by-value read as a pointer-to-local leaves the call `let`-bound.
 #[test]
 fn by_value_local_arg_call_inlined_when_no_intervening_write() {
     let src = r#"
@@ -770,9 +725,8 @@ fn by_value_local_arg_call_inlined_when_no_intervening_write() {
     assert_valid_wgsl(&out);
 }
 
-/// Inlining past the store would re-read the post-store element.  The array
-/// element and runtime store value keep the store live and block the SSA
-/// splitting that would make a scalar case safe to inline.
+/// An array element and a runtime stored value keep the store live; a scalar local would be split
+/// by the passes, making the inline safe.
 #[test]
 fn by_value_local_arg_call_bound_across_write_to_read_local() {
     let src = r#"
@@ -857,9 +811,6 @@ fn not_notequal_folds_to_equal_operator() {
 
 #[test]
 fn negated_equality_folds_under_outer_comparison() {
-    // The folded `a != b` becomes an operand of an outer comparison, which WGSL
-    // forbids bare; an emit-time fold could not parenthesise it, having lost
-    // the comparison shape.
     let out = compact_with_passes(
         r#"
         @group(0) @binding(0) var<storage, read_write> buf: array<i32>;
@@ -936,8 +887,6 @@ fn short_circuit_guard_chain_fully_collapses_and_is_idempotent() {
 
 #[test]
 fn short_circuit_value_position_left_lowered_and_idempotent() {
-    // Folding a value-position `&&` that feeds an expression would create an
-    // `&&` store the forwarder cannot collapse, so it stays lowered.
     let src = r#"
         @group(0) @binding(0) var<storage, read_write> buf: array<i32>;
         @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) g: vec3u) {
@@ -961,8 +910,6 @@ fn short_circuit_value_position_left_lowered_and_idempotent() {
 
 #[test]
 fn forward_copy_chain_preserves_value_not_zero_init() {
-    // Redirects must resolve transitively; otherwise the intermediate load is
-    // orphaned and reads the removed local's zero-init.
     let out = compact_with_passes(
         r#"
         @group(0) @binding(0) var<storage, read_write> g: array<i32>;
@@ -983,9 +930,7 @@ fn forward_copy_chain_preserves_value_not_zero_init() {
 
 #[test]
 fn short_circuit_value_used_in_if_keeps_body_reachable() {
-    // `var ok = a && b; if ok {..}` lowers to an inner `&&` temp plus the `ok`
-    // copy; forwarding both must not leave a never-assigned `var ok: bool`
-    // that reads false.
+    // naga lowers `var ok = a && b` to an `&&` temp plus the `ok` copy of it.
     let out = compact_with_passes(
         r#"
         @group(0) @binding(0) var<storage, read_write> g: i32;
@@ -1008,8 +953,6 @@ fn short_circuit_value_used_in_if_keeps_body_reachable() {
 
 #[test]
 fn mixed_and_or_logical_is_parenthesized() {
-    // WGSL gives `&&`/`||` no relative precedence; naga accepts the bare form,
-    // so check the text.
     let out = compact_with_passes(
         r#"
         @group(0) @binding(0) var<storage, read_write> g: f32;
@@ -1028,10 +971,7 @@ fn mixed_and_or_logical_is_parenthesized() {
 
 #[test]
 fn bitwise_operand_of_logical_is_parenthesized() {
-    // `&&`/`||` operands are `relational_expression`s, which cannot contain a
-    // bitwise expression; naga round-trips the bare form but Tint rejects
-    // "mixing '|' and '&&' requires parenthesis".  The `fn` operands are bool
-    // atoms, so `)&&` / `)||` can only come from the bitwise wrap.
+    // The operands are bool atoms, so `)&&` / `)||` can only come from the bitwise wrap.
     let out = compact_with_passes(
         r#"
         @group(0) @binding(0) var<storage, read_write> g: i32;
@@ -1044,7 +984,6 @@ fn bitwise_operand_of_logical_is_parenthesized() {
         "#,
         Profile::Max,
     );
-    // Whitespace-normalised so beautify mode does not matter.
     let compact: String = out.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         compact.contains(")&&"),
@@ -1058,10 +997,8 @@ fn bitwise_operand_of_logical_is_parenthesized() {
 
 #[test]
 fn loop_invariant_not_forwarded_into_nested_loop_guard() {
-    // `forward_single_store_locals` must only forward within one block:
-    // folding the outer-block invariant into the inner guard (`1 < 10` ->
-    // `true`) lets dead-branch strip the loop's only exit, leaving a bare
-    // `loop {}` Tint rejects ("loop does not exit").
+    // Forwarded into the inner guard, the outer invariant would fold `1 < 10` to `true`, and
+    // dead-branch would strip the loop's only exit.
     let out = compact_with_passes(
         r#"
         @fragment fn main() -> @location(0) vec4f {
@@ -1094,10 +1031,7 @@ fn loop_invariant_not_forwarded_into_nested_loop_guard() {
 
 #[test]
 fn read_before_write_local_not_forwarded() {
-    // A forward must key on the load's materialisation (`Emit`), not a later
-    // consumer: `Load(t)` is emitted before the store, so `snap` holds the
-    // zero-init.  The stored literal is dead; reaching the output means `snap`
-    // was forwarded.
+    // The stored `12345` is dead: in the output it means `snap` was forwarded.
     let out = compact_with_passes(
         r#"
         @group(0) @binding(0) var<storage, read_write> out: u32;

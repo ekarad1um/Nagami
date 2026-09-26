@@ -1,7 +1,3 @@
-//! Round-trip coverage: emitted WGSL must parse and validate across pointer
-//! operations, atomics, barriers, struct layouts, matrices, textures, ray
-//! tracing, and beautify mode.
-
 use super::helpers::*;
 
 // MARK: Round-trip validation
@@ -287,8 +283,6 @@ fn workgroup_uniform_load_roundtrip() {
 
 #[test]
 fn subgroup_barrier_does_not_inject_enable_subgroups() {
-    // Injecting `enable subgroups;` grows tiny shaders and trips naga's
-    // subgroup-directive limitation in text paths (hence parse-only below).
     let src = r#"
         @compute @workgroup_size(1)
         fn main() {
@@ -615,8 +609,6 @@ fn atomic_store_roundtrip() {
 
 #[test]
 fn atomic_store_in_for_update_lowers_to_atomic_store_builtin() {
-    // The inline for-update Store path must lower to `atomicStore`; a plain
-    // `counter = i` is a type error naga accepts (no fallback) but tint rejects.
     let src = r#"
         @group(0) @binding(0)
         var<storage, read_write> counter: atomic<u32>;
@@ -643,9 +635,6 @@ fn atomic_store_in_for_update_lowers_to_atomic_store_builtin() {
 
 #[test]
 fn atomic_load_emits_atomic_load_builtin() {
-    // naga lowers `atomicLoad(&a)` and a bare read to the same `Load`, so it
-    // accepts either (no fallback), but a bare atomic read is a spec violation
-    // tint/Dawn reject.
     let src = r#"
         @group(0) @binding(0)
         var<storage, read_write> a: atomic<i32>;
@@ -667,8 +656,6 @@ fn atomic_load_emits_atomic_load_builtin() {
 
 #[test]
 fn atomic_load_in_for_condition_emits_atomic_load_builtin() {
-    // A `Load` inlined into a reconstructed for-condition must still render as
-    // `atomicLoad(&p)`; bare `i < a` is naga-accepted but spec-invalid.
     let src = r#"
         @group(0) @binding(0)
         var<storage, read_write> a: atomic<i32>;
@@ -734,9 +721,6 @@ fn ray_hit_stages_emit_incoming_payload_attr() {
 
 #[test]
 fn ray_tracing_pipeline_predeclared_raydesc_not_emitted_as_struct() {
-    // `RayDesc` is predeclared by wgpu_ray_tracing_pipeline; a `struct RayDesc`
-    // declaration shadows it and naga then rejects the constructor (its handles
-    // differ from the canonical special type).
     let src = r#"
         enable wgpu_ray_tracing_pipeline;
 
@@ -767,8 +751,6 @@ fn ray_tracing_pipeline_predeclared_raydesc_not_emitted_as_struct() {
 
 #[test]
 fn modf_result_members_not_mangled() {
-    // `.fract`/`.whole` are canonical members of the predeclared modf result
-    // struct; renaming them breaks the accessor.
     let src = r#"
         @group(0) @binding(0) var<storage, read_write> val: f32;
 
@@ -789,7 +771,6 @@ fn modf_result_members_not_mangled() {
 
 #[test]
 fn frexp_result_members_not_mangled() {
-    // `.fract`/`.exp` are canonical members of the predeclared frexp result.
     let src = r#"
         @group(0) @binding(0) var<storage, read_write> val: f32;
         @group(0) @binding(1) var<storage, read_write> exp_out: i32;

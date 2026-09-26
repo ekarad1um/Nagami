@@ -1,15 +1,10 @@
-//! Dead-local elimination, the second half of the driver's normalization
-//! (`super::normalize`).  naga's compactor roots every `LocalVariable`
-//! (user declarations), so a local whose reads and writes were all
-//! optimised away would survive DCE forever, pinning its type (transitively
-//! struct declarations and `enable` directives) and vetoing inlining, which
-//! refuses bodies with locals.  Only removing the arena entry, not skipping
-//! the declaration at emit time, unblocks those decisions.
+//! Dead-local elimination, the second half of the driver's normalization (`super::normalize`).
+//! naga's compactor keeps every `LocalVariable`, so a local whose reads and writes were optimised
+//! away would pin its type (transitively struct declarations and `enable` directives) and veto
+//! inlining, which refuses bodies with locals; only removing the arena entry unblocks those.
 //!
-//! Runs after compaction, whose culling of statement-unreachable
-//! expressions makes "no `LocalVariable(h)` expression in the arena" mean
-//! "dead local" without statement walking; an initialiser the removal
-//! orphans is valid floating IR that the next compaction round culls.
+//! After compaction culls statement-unreachable expressions, "no `LocalVariable(h)` expression"
+//! means "dead local"; an initialiser the removal orphans is valid floating IR.
 
 use crate::handle_set::HandleSet;
 use crate::ir::visit::for_each_function_mut;
@@ -24,7 +19,6 @@ pub(crate) fn remove_dead_locals(module: &mut naga::Module) -> bool {
     changed
 }
 
-/// Remove locals no expression references and remap survivors' handles.
 fn remove_dead_locals_in(func: &mut naga::Function) -> bool {
     if func.local_variables.is_empty() {
         return false;
@@ -54,8 +48,6 @@ fn remove_dead_locals_in(func: &mut naga::Function) -> bool {
     }
     func.local_variables = rebuilt;
 
-    // Total over surviving references: every `LocalVariable` target was
-    // just re-appended.
     for (_, expr) in func.expressions.iter_mut() {
         if let naga::Expression::LocalVariable(h) = expr {
             *h = remap[h.index()].expect("referenced local survives the rebuild");

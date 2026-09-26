@@ -1,38 +1,31 @@
-//! Original-to-final identifier map for hosts that address shaders by
-//! source names (bindings, struct members, entry points, overrides) and
-//! would otherwise have to forfeit mangling.  Renames happen in two
-//! places - the rename pass mutates module-scope names in the IR across
-//! sweeps, the generator names struct types / members at emission without
-//! touching the IR - so [`NameLog`] accumulates the former, `Emission`
-//! reports the latter, and [`crate::run`] assembles the [`NameMap`].
-//! Keys are ORIGINAL names, values final; every surviving module-scope
-//! declaration has an entry (identity included), so an absent key means
-//! eliminated, never unchanged.
+//! The original -> final identifier map, for hosts that address a shader by its source names and
+//! still want it mangled.  The rename pass renames module-scope declarations in the IR across
+//! sweeps ([`NameLog`]), the generator names struct types and members at emission, and
+//! [`crate::run`] joins both into the [`NameMap`].
 
 use naga::proc::NameKey;
 use std::collections::{BTreeMap, HashMap};
 
-/// Module-scope renames composed across sweeps (`a -> b` then `b -> c`
-/// yields `a -> c`).  Module scope is one namespace, so a current name
-/// identifies one declaration across all four renameable arenas.
+/// Module-scope renames composed across sweeps (`a -> b` then `b -> c` yields `a -> c`), keyed by
+/// current name: module scope is one namespace.
 #[derive(Debug, Default, Clone)]
 pub struct NameLog {
-    current_to_original: HashMap<String, String>,
+    /// `None` for a declaration a pass minted, which gets no map entry.
+    current_to_original: HashMap<String, Option<String>>,
 }
 
 impl NameLog {
-    /// One sweep's renames, applied simultaneously: an old name may equal
-    /// ANOTHER pair's new name (`x -> a` while `a -> b`), so originals
-    /// resolve against the pre-batch state before any insert.
+    /// One sweep's renames, applied simultaneously: an old name may equal another pair's new name
+    /// (`x -> a` while `a -> b`), so originals resolve against the pre-batch state.
     pub fn record_batch(&mut self, renames: &[(String, String)]) {
         let renames: Vec<&(String, String)> =
             renames.iter().filter(|(old, new)| old != new).collect();
-        let originals: Vec<String> = renames
+        let originals: Vec<Option<String>> = renames
             .iter()
             .map(|(old, _)| {
                 self.current_to_original
                     .remove(old)
-                    .unwrap_or_else(|| old.clone())
+                    .unwrap_or_else(|| Some(old.clone()))
             })
             .collect();
         for ((_, new), original) in renames.iter().zip(originals) {
@@ -40,9 +33,27 @@ impl NameLog {
         }
     }
 
+    /// Record a declaration a pass named `name`, which has no original.
+    pub fn mint(&mut self, name: &str) {
+        self.current_to_original.insert(name.to_owned(), None);
+    }
+
+    /// Whether the declaration now named `current` was made by a pass.
+    pub fn is_synthetic(&self, current: &str) -> bool {
+        matches!(self.current_to_original.get(current), Some(None))
+    }
+
+    /// Whether `name` was the original of a renamed declaration: a pass
+    /// minting it would give the map two declarations of one key.
+    pub fn is_original(&self, name: &str) -> bool {
+        self.current_to_original
+            .values()
+            .any(|o| o.as_deref() == Some(name))
+    }
+
     /// `None`: never renamed, or synthetic.
     pub fn original_of(&self, current: &str) -> Option<&str> {
-        self.current_to_original.get(current).map(String::as_str)
+        self.current_to_original.get(current)?.as_deref()
     }
 }
 
@@ -55,9 +66,9 @@ pub struct StructRename {
     pub members: BTreeMap<String, String>,
 }
 
-/// Original-to-final map for every surviving module-scope symbol; `None`
-/// when the shipped text carries no rename (a bailout, the verbatim guard).
-/// The naga-emitter fallback gets one spelled as that emitter prints.
+/// Original -> final names of every surviving module-scope declaration the input names, identity
+/// included, so an absent key means eliminated (a constant nagami hoists has no entry).  Under the
+/// naga-emitter fallback the values are as naga's writer spells them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NameMap {
     /// Entry-point names, always identity (pipeline-bound, never renamed).
@@ -77,11 +88,8 @@ pub struct NameMap {
 }
 
 impl NameMap {
-    /// From the FINAL module: names resolved back through `log` and printed
-    /// by `spell` (identity for the generator, naga's namer for its fallback);
-    /// `live_const_names` drops constants whose every use folded away and
-    /// left no declaration (`None`: all declared).  Preamble-owned symbols
-    /// appear as identity.
+    /// From the final module: keys resolved back through `log`, values printed by `spell`; a
+    /// constant outside `live_const_names` (`None`: all live) left no declaration and no entry.
     pub(crate) fn assemble(
         module: &naga::Module,
         log: &NameLog,
@@ -94,7 +102,9 @@ impl NameMap {
             ..Default::default()
         };
         let insert = |bucket: &mut BTreeMap<String, String>, ir: &Option<String>, key: NameKey| {
-            if let Some(ir) = ir {
+            if let Some(ir) = ir
+                && !log.is_synthetic(ir)
+            {
                 let original = log.original_of(ir).unwrap_or(ir);
                 bucket.insert(original.to_owned(), spell(ir, key));
             }
@@ -124,9 +134,8 @@ impl NameMap {
         map
     }
 
-    /// The map for naga's emitter output: [`NameMap::assemble`] printed as
-    /// [`naga_spelling`] spells it, structs and members included (that
-    /// emitter keeps the IR's struct names and declares every constant).
+    /// The map for naga's emitter output, spelled by [`naga_spelling`]: that emitter keeps the
+    /// IR's struct names and declares every constant.
     pub(crate) fn assemble_naga_spelled(module: &naga::Module, log: &NameLog) -> Self {
         let names = naga_spelling(module);
         let spelled =
@@ -136,8 +145,8 @@ impl NameMap {
             if let (Some(name), naga::TypeInner::Struct { members, .. }) =
                 (ty.name.as_deref(), &ty.inner)
             {
-                // Inserts, not `collect`: a `BTreeMap` built from an iterator
-                // sorts first, a code path nothing else instantiates.
+                // Inserts, not `collect`: a collected `BTreeMap` sorts first, a code path nothing
+                // else instantiates.
                 let mut member_map = BTreeMap::new();
                 for (i, m) in members.iter().enumerate() {
                     if let Some(n) = m.name.as_deref() {
@@ -158,9 +167,9 @@ impl NameMap {
     }
 }
 
-/// The names naga's WGSL back-end prints, keyed like the IR: its `Namer`
-/// suffixes reserved words and trailing digits (`fs1` -> `fs1_`) and numbers
-/// repeats.  The seeding must mirror `naga::back::wgsl::Writer`'s exactly.
+/// The names naga's WGSL writer prints, keyed like the IR: its `Namer` suffixes reserved words and
+/// trailing digits (`fs1` -> `fs1_`) and numbers repeats.  Seeded exactly as
+/// `naga::back::wgsl::Writer` seeds it.
 fn naga_spelling(module: &naga::Module) -> naga::FastHashMap<NameKey, String> {
     let mut names = naga::FastHashMap::default();
     naga::proc::Namer::default().reset(
@@ -174,13 +183,9 @@ fn naga_spelling(module: &naga::Module) -> naga::FastHashMap<NameKey, String> {
     names
 }
 
-/// The first host-addressed name (entry point, named override, preserved
-/// global / function / constant / struct / member - a member also through
-/// `preserve_members`, the interface structs' own under
-/// `--preserve-interface`) naga's emitter would print differently from the
-/// IR, as `(ir, printed)`: such a fallback breaks the host's contract and
-/// never ships.  Under an identity log the spelled map's keys are the IR
-/// names (nagami never renames these kinds).
+/// The first host-addressed name naga's writer would respell, as `(ir, printed)`: an entry point,
+/// an override, or a preserved global, function, constant, struct or member (`preserve_members`
+/// too).  Such a fallback breaks the host's contract.  An identity log keys the map by IR name.
 pub(crate) fn naga_respelled_interface_name(
     module: &naga::Module,
     preserve: &[String],
@@ -227,8 +232,6 @@ mod tests {
 
     #[test]
     fn same_batch_swap_does_not_cross_link() {
-        // `x -> a` while the declaration currently named `a` moves to `b`:
-        // sequential composition would thread x through a's chain.
         let mut log = NameLog::default();
         log.record_batch(&[("orig".into(), "a".into())]);
         log.record_batch(&[("a".into(), "b".into()), ("x".into(), "a".into())]);
@@ -236,8 +239,19 @@ mod tests {
         assert_eq!(log.original_of("a"), Some("x"));
     }
 
-    /// The fallback's map says what naga's namer printed (`A1` -> `A1_`), and
-    /// a respelled host-visible name blocks the fallback.
+    #[test]
+    fn a_minted_name_stays_synthetic_through_renames() {
+        let mut log = NameLog::default();
+        log.record_batch(&[("_hoist1".into(), "B".into())]);
+        log.mint("_hoist2");
+        log.record_batch(&[("_hoist2".into(), "b".into())]);
+        assert!(log.is_synthetic("b") && !log.is_synthetic("B"));
+        assert_eq!(log.original_of("b"), None);
+        assert_eq!(log.original_of("B"), Some("_hoist1"));
+        assert!(log.is_original("_hoist1") && !log.is_original("_hoist2"));
+    }
+
+    /// A respelled host-visible name also blocks the fallback.
     #[test]
     fn naga_spelled_map_reads_the_emitter_suffixes() {
         let module = naga::front::wgsl::parse_str(

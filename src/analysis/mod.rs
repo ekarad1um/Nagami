@@ -1,7 +1,5 @@
-//! Whole-arena facts the passes and the generator share: one classification
-//! of every expression variant ([`expr_class`]) so the effect, const-ness and
-//! emission questions are asked of one table, and one of every statement's
-//! memory effects with the summary a call exposes ([`effects`]).
+//! Whole-arena facts the passes and the generator share: one classification of every
+//! expression variant (`expr_class`), and every statement's memory effects (`effects`).
 
 pub(crate) mod effects;
 pub(crate) mod expr_class;

@@ -1,10 +1,5 @@
-//! Structurally equal values (`module_emit::twins`): a later spelling of a
-//! value in scope renders as the first's `let` name, the two priced as one.
-
 use super::helpers::*;
 
-/// The front-end gives each spelling its own tree; the binder prices the
-/// value by both and the second spelling takes the name.
 #[test]
 fn a_value_spelled_twice_binds_once() {
     let out = compact(
@@ -17,8 +12,6 @@ fn a_value_spelled_twice_binds_once() {
     );
 }
 
-/// Two spellings of a short value stay inline: the `let` is priced on the
-/// uses of both (2 * 5 < 5 + 1 + 6 + 2), as one value's would be.
 #[test]
 fn two_spellings_of_a_short_value_stay_inline() {
     let out = compact(
@@ -28,8 +21,6 @@ fn two_spellings_of_a_short_value_stay_inline() {
     assert!(out.contains("return (x*y+1)*(x*y+1);"), "{out}");
 }
 
-/// A spelling in a nested block reads the name of a first spelling above
-/// it; one in a sibling block does not see it, and spells the value.
 #[test]
 fn a_twin_takes_the_name_only_where_the_first_is_in_scope() {
     let nested = compact(
@@ -51,8 +42,6 @@ fn a_twin_takes_the_name_only_where_the_first_is_in_scope() {
     assert_valid_wgsl(&sibling);
 }
 
-/// A loop's `continuing` starts afresh: the `for` header renders it ahead
-/// of the body's `let`s, so a twin there of a body value spells itself.
 #[test]
 fn a_twin_in_the_continuing_block_does_not_see_the_body() {
     let out = compact(
@@ -67,8 +56,6 @@ fn a_twin_in_the_continuing_block_does_not_see_the_body() {
     assert_valid_wgsl(&out);
 }
 
-/// A load is one value at its `Emit` (the emitter binds it ahead of the
-/// write), so a spelling over a fresh load of the place is no twin.
 #[test]
 fn a_spelling_over_a_later_load_is_not_a_twin() {
     let out = compact(
@@ -81,8 +68,6 @@ fn a_spelling_over_a_later_load_is_not_a_twin() {
     );
 }
 
-/// A splat's inline text is its consumer's: under a mixed arithmetic
-/// operator it is the bare scalar.  Three of them are no `let`.
 #[test]
 fn a_splat_under_a_mixed_operator_is_not_a_candidate() {
     let out = compact(
@@ -92,8 +77,6 @@ fn a_splat_under_a_mixed_operator_is_not_a_candidate() {
     assert!(out.contains("return vec2u((c%b+b)%b);"), "{out}");
 }
 
-/// Lanes read off twins of one vector fold as lanes of that vector: the
-/// four `m[0].x .. m[0].w` of a copied column are `m[0]`.
 #[test]
 fn lanes_read_off_twins_of_a_vector_fold_to_the_vector() {
     let out = compact(

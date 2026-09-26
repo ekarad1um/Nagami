@@ -1,41 +1,28 @@
-//! Const-expression hazards. WGSL evaluates every all-constant expression
-//! at shader creation, and tint rejects inf/NaN results, f16 overflow, and
-//! violated builtin argument rules (`extractBits` ranges, `clamp` bounds,
-//! `smoothstep` edges, `ldexp` exponents) that naga's validator lets
-//! through, so the self-check passes and Chrome fails. The input dodged the
-//! evaluation through a `let` (`let bits = 0x7f800000u;
-//! bitcast<f32>(bits)`), which naga's IR erases; `let`-binding the
-//! offending operand right before its consumer restores the runtime
-//! evaluation.
-//!
-//! An all-constant `Binary` / `Math` survivor of `const_fold` is
-//! re-evaluated here and binds only when the evaluation fails, so the
-//! fold's coverage gaps (f16, i64, vector and matrix shapes) cost nothing
-//! when the value is benign.
+//! Const-expression hazards: WGSL evaluates every all-constant expression at shader creation,
+//! and tint rejects what naga's validator lets through (inf/NaN results, f16 overflow, builtin
+//! argument rules: `extractBits` ranges, `clamp` bounds, `smoothstep` edges, `ldexp` exponents),
+//! so the self-check passes and Chrome fails. The input dodged the evaluation through a `let`
+//! (`let bits = 0x7f800000u; bitcast<f32>(bits)`), which naga's IR erases; binding the offending
+//! operand before its consumer (a `let`, or a `var` where naga's pipeline-time evaluation sees
+//! through a `let`) restores the runtime evaluation. An all-constant `Binary` / `Math` that
+//! `const_fold` left is re-evaluated here and binds only when the evaluation fails, so the fold's
+//! gaps (f16, i64, vector and matrix shapes) cost nothing on a benign value.
 
 use super::core::FunctionCtx;
 use crate::analysis::ExprClass;
 use crate::config::FloatPrecision;
+use crate::passes::const_fold::math_domain_error;
+use crate::passes::expr_util::int_literal;
 
-/// `Some` when `h` renders as one const-expression: literal / `const` leaves
-/// under `@const` operators and builtins, nothing bound to a name (a `let` is
-/// runtime in WGSL).  The payload is `true` when the tree is opaque: it holds a
-/// `bitcast` or `unpack*`, which neither naga's evaluator nor `const_fold`
-/// computes, so the caller can only bind on the operator's ability to fail.
-/// Any other constant tree the folder left alone (a matrix product, say) was
-/// evaluated by tint in the input too, so an unknown value there binds
-/// nothing; binding those as well would pay bytes for a hazard no shader
-/// writes (`var v = m * u; v * 1e38`), the accepted residual.
-/// An `override` leaf is opaque too: its value is the host's, and an
-/// override-expression is evaluated at pipeline creation with the same rules
-/// (Dawn substitutes the values and re-resolves), so `let n = N; if (n > 0u)
-/// { x / n }` emitted as `x / N` fails the pipeline of a host that sets `N`
-/// to zero, where the input's runtime division was guarded.  The direct
-/// form `x / N` binds for nothing, the price of the erased `let`.
-/// A tree deeper than the walk follows reads as opaque, never as runtime:
-/// the single-call splice puts no size cap on the operand it manufactures
-/// (`out[1] / (unpack4xU8(v).x + 1u + ... - 18u)` with `v` substituted), and
-/// an unknown operand of a failable operator must bind, not pass.
+/// `Some(opaque)` when `h` renders as one const-expression: literal, `const` and `override` leaves
+/// under `@const` operators and builtins, nothing bound to a name. Opaque means nothing here
+/// computes its value (a `bitcast`, an `unpack*`, or an `override`, which the host sets and
+/// pipeline creation evaluates: `let n = N; if n > 0u { x / n }` must not print `x / N`), so the
+/// caller binds on the operator's ability to fail alone. Any other constant tree whose value
+/// neither evaluator computes binds nothing, but under a bitcast or an f16 target: tint evaluated
+/// what the input spelled, and a pass-made one is the accepted residual, not worth its bytes.
+/// Past the depth cap a tree reads opaque, never runtime: a splice manufactures operands of any
+/// size, and an unknown operand of a failable operator must bind.
 fn const_tree(
     exprs: &naga::Arena<naga::Expression>,
     bound: &dyn Fn(naga::Handle<naga::Expression>) -> bool,
@@ -57,8 +44,6 @@ fn const_tree(
     if !class.any(ExprClass::PURE_OP) {
         return None;
     }
-    // A bitcast reinterprets, an unpack decodes: both opaque to tint's
-    // const-evaluator diagnostics.
     let opaque = match &exprs[h] {
         E::As { convert, .. } => convert.is_none(),
         E::Math { fun, .. } => matches!(
@@ -78,6 +63,35 @@ fn const_tree(
         acc = acc.and_then(|seen| Some(seen | const_tree(exprs, bound, operand, depth + 1)?));
     });
     acc
+}
+
+/// Whether `h` is an array or a matrix naga's pipeline-time evaluation folds to an
+/// override-expression: a constant cone with an `override` leaf, printed inline. naga 30.0.1's
+/// `process_overrides` rejects a constant index into one (`array(vec4(1), vec4(k))[0]`:
+/// `ExpressionAlreadyInScope`) yet reads one a `var` holds, as every bound one is
+/// (`Generator::let_is_transparent`): an access chain rooted at a bound name reads at run time.
+/// An input with the shape fails before nagami; forwarding a never-written local builds it.
+pub(super) fn override_aggregate(
+    module: &naga::Module,
+    ctx: &FunctionCtx<'_, '_>,
+    h: naga::Handle<naga::Expression>,
+) -> bool {
+    let mut root = h;
+    while let naga::Expression::Access { base, .. } | naga::Expression::AccessIndex { base, .. } =
+        ctx.exprs[root]
+    {
+        if ctx.expr_names.contains_key(root) {
+            return false;
+        }
+        root = base;
+    }
+    !ctx.expr_names.contains_key(root)
+        && matches!(
+            ctx.ty(h).inner_with(&module.types),
+            naga::TypeInner::Array { .. } | naga::TypeInner::Matrix { .. }
+        )
+        && ctx.classes[h].any(ExprClass::CONST_CONE)
+        && ctx.classes[h].any(ExprClass::OVERRIDE_IN_CONE)
 }
 
 /// Scalar lanes of a constant tree; `None` once anything is runtime, a
@@ -131,11 +145,9 @@ fn lanes_in(
     }
 }
 
-/// Numeric value of a lane as the emitter will PRINT it: `precision`
-/// rounding is applied here because the rules below judge the const
-/// expression the consumer parses, not the one the IR holds.  Rounding two
-/// distinct `smoothstep` edges together is a shader-creation error that
-/// exists only in the output.  `None` for bool.
+/// A lane's value as the text prints it, `precision` applied: the rules judge the expression the
+/// consumer parses (two `smoothstep` edges rounded together fail only in the output). `None` for
+/// bool.
 fn lane_f64(l: naga::Literal, precision: &FloatPrecision) -> Option<f64> {
     use naga::Literal as L;
     Some(match l {
@@ -149,23 +161,9 @@ fn lane_f64(l: naga::Literal, precision: &FloatPrecision) -> Option<f64> {
         L::U64(v) => v as f64,
         L::I64(v) => v as f64,
         L::AbstractInt(v) => v as f64,
-        L::AbstractFloat(v) => super::syntax::round_f64(v, precision.abstract_float),
+        // Printed unrounded; none reaches emission (`WidthError::Abstract`).
+        L::AbstractFloat(v) => v,
         L::Bool(_) => return None,
-    })
-}
-
-/// `(value, bit width, signed)`; `None` for floats and bools.
-fn lane_int(l: naga::Literal) -> Option<(i128, u32, bool)> {
-    use naga::Literal as L;
-    Some(match l {
-        L::U16(v) => (v as i128, 16, false),
-        L::I16(v) => (v as i128, 16, true),
-        L::U32(v) => (v as i128, 32, false),
-        L::I32(v) => (v as i128, 32, true),
-        L::U64(v) => (v as i128, 64, false),
-        L::I64(v) => (v as i128, 64, true),
-        L::AbstractInt(v) => (v as i128, 64, true),
-        _ => return None,
     })
 }
 
@@ -186,9 +184,8 @@ fn lane_bytes(l: naga::Literal) -> Option<Vec<u8>> {
     })
 }
 
-/// Any all-ones exponent when the byte image of `lanes` is read as
-/// `width`-byte floats; lane and target widths may differ (`vec2<f16>` <->
-/// `u32`).
+/// Any all-ones exponent when the byte image of `lanes` reads as `width`-byte floats, lane and
+/// target widths apart (`vec2<f16>` <-> `u32`).
 fn bitcast_non_finite(lanes: &[naga::Literal], width: u8) -> bool {
     let mut bytes = Vec::new();
     for &l in lanes {
@@ -205,7 +202,6 @@ fn bitcast_non_finite(lanes: &[naga::Literal], width: u8) -> bool {
     })
 }
 
-/// Largest finite value of a float type by byte width (abstract = f64).
 fn float_max(width: Option<u8>) -> f64 {
     match width {
         Some(2) => 65504.0,
@@ -214,7 +210,15 @@ fn float_max(width: Option<u8>) -> f64 {
     }
 }
 
-/// Byte width of `h`'s float scalar, `None` for non-float results.
+/// The type's least subnormal: a square below it is zero in that type.
+fn float_min_positive(width: Option<u8>) -> f64 {
+    match width {
+        Some(2) => 2f64.powi(-24),
+        Some(4) => 2f64.powi(-149),
+        _ => f64::from_bits(1),
+    }
+}
+
 fn result_float_width(
     module: &naga::Module,
     ctx: &FunctionCtx<'_, '_>,
@@ -229,10 +233,8 @@ fn result_float_width(
     }
 }
 
-/// `true` when `e` prints as `Type(<one operand>)`: a conversion or a splat,
-/// both of which Dawn's MSL writer renders as a type name applied to one
-/// argument.  A named expression prints as that name instead, ending the
-/// chain.
+/// The operand when `e` prints as `Type(<one operand>)` in Dawn's MSL (a conversion or a splat);
+/// a named expression prints as its name, ending the chain.
 fn msl_type_constructor(
     exprs: &naga::Arena<naga::Expression>,
     bound: &dyn Fn(naga::Handle<naga::Expression>) -> bool,
@@ -252,14 +254,11 @@ fn msl_type_constructor(
     }
 }
 
-/// The second constructor of a unary operator's `T1(T2(..(x)))` operand,
-/// which the caller binds so Dawn's MSL never prints `~(uint(int(v)))` or
-/// `-(float4(int4(v)))`: Metal's C++ front-end reads the innermost
-/// `T(identifier)` as a parameter declaration, making the parenthesized
-/// operand a function type and the operator that follows a cast (`& 3u`
-/// becomes an address-of).  Binding the second constructor leaves
-/// `T1(name)`, a single level, which no declarator can match.  Multi-operand
-/// constructors (`int2(v, v)`) are no parameter list and need nothing.
+/// The second constructor of a unary operator's `T1(T2(..(x)))` operand, for the caller to bind:
+/// in Dawn's MSL `~(uint(int(v)))` or `-(float4(int4(v)))`, Metal's C++ front-end reads the
+/// innermost `T(identifier)` as a parameter declaration, making the operand a function type and
+/// the operator a cast (`& 3u` becomes an address-of). Bound, it leaves `T1(name)`, which no
+/// declarator matches. A multi-operand constructor (`int2(v, v)`) is no parameter list.
 pub(super) fn msl_cast_ambiguity_operand(
     ctx: &FunctionCtx<'_, '_>,
     h: naga::Handle<naga::Expression>,
@@ -267,8 +266,8 @@ pub(super) fn msl_cast_ambiguity_operand(
     msl_cast_ambiguity_operand_in(ctx.exprs, &|e| ctx.expr_names.contains_key(e), h)
 }
 
-/// [`msl_cast_ambiguity_operand`] over a bare arena.  The `for(...)` header
-/// renders before any name is bound, so it asks with `bound` always false.
+/// [`msl_cast_ambiguity_operand`] over a bare arena, for a `for` header, which renders before
+/// any name is bound.
 pub(super) fn msl_cast_ambiguity_operand_in(
     exprs: &naga::Arena<naga::Expression>,
     bound: &dyn Fn(naga::Handle<naga::Expression>) -> bool,
@@ -294,21 +293,57 @@ pub(super) fn msl_cast_ambiguity_operand_in(
     identifier.then_some(inner)
 }
 
-/// The constant operand whose inlined text makes `h` a const-expression tint
-/// rejects; the caller binds it before emitting `h`.  An opaque tree binds
-/// whenever the operator can fail at all.
+/// The operand whose inlined text makes `h` fail shader or pipeline creation, for the caller to
+/// bind before emitting `h`; an opaque tree binds wherever the operator can fail at all. A value
+/// past `const_lanes`' constructors (a conversion, an operator, a builtin) is `const_fold`'s
+/// evaluator's, sharing the emitter's memo.
 pub(super) fn creation_error_operand(
+    module: &naga::Module,
+    tables: &crate::passes::const_fold::ConstTables,
+    ctx: &mut FunctionCtx<'_, '_>,
+    h: naga::Handle<naga::Expression>,
+    precision: &FloatPrecision,
+) -> Option<naga::Handle<naga::Expression>> {
+    let memo = std::cell::RefCell::new(std::mem::take(&mut ctx.lane_memo));
+    let lanes = |e: naga::Handle<naga::Expression>| {
+        const_lanes(module, ctx, e).or_else(|| {
+            crate::passes::const_fold::const_value_lanes(
+                module,
+                tables,
+                ctx.exprs,
+                &mut memo.borrow_mut(),
+                e,
+            )
+        })
+    };
+    let operand = failing_operand(module, ctx, h, precision, &lanes);
+    ctx.lane_memo = memo.into_inner();
+    operand
+}
+
+fn failing_operand(
     module: &naga::Module,
     ctx: &FunctionCtx<'_, '_>,
     h: naga::Handle<naga::Expression>,
     precision: &FloatPrecision,
+    lanes: &dyn Fn(naga::Handle<naga::Expression>) -> Option<Vec<naga::Literal>>,
 ) -> Option<naga::Handle<naga::Expression>> {
     use naga::Expression as E;
     let exprs = &ctx.exprs;
     let bound = |e: naga::Handle<naga::Expression>| ctx.expr_names.contains_key(e);
     let tree = |e: naga::Handle<naga::Expression>| const_tree(exprs, &bound, e, 0);
-    let lanes = |e: naga::Handle<naga::Expression>| const_lanes(module, ctx, e);
     match &exprs[h] {
+        // An indexed override-expression aggregate binds, as a `var`.
+        E::AccessIndex { base, .. } if !bound(*base) && override_aggregate(module, ctx, *base) => {
+            Some(*base)
+        }
+        E::Access { base, index }
+            if !bound(*base)
+                && tree(*index).is_some()
+                && override_aggregate(module, ctx, *base) =>
+        {
+            Some(*base)
+        }
         E::As {
             expr,
             kind: naga::ScalarKind::Float,
@@ -316,11 +351,12 @@ pub(super) fn creation_error_operand(
         } if let Some(opaque) = tree(*expr) => {
             let width = result_float_width(module, ctx, h)?;
             let Some(src) = lanes(*expr) else {
-                // Unknown bits may read as inf / NaN and an unknown float may
-                // overflow a narrower target; an integer overflows only f16
-                // (`f16(70000i)` is rejected, f32 spans every integer type).
-                let hazard = opaque
-                    && (convert.is_none() || width == 2 || scalar_is_float(module, ctx, *expr));
+                // Unknown bits may read as inf / NaN and an unknown value overflow f16
+                // (`f16(70000i)`), whoever built the tree; an opaque float may overflow a narrower
+                // target (f32 spans every integer type).
+                let hazard = convert.is_none()
+                    || width == 2
+                    || opaque && scalar_is_float(module, ctx, *expr);
                 return hazard.then_some(*expr);
             };
             let hazard = match convert {
@@ -337,28 +373,43 @@ pub(super) fn creation_error_operand(
         E::Binary { op, left, right } => {
             let width = result_float_width(module, ctx, h);
             let (lo, ro) = (tree(*left), tree(*right));
-            // Integer `/` `%` `<<` `>>` fail on the RIGHT operand alone
-            // (`divisor_hazard`), whatever the left is: the right one binds
-            // (binding the left clears nothing) and a value out of reach binds
-            // like an opaque tree.  Rules needing both operands const (MIN /
-            // -1, a left shift losing bits) fall through to the pair below.
-            if ro.is_some() && width.is_none() && divisor_keyed(*op) {
+            // Integer `/` `%` `<<` `>>` fail on the right operand alone, whatever the left: the
+            // right binds (binding the left clears nothing), a value out of reach like an opaque
+            // tree. Rules needing both operands (MIN / -1, a left shift losing bits) fall through.
+            if width.is_none() && divisor_keyed(*op) {
                 let bits = scalar_bits(module, ctx, *left);
-                let hazard = lanes(*right).is_none_or(|r| {
-                    r.iter()
-                        .any(|&l| lane_int(l).is_some_and(|(y, _, _)| divisor_hazard(*op, y, bits)))
-                });
-                if hazard {
-                    return Some(*right);
+                let fails = |e: naga::Handle<naga::Expression>| {
+                    lanes(e).is_none_or(|r| {
+                        r.iter().any(|&l| {
+                            int_literal(l).is_some_and(|(y, _, _)| divisor_hazard(*op, y, bits))
+                        })
+                    })
+                };
+                if ro.is_some() {
+                    if fails(*right) {
+                        return Some(*right);
+                    }
+                } else if !module.overrides.is_empty() {
+                    // naga judges each constant lane of a runtime constructor, again after
+                    // pipeline-time evaluation (`d % vec2i(d.x, min(k, 0))` divides by zero), and
+                    // the lane's binding there is a `var`, read at run time. Without an override
+                    // naga's parse folds such a lane through a `let` too, so forwarding keeps it
+                    // out instead.
+                    let mut lanes = Vec::new();
+                    let nested = crate::passes::const_fold::failable_op_role(*op)
+                        .is_some_and(|role| role.nested_lanes());
+                    crate::passes::expr_util::slot_lanes(exprs, *right, nested, &bound, &mut lanes);
+                    if let Some(lane) = lanes.into_iter().find(|&c| tree(c).is_some() && fails(c)) {
+                        return Some(lane);
+                    }
                 }
             }
             let (Some(lo), Some(ro)) = (lo, ro) else {
                 return None;
             };
-            // A value `const_lanes` cannot compute (an unmodeled builtin in
-            // the tree) binds like an opaque one for the integer operators:
-            // `-100i << (reverseBits(u32(-100i)) & 31u)` overflows at
-            // const-evaluation.  Float add / sub / mul keep the residual.
+            // For the integer operators a value `const_lanes` cannot compute binds like an opaque
+            // one: `-100i << (reverseBits(u32(-100i)) & 31u)` overflows at const-evaluation.
+            // Float add / sub / mul keep the residual.
             let hazard = match (lanes(*left), lanes(*right)) {
                 (Some(l), Some(r)) => binary_hazard(*op, &l, &r, width, precision),
                 _ => {
@@ -374,13 +425,10 @@ pub(super) fn creation_error_operand(
             };
             hazard.then_some(*left)
         }
-        // A const-expression index outside the base's static length is a
-        // shader-creation error.  A value in reach was judged before emission
-        // (naga's validator for the literal, the driver's slot check for the
-        // const-expression), so what arrives here is what neither could see:
-        // a tree the driver's evaluator cannot compute (`unpack4xU8(..).w`)
-        // is opaque and binds, as under any failable operator; a
-        // runtime-sized base bounds only the sign, an override-sized one
+        // A const-expression index past the base's static length fails shader creation. A value
+        // in reach was judged before emission (naga's validator, the driver's slot check), so a
+        // tree the driver cannot compute (`unpack4xU8(..).w`) arrives here and binds, as under
+        // any failable operator; a runtime-sized base bounds only the sign, an override-sized one
         // everything but index 0.
         E::Access { base, index } if tree(*index).is_some() => {
             let bound = crate::passes::expr_util::static_index_bound(
@@ -418,9 +466,8 @@ pub(super) fn creation_error_operand(
                     .and_then(|ls| ls.into_iter().map(|l| lane_f64(l, precision)).collect());
                 known.map_or(ConstArg::Opaque, ConstArg::Known)
             };
-            // Argument rules first: they name the operand tint checks, and an
-            // all-constant call must bind that one (`extractBits(a,40,1)` stays
-            // rejected).
+            // Argument rules first: they name the operand tint checks, which an all-constant
+            // call must bind (`extractBits(a,40,1)` stays rejected).
             if let Some(operand) =
                 argument_rule_hazard(*fun, *arg, *arg1, *arg2, *arg3, width, &values)
             {
@@ -430,8 +477,7 @@ pub(super) fn creation_error_operand(
                 .into_iter()
                 .flatten()
                 .collect();
-            // Every argument a const-expression, or the call is runtime and
-            // nothing is evaluated at shader creation.
+            // Any runtime argument makes the call runtime.
             args.iter()
                 .try_fold(false, |acc, &a| Some(acc | tree(a)?))?;
             let mut known = Vec::with_capacity(args.len());
@@ -439,12 +485,9 @@ pub(super) fn creation_error_operand(
             for &a in &args {
                 match values(Some(a)) {
                     ConstArg::Known(v) => known.push(v),
-                    // A constant the evaluator cannot compute - a bitcast,
-                    // an unpack, a `dot` or `length` of constant vectors
-                    // that `const_lanes` does not model - is not known to
-                    // be safe: it binds wherever the builtin can fail at all
-                    // (`inverseSqrt(dot(vec2f(1), vec2f(0)))` is `inf` at
-                    // const-evaluation).
+                    // A constant `const_lanes` cannot compute (a bitcast, an unpack, a `dot` or
+                    // `length`) binds wherever the builtin can fail at all:
+                    // `inverseSqrt(dot(vec2f(1), vec2f(0)))` is `inf` at const-evaluation.
                     ConstArg::Opaque => unknown = true,
                     ConstArg::Runtime => return None,
                 }
@@ -460,7 +503,7 @@ pub(super) fn creation_error_operand(
     }
 }
 
-/// `true` when `h` is a float scalar or vector (abstract included).
+/// A float scalar or vector, abstract included.
 fn scalar_is_float(
     module: &naga::Module,
     ctx: &FunctionCtx<'_, '_>,
@@ -485,11 +528,10 @@ enum ConstArg {
     Known(Vec<f64>),
 }
 
-/// tint's per-argument rules, enforced even with a runtime value operand:
-/// bit ranges (each constant bound against the width, their sum when both
-/// are constant), `clamp` bounds, `smoothstep` edges, `ldexp` exponents by
-/// float width.  Returns the operand to bind: an offending known value, or
-/// an opaque one where the rule would read it.
+/// tint's per-argument rules, enforced even beside a runtime value: bit ranges (each constant
+/// against the width, their sum when both are constant), `clamp` bounds, `smoothstep` edges,
+/// `ldexp` exponents by float width. The operand to bind: an offending known value, or an opaque
+/// one where the rule would read it.
 fn argument_rule_hazard(
     fun: naga::MathFunction,
     arg: naga::Handle<naga::Expression>,
@@ -529,7 +571,15 @@ fn argument_rule_hazard(
             }
         }
         M::Clamp => edge_rule(arg1?, arg2?, values, |lo, hi| lo > hi),
-        M::SmoothStep => edge_rule(arg, arg1?, values, |lo, hi| lo == hi),
+        // tint evaluates `smoothstep(low, high, high)` once both edges are
+        // const: equal edges fail, and so does `high - low` leaving the
+        // type's range (`smoothstep(-3e38, 3e38, x)`).
+        M::SmoothStep => {
+            let max = float_max(width);
+            edge_rule(arg, arg1?, values, |lo, hi| {
+                lo == hi || !(hi - lo).is_finite() || (hi - lo).abs() > max
+            })
+        }
         M::Ldexp => {
             let limit = match width {
                 Some(2) => 16.0,
@@ -576,8 +626,7 @@ fn is_float_lane(l: naga::Literal) -> bool {
     )
 }
 
-/// Lane pairs with scalar broadcast; `None` when the shapes do not line up
-/// (matrix operands).
+/// Lane pairs, a scalar broadcast; `None` when the shapes do not line up (matrix operands).
 fn pair_lanes(
     l: &[naga::Literal],
     r: &[naga::Literal],
@@ -593,7 +642,7 @@ fn pair_lanes(
     }
 }
 
-/// Products of up to four such lanes (matrix product, determinant) stay
+/// Every lane within `max^(1/4)`, so a product of up to four (matrix product, determinant) stays
 /// finite.
 fn moderate(lanes: &[naga::Literal], max: f64, precision: &FloatPrecision) -> bool {
     let bound = max.powf(0.25);
@@ -602,9 +651,8 @@ fn moderate(lanes: &[naga::Literal], max: f64, precision: &FloatPrecision) -> bo
         .all(|&l| lane_f64(l, precision).is_none_or(|v| v.is_finite() && v.abs() <= bound))
 }
 
-/// Operators [`binary_hazard`] can ever reject, for an operand whose value
-/// is out of reach: division and shifts for any width, add / sub / mul only
-/// where a float result can leave the finite range.
+/// Operators [`binary_hazard`] can ever reject, for an operand out of reach: division and shifts
+/// at any width, add / sub / mul where a float result can leave the finite range.
 fn binary_can_fail(op: naga::BinaryOperator, width: Option<u8>) -> bool {
     use naga::BinaryOperator as B;
     match op {
@@ -640,17 +688,16 @@ fn binary_hazard(
                 B::Subtract => x - y,
                 B::Multiply => x * y,
                 B::Divide => x / y,
-                // Const `%` is exact `fmod`; the GPU's stepwise f32
-                // `x - y * trunc(x / y)` is a whole divisor off when the rounded
-                // quotient crosses an integer (`0x1p25 % 3`: 2 vs 0), and the
-                // input's slot was runtime (naga folds a const pair first), so
-                // the pair always binds.  `/` is correctly rounded either way.
+                // Const `%` is exact `fmod`, the GPU's f32 `x - y * trunc(x / y)` a whole divisor
+                // off where the rounded quotient crosses an integer (`0x1p25 % 3`: 2 vs 0), and
+                // the input's slot was runtime (naga folds a const pair first), so the pair
+                // always binds. `/` is correctly rounded either way.
                 B::Modulo => return true,
                 _ => return false,
             };
             return !res.is_finite() || res.abs() > max;
         }
-        let (Some((x, bits, signed)), Some((y, _, _))) = (lane_int(a), lane_int(b)) else {
+        let (Some((x, bits, signed)), Some((y, _, _))) = (int_literal(a), int_literal(b)) else {
             return false;
         };
         if divisor_hazard(op, y, bits) {
@@ -672,7 +719,7 @@ fn binary_hazard(
     })
 }
 
-/// The four operators with a rule on the right operand alone.
+/// The operators with a rule on the right operand alone.
 fn divisor_keyed(op: naga::BinaryOperator) -> bool {
     use naga::BinaryOperator as B;
     matches!(op, B::Divide | B::Modulo | B::ShiftLeft | B::ShiftRight)
@@ -739,12 +786,14 @@ fn math_can_fail(fun: naga::MathFunction) -> bool {
             | M::QuantizeToF16
             | M::Pack2x16float
             | M::Unpack2x16float
+            | M::SmoothStep
     )
 }
 
-/// Domain errors (`sqrt(-1)`, `log(0)`, `acos(2)`, `normalize(vec(0))`),
-/// result overflow, packing / quantizing range; functions absent here are
-/// total on finite input.
+/// Domain errors (the scalar ones from the folder's list, `math_domain_error`, so what it
+/// declines binds here; `normalize(vec(0))` and the aggregate rules are this guard's own),
+/// result overflow, packing / quantizing range; functions absent here are total on finite
+/// input.
 fn math_hazard(fun: naga::MathFunction, args: &[Vec<f64>], width: Option<u8>) -> bool {
     use naga::MathFunction as M;
     let max = float_max(width);
@@ -753,11 +802,9 @@ fn math_hazard(fun: naga::MathFunction, args: &[Vec<f64>], width: Option<u8>) ->
     let bound = max.powf(0.25);
     let big = |v: &[f64]| any(v, &|x| !x.is_finite() || x.abs() > bound);
     match fun {
-        M::Sqrt => any(a(0), &|x| x < 0.0),
-        M::InverseSqrt | M::Log | M::Log2 => any(a(0), &|x| x <= 0.0),
-        M::Acos | M::Asin => any(a(0), &|x| x.abs() > 1.0),
-        M::Acosh => any(a(0), &|x| x < 1.0),
-        M::Atanh => any(a(0), &|x| x.abs() >= 1.0),
+        M::Sqrt | M::InverseSqrt | M::Log | M::Log2 | M::Acos | M::Asin | M::Acosh | M::Atanh => {
+            any(a(0), &|x| math_domain_error(fun, x, None))
+        }
         M::Exp => any(a(0), &|x| x.exp() > max),
         M::Exp2 => any(a(0), &|x| x.exp2() > max),
         M::Sinh | M::Cosh => any(a(0), &|x| x.cosh() > max),
@@ -769,11 +816,37 @@ fn math_hazard(fun: naga::MathFunction, args: &[Vec<f64>], width: Option<u8>) ->
         }),
         M::Pow => a(0).iter().zip(a(1).iter().cycle()).any(|(&b, &e)| {
             let r = b.powf(e);
-            b < 0.0 || (b == 0.0 && e <= 0.0) || !r.is_finite() || r.abs() > max
+            math_domain_error(fun, b, Some(e)) || !r.is_finite() || r.abs() > max
         }),
-        M::Atan2 => a(0).iter().zip(a(1)).any(|(&y, &x)| y == 0.0 && x == 0.0),
-        M::Normalize => a(0).iter().all(|&x| x == 0.0),
+        M::Atan2 => a(0)
+            .iter()
+            .zip(a(1))
+            .any(|(&y, &x)| math_domain_error(fun, y, Some(x))),
+        // The length divides: it is zero where no lane's square survives the type (tint squares
+        // each lane in it: f16 lanes all below 2^-12 give 0), and it fails past the type's range
+        // (`normalize(vec2h(300))`).
+        M::Normalize => {
+            let min = float_min_positive(width);
+            let squared: f64 = a(0).iter().map(|&x| x * x).sum();
+            a(0).iter().all(|&x| x * x < min) || !squared.is_finite() || squared > max
+        }
+        // The edges' own rule is `argument_rule_hazard`'s; all three const,
+        // tint also divides `x - low` by `high - low` (`3e38 / 1e-38`).
+        M::SmoothStep => a(0)
+            .iter()
+            .zip(a(1).iter().cycle())
+            .zip(a(2).iter().cycle())
+            .any(|((&lo, &hi), &x)| {
+                let t = (x - lo) / (hi - lo);
+                [x - lo, t].iter().any(|v| !v.is_finite() || v.abs() > max)
+            }),
         M::Refract => true,
+        // tint expands a 4x4 determinant into 24 products of four lanes and
+        // sums them: the lane bound keeps each product finite, not the sum.
+        M::Determinant if a(0).len() == 16 => {
+            let bound = (max / 24.0).powf(0.25);
+            any(a(0), &|x| !x.is_finite() || x.abs() > bound)
+        }
         M::Dot
         | M::Cross
         | M::Length
@@ -801,8 +874,6 @@ fn math_hazard(fun: naga::MathFunction, args: &[Vec<f64>], width: Option<u8>) ->
 
 #[cfg(test)]
 mod tests {
-    /// The rules are precision-independent; these fixtures exercise them at
-    /// full precision, so one shim keeps the call sites free of the argument.
     fn prec() -> FloatPrecision {
         FloatPrecision::default()
     }
@@ -882,8 +953,7 @@ mod tests {
     #[test]
     fn interpolation_builtins_can_overflow() {
         use naga::MathFunction as M;
-        // tint rejects `mix(3e38, -3e38, 2.0)` and a `faceForward` whose dot
-        // product leaves the f32 range; moderate operands stay inline.
+        // tint rejects `mix(3e38, -3e38, 2.0)` and a `faceForward` whose dot product leaves f32.
         assert!(math_hazard(
             M::Mix,
             &[vec![3e38], vec![-3e38], vec![2.0]],
@@ -900,6 +970,31 @@ mod tests {
             Some(4)
         ));
         assert!(math_can_fail(M::Mix) && math_can_fail(M::FaceForward));
-        assert!(!math_can_fail(M::Step) && !math_can_fail(M::SmoothStep));
+        assert!(!math_can_fail(M::Step));
+    }
+
+    #[test]
+    fn normalize_fails_where_no_lane_square_survives_the_type() {
+        use naga::MathFunction as M;
+        let nz = |lanes: &[f64], width| math_hazard(M::Normalize, &[lanes.to_vec()], Some(width));
+        assert!(nz(&[0.0, 0.0], 4));
+        assert!(
+            nz(&[1e-4, 1e-4, 1e-4], 2),
+            "every f16 square is below 2^-24"
+        );
+        assert!(!nz(&[3e-4, 0.0], 2), "one f16 square survives");
+        assert!(!nz(&[1e-4, 1e-4, 1e-4], 4));
+        assert!(nz(&[1e-38, 1e-38], 4), "every f32 square is below 2^-149");
+    }
+
+    /// A 3x3 determinant sums six products of three lanes, which the lane bound covers.
+    #[test]
+    fn a_4x4_determinant_bounds_its_sum() {
+        use naga::MathFunction as M;
+        let det =
+            |lane: f64, n: usize, width| math_hazard(M::Determinant, &[vec![lane; n]], Some(width));
+        assert!(det(3e9, 16, 4) && det(8.0, 16, 2));
+        assert!(!det(1e9, 16, 4) && !det(7.0, 16, 2));
+        assert!(!det(3e9, 9, 4) && !det(8.0, 9, 2));
     }
 }

@@ -1,36 +1,23 @@
-//! Whether statements reference a given function-local; the pointer-chain
-//! root itself comes from [`crate::passes::expr_util::root_local_var`].
+//! Whether statements reference a given function-local.
 
 use crate::passes::expr_util::root_local_var;
 
-/// `true` when any statement in `stmts` reads or writes `local`, access chains
-/// and nested blocks included.  Gates the deferred-var `Store` + `Loop`
-/// absorption: the for-init scopes the local to the loop body, so nothing after
-/// the loop may reference it.
+/// Whether any of `stmts` references `local`, nested blocks included: the `[Store, Loop]`
+/// absorption scopes the local to the loop, so nothing outside may reference it.
+#[inline(never)]
 pub(in crate::generator) fn local_var_in_stmts(
     stmts: &[&naga::Statement],
     local: naga::Handle<naga::LocalVariable>,
     expressions: &naga::Arena<naga::Expression>,
 ) -> bool {
-    stmts
-        .iter()
-        .any(|s| local_var_in_stmt(s, local, expressions))
+    stmts.iter().any(|s| {
+        crate::ir::visit::any_in_statement(s, &mut |s| statement_names_local(s, local, expressions))
+    })
 }
 
-fn local_var_in_block(
-    block: &naga::Block,
-    local: naga::Handle<naga::LocalVariable>,
-    expressions: &naga::Arena<naga::Expression>,
-) -> bool {
-    block
-        .iter()
-        .any(|s| local_var_in_stmt(s, local, expressions))
-}
-
-/// A value read is a `Load` in an `Emit` range; every other reference is a
-/// pointer operand, which `root_local_var` roots (value operands root
-/// nothing).
-fn local_var_in_stmt(
+/// Whether `stmt`'s own fields reference `local`: a `Load` in an `Emit` range, or a pointer
+/// operand `root_local_var` roots.
+fn statement_names_local(
     stmt: &naga::Statement,
     local: naga::Handle<naga::LocalVariable>,
     expressions: &naga::Arena<naga::Expression>,
@@ -45,6 +32,5 @@ fn local_var_in_stmt(
     crate::ir::visit::visit_statement_operands(stmt, false, &mut |h| {
         hit |= root_local_var(h, expressions) == Some(local);
     });
-    hit || crate::ir::visit::nested_blocks(stmt)
-        .any(|block| local_var_in_block(block, local, expressions))
+    hit
 }

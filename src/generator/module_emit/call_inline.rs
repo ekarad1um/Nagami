@@ -1,33 +1,24 @@
-//! Call purity and single-use call-inlining analysis.
+//! Which single-use call results inline at their use instead of binding a `let`.
 
 use crate::analysis::{ExprClass, FnEffects, PointerRoot, resolve_pointer_root};
 use crate::handle_set::{HandleMap, HandleSet};
 use crate::ir::visit::visit_expression_children;
 use crate::passes::expr_util::{RefCount, root_local_var, short_circuit_rhs};
 
-/// A single-use `Call` result that may still be inlined into a later use site,
-/// with the function-locals its arguments load so a Store to a local drops
-/// only the pending calls that read it.
+/// A single-use pure call result still eligible to inline at a later use.
 struct PendingCall {
-    /// Marked inlineable once a non-`Emit` statement consumes the entry.
     result: naga::Handle<naga::Expression>,
-    /// The outermost expression currently carrying the call: `result` until an
-    /// `Emit` wraps it (`f() + 1`), then the wrapper.  Staying pending through
-    /// wrappers keeps the Store / control-flow clearing rules guarding the
-    /// call, so a carrier cannot float it past a store to memory it reads.
+    /// The outermost expression carrying the call: `result` until an `Emit` wraps it
+    /// (`f() + 1`), then the wrapper, the clearing rules guarding the call all along.
     carrier: naga::Handle<naga::Expression>,
+    /// The locals its arguments read: a `Store` to one drops the call.
     reads_locals: HandleSet<naga::LocalVariable>,
 }
 
-/// Every function-local whose VALUE a call argument's evaluation depends on, so
-/// a Store to it cannot be reordered before the pending call's re-evaluation at
-/// a later use site: a `Load` rooted at a local, and a POINTER argument rooted
-/// at one (`&d`, `&d.f`, `&arr[i]`), which lets the callee read the pointee at
-/// call time - missing it inlines `let c = g(&d); d = ...;` past the store, so
-/// the callee derefs the post-store value.  `call_reads` supplies the recorded
-/// argument-locals of every pending pure call: a `CallResult` operand is a leaf
-/// here, but relocating THIS call bakes the inner call's text inside it and
-/// re-evaluates the inner arguments too.
+/// Every local whose value evaluating the argument `expr` reads, so a `Store` to it drops the
+/// pending call: a `Load` rooted at one, and a pointer rooted at one (`&d`, `&d.f`), which the
+/// callee reads through at call time.  A `CallResult` operand adds its call's recorded reads
+/// (`call_reads`): relocating this call re-evaluates the inner call's text too.
 fn collect_loaded_locals(
     expr: naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -35,8 +26,6 @@ fn collect_loaded_locals(
     out: &mut HandleSet<naga::LocalVariable>,
     visited: &mut HandleSet<naga::Expression>,
 ) {
-    // A subexpression shared across argument positions is a DAG diamond; the
-    // visited set keeps the walk linear.
     if !visited.insert(expr) {
         return;
     }
@@ -49,8 +38,6 @@ fn collect_loaded_locals(
                 out.insert(local);
             }
         }
-        // A pointer to a local (or a component): passed to a callee or loaded
-        // later, the local's value is observed at evaluation time.
         naga::Expression::LocalVariable(_)
         | naga::Expression::Access { .. }
         | naga::Expression::AccessIndex { .. } => {
@@ -65,32 +52,23 @@ fn collect_loaded_locals(
     });
 }
 
-/// Argument-locals of every pending pure call so far, keyed by `CallResult`.
-/// Entries are never removed: a call that ends up `let`-bound is never
-/// consulted through a stashed cone, and an over-approximated read set only
-/// retains a pending call longer, the safe direction.
+/// The argument locals of every pure call made pending so far, by `CallResult`.  Never pruned: a
+/// bound call's entry only over-approximates a later read set, which drops a pending call
+/// sooner, the safe direction.
 type CallReads = HandleMap<naga::Expression, HandleSet<naga::LocalVariable>>;
 
-/// `Call` results that can be inlined at their single use site instead of
-/// being `let`-bound: `ref_count == 1`; the callee is pure, or the call is
-/// impure and its consuming statement evaluates no other memory access (an
-/// impure call writes memory, and relocating it would reorder that write
-/// against an intervening or sibling read - operand order is invisible here,
-/// so purity gates the general case); and the consumer is reached without
-/// crossing an interfering statement (another `Call`, `Atomic` / `ImageStore` /
-/// `RayQuery` and the like, a non-local `Store`, or any control-flow boundary).
-/// A pure call still depends on its argument VALUES, so a `Store` to a local
-/// drops only the pending calls whose arguments read it.  Consumption is
-/// recorded the moment a statement references a pending result, so a later
-/// clearing event cannot undo a use already made and program order is kept.
+/// `Call` results that inline at their single use (`ref_count == 1`) instead of binding: a pure
+/// call whose consumer is reached without crossing an interfering statement (any but an `Emit`, a
+/// `return`, a pure single-use call, or a `Store` to a local its arguments do not read), or an
+/// impure call whose consuming statement makes no other memory access, operand order being
+/// invisible here.
 pub(super) fn find_inlineable_calls(
     block: &naga::Block,
     ref_counts: &[RefCount],
     expressions: &naga::Arena<naga::Expression>,
     fn_effects: &[FnEffects],
 ) -> HandleSet<naga::Expression> {
-    // Function-wide: an inner call's stashed text is re-evaluated wherever the
-    // OUTER pending call that consumed it ends up.
+    // Function-wide: an inner call's text re-evaluates wherever the outer call consuming it lands.
     let mut call_reads = CallReads::default();
     find_inlineable_calls_in_block(block, ref_counts, expressions, fn_effects, &mut call_reads)
 }
@@ -104,21 +82,16 @@ fn find_inlineable_calls_in_block(
 ) -> HandleSet<naga::Expression> {
     let mut result = HandleSet::default();
     let mut pending: Vec<PendingCall> = Vec::new();
-    // An IMPURE call result from an earlier statement, still eligible to inline
-    // into its consumer where its write cannot reorder against any other memory
-    // access (`impure_call_inlines_safely`).  `Emit`s between call and consumer
-    // only build the consuming expression; the first non-`Emit` decides.
+    // An impure call result awaiting its consumer: `Emit`s between only build the consuming
+    // expression, and the first non-`Emit` decides (`impure_call_inlines_safely`).
     let mut last_impure: Option<naga::Handle<naga::Expression>> = None;
 
     for stmt in block.iter() {
         if let Some(h) = last_impure {
             let survives_emit = if let naga::Statement::Emit(range) = stmt {
-                // An Emit may be skipped only when it assembles the call's own
-                // consumer and reads no memory: a materialised `Load` (e.g.
-                // `let x = W;` binding a global the call writes) would be
-                // hoisted above the call's write.  The call result itself counts
-                // as memory-free.  A wrapper the emitter renders at every use
-                // ([`shared_pointer_chain`]) would run the call once per use.
+                // Only an `Emit` reading no memory: a materialised `Load` (`let x = W;` of a
+                // global the call writes) would hoist above the write, and a wrapper spelled at
+                // every use (`shared_pointer_chain`) would run the call once per use.
                 let mut memo = Default::default();
                 range.clone().all(|root| {
                     let mut found = false;
@@ -131,8 +104,7 @@ fn find_inlineable_calls_in_block(
             if survives_emit {
                 // Still assembling the consumer; keep `h`.
             } else if matches!(stmt, naga::Statement::Emit(_)) {
-                // A memory-reading Emit: the call stays `let`-bound at its own
-                // statement.
+                // A memory-reading `Emit`: the call stays bound at its own statement.
                 last_impure = None;
             } else {
                 last_impure = None;
@@ -142,8 +114,7 @@ fn find_inlineable_calls_in_block(
             }
         }
 
-        // Consumption BEFORE the clearing rules, so a control-flow statement
-        // cannot retroactively drop a result whose use already happened.
+        // Consumption before the clearing rules: a statement cannot drop a call it uses.
         if !pending.is_empty() {
             consume_pending_for_statement(stmt, expressions, ref_counts, &mut pending, &mut result);
         }
@@ -156,11 +127,8 @@ fn find_inlineable_calls_in_block(
                 ..
             } if ref_counts[h.index()] == 1 => {
                 if fn_effects[function.index()].inline_pure() {
-                    // A pure callee is not a reordering barrier: prior pending
-                    // pure calls survive it (those its arguments consumed were
-                    // already moved to `result`), so adjacent pure-call `let`s
-                    // collapse in one pass.  Its own argument locals feed the
-                    // `Store` check.
+                    // No reordering barrier: earlier pending calls survive it (those its
+                    // arguments consumed are in `result` already).
                     let mut reads_locals = Default::default();
                     let mut visited = Default::default();
                     for &arg in arguments {
@@ -179,28 +147,25 @@ fn find_inlineable_calls_in_block(
                         reads_locals,
                     });
                 } else {
-                    // Any prior pending call inlined past this write would
-                    // reorder against it: drop them all (those consumed by this
-                    // call's own arguments are already in `result`).
+                    // An earlier pending call inlined past this write would reorder against it
+                    // (those its arguments consumed are in `result` already).
                     pending.clear();
                     last_impure = Some(*h);
                 }
             }
             naga::Statement::Emit(_) | naga::Statement::Return { .. } => {
-                // Non-side-effecting: keep pending calls
+                // No effect: pending calls survive.
             }
             naga::Statement::Store { pointer, .. } => {
-                // Only pending calls whose arguments read local `L` are
-                // re-evaluated after a store to `L`; a non-local store is
-                // observable by any callee, so clear everything.
+                // A local store stales only the calls reading that local; any callee may read
+                // what a non-local store wrote.
                 if let Some(stored) = root_local_var(*pointer, expressions) {
                     pending.retain(|p| !p.reads_locals.contains(stored));
                 } else {
                     pending.clear();
                 }
             }
-            // Every other statement may be side-effecting: drop the pending set
-            // and analyse nested blocks with their own empty one.
+            // Any other statement may have effects; nested blocks start with nothing pending.
             _ => {
                 pending.clear();
                 for nested in crate::ir::visit::nested_blocks(stmt) {
@@ -216,21 +181,14 @@ fn find_inlineable_calls_in_block(
         }
     }
 
-    // A call still pending here has its consumer OUTSIDE the block (a loop's
-    // continuing / `break if`, a `Block`'s parent); inlining it would relocate
-    // the call past statements this walk never saw, so leftovers stay
-    // `let`-bound.
+    // A call still pending has its consumer outside the block (a loop's `continuing` or
+    // `break if`, a `Block`'s parent), past statements this walk never saw: it stays bound.
     result
 }
 
-/// Whether an impure single-use call producing `call_result` can be inlined
-/// into `stmt`, the first non-`Emit` statement after it: safe exactly when every
-/// other expression `stmt` evaluates is memory-free (literals, constants,
-/// by-value parameters, arithmetic over them), so the call is the statement's
-/// only memory access besides its own terminal store and no reorder is
-/// observable, whatever the operand evaluation order or `let`-binding choices.
-/// Covers `out = (call() - .5) * k`, `if call() == k`, `switch call()` and
-/// `arr[const] = call()`; any other consuming statement keeps the call bound.
+/// Whether the impure single-use `call_result` inlines into `stmt`, the first non-`Emit` after
+/// it: exactly when everything else `stmt` evaluates is memory-free, so the call is its only
+/// memory access besides the terminal store and no operand order can observe a reorder.
 fn impure_call_inlines_safely(
     stmt: &naga::Statement,
     call_result: naga::Handle<naga::Expression>,
@@ -242,15 +200,14 @@ fn impure_call_inlines_safely(
     let mut memfree =
         |root| expr_is_memory_free(root, call_result, expressions, &mut found, &mut memo);
     let all_memfree = match stmt {
-        // Both operands, no short-circuit, so `found` is set whichever side
-        // carries the call.
+        // Both evaluated, not short-circuited: `found` must see whichever side holds the call.
         S::Store { pointer, value } => {
             let p = memfree(*pointer);
             let v = memfree(*value);
             p && v
         }
         S::Return { value: Some(v) } => memfree(*v),
-        // Branch bodies are later statements that legitimately access memory.
+        // The arms are later statements, free to access memory.
         S::If { condition, .. } => memfree(*condition),
         S::Switch { selector, .. } => memfree(*selector),
         _ => return false,
@@ -258,18 +215,10 @@ fn impure_call_inlines_safely(
     found && all_memfree
 }
 
-/// `true` when evaluating the tree at `root` reads no memory and observes no
-/// side effect, with `call_result` (the one call being inlined) a transparent
-/// hole that sets `*found`.  A node outside [`ExprClass::MEMORY_FREE_NODE`]
-/// (a `Load`, every effect result) is not memory-free, so the predicate is
-/// conservative by construction.
-///
-/// Memory-freedom answers "is a reorder observable"; the call ALSO needs its
-/// new position evaluated unconditionally, or its write is skipped on the
-/// lanes where a short-circuit `&&` / `||` never reaches the right operand,
-/// so a call under that operand makes the tree not memory-free.  Memoised
-/// per node as (memory-free, holds the call): both compose from the
-/// children, so a shared sub-DAG is walked once.
+/// Whether evaluating `root` reads no memory and has no effect, `call_result` being a
+/// transparent hole that sets `*found`; conservative, only [`ExprClass::MEMORY_FREE_NODE`] nodes
+/// qualifying.  A call under a short-circuit right operand fails too: its write would be skipped
+/// on the lanes that never reach it.  Memoised per node as (memory-free, holds the call).
 fn expr_is_memory_free(
     root: naga::Handle<naga::Expression>,
     call_result: naga::Handle<naga::Expression>,
@@ -310,14 +259,10 @@ fn expr_is_memory_free(
     memory_free
 }
 
-/// An `Access` / `AccessIndex` chain rooted at a variable or parameter with
-/// more than one consumer: the emitter never `let`-binds a pointer-typed
-/// expression, so such a chain is spelled at every use - `let p = &a[f()];
-/// *p = 1; x = *p;` renders `a[f()]` twice - and a call carried inside it
-/// must stay bound at its own statement.  A by-value parameter's chain is
-/// judged the same way (its type is out of reach here): bound in a `let` by
-/// the emitter, the stash would have cost nothing, so the decline only
-/// loses bytes.
+/// A multi-use `Access` / `AccessIndex` chain rooted at a variable or parameter: the emitter
+/// never binds a pointer, so it spells the chain at every use (`let p = &a[f()]; *p = 1; x = *p;`
+/// renders `a[f()]` twice) and a call inside must stay bound.  A by-value parameter's chain (its
+/// type is out of reach here) is declined too, which only loses bytes.
 fn shared_pointer_chain(
     h: naga::Handle<naga::Expression>,
     ref_counts: &[RefCount],
@@ -331,10 +276,8 @@ fn shared_pointer_chain(
         && !matches!(resolve_pointer_root(h, expressions), PointerRoot::Other)
 }
 
-/// Consume the pending calls against `stmt`: a non-`Emit` statement is a real
-/// use site and moves every pending call whose carrier it references into
-/// `result`; an `Emit` only wraps the call in a larger expression, so it
-/// advances the carrier to that wrapper and the guards stay active.
+/// A non-`Emit` statement is a use: every pending call whose carrier it references moves into
+/// `result`.  An `Emit` only wraps a carrier, which advances to the wrapper, still guarded.
 fn consume_pending_for_statement(
     stmt: &naga::Statement,
     expressions: &naga::Arena<naga::Expression>,
@@ -342,9 +285,7 @@ fn consume_pending_for_statement(
     pending: &mut Vec<PendingCall>,
     result: &mut HandleSet<naga::Expression>,
 ) {
-    // Drain EVERY pending call sharing the carrier: sibling single-use pure
-    // calls (`if a()==b()`) merge onto one wrapper carrier and all survived the
-    // same clears.
+    // Drains every pending call sharing the carrier: sibling calls (`if a()==b()`) merge onto one.
     let check = |h: naga::Handle<naga::Expression>,
                  pending: &mut Vec<PendingCall>,
                  result: &mut HandleSet<naga::Expression>| {
@@ -355,18 +296,14 @@ fn consume_pending_for_statement(
 
     match stmt {
         naga::Statement::Emit(range) => {
-            // Range order is topological (children precede parents), so the
-            // carrier bubbles up to the outermost wrapper.
+            // Range order is topological, so the carrier bubbles up to the outermost wrapper.
             for h in range.clone() {
-                // A wrapper evaluating the carrier conditionally cannot take
-                // it: the call would run on fewer lanes than the input's
-                // unconditional statement, and even a pure callee's
-                // derivative / texture sample moved under non-uniform control
-                // flow is a Dawn error.  The call stays `let`-bound.
+                // A wrapper evaluating the carrier conditionally cannot take it: the call would
+                // run on fewer lanes, and even a pure callee's derivative or sample under
+                // non-uniform control flow is a Dawn error.
                 if let Some(rhs) = short_circuit_rhs(&expressions[h]) {
                     pending.retain(|p| p.carrier != rhs);
                 }
-                // Spelled at every use: the call it carries stays bound.
                 let shared = shared_pointer_chain(h, ref_counts, expressions);
                 visit_expression_children(&expressions[h], |child| {
                     if shared {
@@ -381,12 +318,8 @@ fn consume_pending_for_statement(
                 });
             }
         }
-        // A `break_if` re-evaluates each iteration while a pending call from
-        // the enclosing block was emitted once before the loop; consuming it
-        // here would recompute it per iteration (the Store guard cannot see
-        // the loop's nested writes).  Left unconsumed it clears at the Loop arm
-        // and emits as a pre-loop `let`; calls inside the loop still inline via
-        // the recursion's fresh pending set.
+        // Not a use: a `break_if` re-evaluates each iteration and the `Store` guard cannot see
+        // the loop's writes, so a pending call clears at the `Loop` arm and binds before it.
         naga::Statement::Loop { .. } => {}
         other => crate::ir::visit::visit_statement_operands(other, false, &mut |h| {
             check(h, pending, result)

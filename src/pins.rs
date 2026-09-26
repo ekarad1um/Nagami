@@ -1,24 +1,16 @@
-//! Static access, carried in the IR.  WGSL's resource interface is
-//! syntactic: an entry point statically accesses a binding whose name
-//! appears anywhere in its call graph - dead code, a phony `_ = x;` - and
-//! an automatic pipeline layout lists exactly those.  The passes see
-//! values, so a dead read dies, and with it the access.  naga keeps
-//! `_ = x;` as a NAMED expression (`phony`), which its compactor roots and
-//! its analyzer counts as a use; a pin is that form - a named bare
-//! `GlobalVariable` of a host-visible global - planted in every function
-//! for every global its call graph references ([`plant`]), so the access
-//! outlives whatever the passes delete: the driver's clear of the front
-//! end's names keeps pins ([`retain`]), the arena rebuild roots them,
-//! compaction roots them and their globals.  The emitter prints `_=N;` for
-//! a pin whose function's text mentions the global nowhere else and whose
-//! callees' call graphs do not reach it, decided from what the text
-//! rendered, never from a model of it; the interface check reads the
-//! arena, so a shipped text has every access its input had.
+//! Static access, carried in the IR.  An entry point statically accesses every binding named
+//! anywhere in its call graph (dead code, a phony `_ = x;`), and an automatic pipeline layout
+//! lists exactly those; the passes see values, so a dead read would take its access with it.
+//! naga keeps `_ = x;` as a named expression (`phony`), which its compactor roots and its analyzer
+//! counts as a use.  A pin is that form, a named bare `GlobalVariable` of a host-visible global,
+//! planted in every function for every global its call graph references ([`plant`]) and kept
+//! through the driver's clear of the front end's names ([`retain`]).  The emitter prints only the
+//! pins its text needs (`_=&N;`); the interface check reads the arena, so a shipped text keeps
+//! every access its input had.
 //!
-//! An immediate admits `READ` only, so its bare named reference (a `QUERY`
-//! use) is invalid IR; its pin is the named `Load` of it, what `_ = pc;`
-//! lowers to, in no `Emit` range, which naga accepts of an expression
-//! nothing consumes.
+//! An immediate admits `READ` only, so its bare named reference (a `QUERY` use) is invalid IR; its
+//! pin is the named `Load` of it, what `_ = pc;` lowers to, in no `Emit` range, which naga accepts
+//! for an expression nothing consumes.
 
 use crate::handle_set::HandleSet;
 use crate::interface::{StaticUses, host_visible};
@@ -86,8 +78,7 @@ fn first_pins(
     first
 }
 
-/// The pins of `function`, one per global (its first pin) in the globals'
-/// order.
+/// The pins of `function`, one per global (its first) in the globals' order.
 pub(crate) fn of(
     globals: &naga::Arena<naga::GlobalVariable>,
     function: &naga::Function,
@@ -108,9 +99,8 @@ pub(crate) fn retain(globals: &naga::Arena<naga::GlobalVariable>, function: &mut
         .retain(|&handle, _| pin_shape(globals, expressions, handle).is_some());
 }
 
-/// Plant the pins of every function: its call graph's host-visible static
-/// uses, as the interface check will read them.  Idempotent.  The arenas
-/// grow, so the module's `ModuleInfo` is computed after this.
+/// Plant the pins of every function, its call graph's host-visible static uses; idempotent.  The
+/// arenas grow, so the `ModuleInfo` is computed after this.
 pub(crate) fn plant(module: &mut naga::Module) {
     let mut planned = Vec::with_capacity(module.functions.len() + module.entry_points.len());
     {
@@ -148,8 +138,7 @@ pub(crate) fn plant(module: &mut naga::Module) {
     );
 }
 
-/// Of `uses`, the host-visible globals `function` has no pin for, in the
-/// globals' order.
+/// Of `uses`, the host-visible globals `function` has no pin for, in the globals' order.
 fn missing_pins(
     globals: &naga::Arena<naga::GlobalVariable>,
     function: &naga::Function,

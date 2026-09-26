@@ -1,49 +1,39 @@
-//! Error type for the minification pipeline; the [`Display`] formats are a
-//! stable part of the public surface.
+//! The error type of [`crate::run`] and [`crate::run_module`].
 
 use std::fmt::{Display, Formatter};
 
-/// Errors that can occur during WGSL minification.
-///
-/// `Parse` carries naga's codespan rendering, which begins with `error: `
-/// and quotes the source; `Validation` typically carries naga's message
-/// chain on one line, followed by ` --> wgsl:LINE:COLUMN` lines when the
-/// module was checked against its text.  [`Display`] adds no prefix to
-/// either; `Emit` and `Io` carry bare strings shown as `emit error: {msg}`
-/// and `I/O error: {msg}`.  These formats are public surface, parsed
-/// verbatim downstream and locked by a snapshot test.
+/// A minification failure.  [`Display`] is stable public surface, parsed verbatim downstream:
+/// `Parse` and `Validation` print their message bare, `Emit` and `Io` as `emit error: {msg}` and
+/// `I/O error: {msg}`.
 #[derive(Debug)]
 pub enum Error {
-    /// WGSL source could not be parsed.
+    /// naga could not parse the source or the preamble.
     Parse(ParseDiagnostic),
-    /// The naga IR failed validation.
+    /// A module failed validation or a check, or a pass broke it.  A naga validation error is its
+    /// chain on one line, then, where a text was checked, one ` --> wgsl:LINE:COLUMN LABEL` line
+    /// per labelled span.
     Validation(String),
-    /// WGSL code generation (emit) failed.
+    /// No valid text could be written: a writer failed, or the preamble cannot take the body.
     Emit(String),
     /// A filesystem or I/O operation failed.
     Io(String),
 }
 
-/// A parse failure: naga's rendered diagnostic plus, when it labels a span,
-/// the first label's position in the text handed to [`crate::run`] (the
-/// directives `run` injects and a spliced preamble are subtracted out;
-/// `None` for a span inside either, or a diagnostic without a label).  A
-/// preamble that fails to parse on its own is labelled `<preamble>` and
-/// positioned in the preamble as `run` preprocessed it, injected directive
-/// lines included.  The message renders the text naga parsed, so its own
-/// line numbers count any injected directive lines; `location` is the one
-/// to show.
+/// A parse failure.
 #[derive(Debug)]
 pub struct ParseDiagnostic {
-    /// naga's codespan rendering.
+    /// naga's codespan rendering (`error: ...`, the source quoted) of the text it parsed, whose
+    /// line numbers count the lines [`crate::run`] adds (injected directives, a preamble): show
+    /// `location` instead.
     pub message: String,
-    /// 1-based line and byte column.
+    /// 1-based line and byte column of the first label in the text passed to [`crate::run`];
+    /// `None` without a label or for one in injected or preamble text.  A preamble failing on its
+    /// own (labelled `<preamble>`) counts in the preamble as preprocessed, injected lines included.
     pub location: Option<naga::SourceLocation>,
 }
 
 impl Error {
-    /// Source position of a [`Error::Parse`] label; see [`ParseDiagnostic`]
-    /// for which text it counts in.
+    /// A parse error's [`ParseDiagnostic::location`].
     pub fn location(&self) -> Option<naga::SourceLocation> {
         match self {
             Error::Parse(d) => d.location,
@@ -51,8 +41,7 @@ impl Error {
         }
     }
 
-    /// Stable category label for log scraping: `parse`, `validation`,
-    /// `emit` or `io`.
+    /// Stable category label: `parse`, `validation`, `emit` or `io`.
     pub fn kind(&self) -> &'static str {
         match self {
             Error::Parse(_) => "parse",
@@ -94,7 +83,6 @@ impl From<std::io::Error> for Error {
 mod tests {
     use super::*;
 
-    /// Drift in any format or label is a breaking change to the public surface.
     #[test]
     fn display_and_kind_snapshot() {
         let cases = [

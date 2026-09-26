@@ -1,17 +1,13 @@
-//! Identifier rename: every user-chosen identifier the pipeline may touch
-//! gets a short generated name, deterministic and collision-free against
-//! WGSL reserved words and preserved symbols.  Struct type and member names
-//! are renamed by the generator (naga's `UniqueArena<Type>` is immutable
-//! mid-pipeline); this pass covers the mutable arenas: globals, constants,
-//! overrides, functions, arguments, and locals.
+//! Identifier rename: every user-chosen identifier the pipeline may touch gets a short generated
+//! name, deterministic and collision-free against WGSL reserved words and preserved symbols. The
+//! generator renames struct types and members (naga's `UniqueArena<Type>` is immutable
+//! mid-pipeline); this pass covers globals, constants, overrides, functions, arguments and locals.
 //!
-//! Name length grows with the number of identifiers (52 single-character
-//! names, then two-character, ...), so identifiers are ranked by occurrence
-//! weight (declaration plus in-body references) and named heaviest-first,
-//! which minimises total identifier bytes by the rearrangement inequality.
-//! Every identifier still gets a globally distinct name, so the SET of names
-//! drawn is independent of the order and no downstream generator decision
-//! (struct types, aliases, and extracted literals avoiding the pool) shifts.
+//! Names lengthen with the identifier count (52 single letters, then pairs), so identifiers are
+//! ranked by occurrence weight (declaration plus in-body references) and named heaviest-first,
+//! minimising total identifier length by the rearrangement inequality. Every identifier still
+//! gets a distinct name, so the set drawn is independent of the order and no generator decision
+//! (struct types, aliases and extracted literals avoiding the pool) shifts.
 
 use std::collections::HashSet;
 
@@ -22,13 +18,8 @@ use crate::name_gen;
 use crate::passes::expr_util::live_expression_ref_counts;
 use crate::pipeline::{Pass, PassContext};
 
-/// `preserve` lists names kept verbatim; `mangle` extends renaming to
-/// constants and overrides.  `by_render` weighs the names by the text:
-/// the pass renders the module under a provisional plan and ranks by the
-/// occurrences the emitter produced, where the IR census counts a value
-/// the emitter inlines at several uses once.  The tail's instance, whose
-/// names ship, weighs so; a re-parse of its text references each inlined
-/// copy separately and so counts what it rendered, and names it the same.
+/// The rename pass: `preserve` names stay verbatim, `mangle` extends renaming to constants and
+/// overrides.
 #[derive(Debug)]
 pub struct RenamePass {
     preserve: HashSet<String>,
@@ -37,8 +28,7 @@ pub struct RenamePass {
 }
 
 impl RenamePass {
-    /// A pass from the user-facing `preserve_symbols` and the resolved
-    /// `mangle` flag, weighing by the IR census.
+    /// A pass weighing by the IR census, from `Config::preserve_symbols` and `Config::mangle()`.
     pub fn new(preserve_symbols: Vec<String>, mangle: bool) -> Self {
         Self {
             preserve: preserve_symbols.into_iter().collect(),
@@ -47,7 +37,10 @@ impl RenamePass {
         }
     }
 
-    /// [`Self::new`], weighing by the text (`by_render`).
+    /// [`Self::new`], weighing by the text: the pass renders the module under a provisional plan
+    /// and ranks by the emitted occurrences, where the IR census counts once a value the emitter
+    /// inlines at several uses. The tail's instance, whose names ship, weighs so: a re-parse of
+    /// its text counts each inlined copy as rendered, and so names it the same.
     pub fn by_render(preserve_symbols: Vec<String>, mangle: bool) -> Self {
         Self {
             by_render: true,
@@ -61,13 +54,22 @@ impl Pass for RenamePass {
         "rename_identifiers"
     }
 
+    /// Names only: compaction reads a name to root a preserved declaration or a named override,
+    /// and a rename moves no preserved name and unnames nothing.
+    fn keeps_canonical_form(&self) -> bool {
+        true
+    }
+
+    fn renames_only(&self) -> bool {
+        true
+    }
+
     fn run(&mut self, module: &mut naga::Module, ctx: &PassContext<'_>) -> Result<bool, Error> {
         let mut plan = plan_names(module, &self.preserve, self.mangle);
         if self.by_render {
-            // The provisional names only move a decision at a name-length
-            // boundary; a module the emitter declines keeps them.  The
-            // preamble's declarations are left out as the shipped render
-            // leaves them out, so the type spellings counted are its.
+            // The provisional names move a decision only at a name-length boundary; a module the
+            // emitter declines keeps them. The preamble's declarations are left out, as in the
+            // shipped render, so the counted spellings are its.
             let info = ctx.info(module)?;
             let options = crate::generator::GenerateOptions {
                 preamble_names: ctx
@@ -100,9 +102,8 @@ impl Pass for RenamePass {
     }
 }
 
-/// The names one sweep assigns, in rank order, before any is applied: a
-/// pass that prices a rewrite by the text rename will leave reads them
-/// here, and [`RenamePass::run`] applies them.
+/// The names one sweep assigns, in rank order, before any is applied: a pass pricing a rewrite by
+/// the text rename will leave reads them here.
 #[derive(Clone)]
 pub(crate) struct NamePlan {
     /// Heaviest first: `(target, weight, declaration sequence)`.
@@ -115,16 +116,13 @@ pub(crate) struct NamePlan {
     counter: usize,
 }
 
-/// Rank every renameable identifier of `module` by the IR census and
-/// draw its name.
+/// Rank every renameable identifier of `module` by the IR census and draw its name.
 pub(crate) fn plan_names(
     module: &naga::Module,
     preserve: &HashSet<String>,
     mangle: bool,
 ) -> NamePlan {
-    // Weights are structural (handle-based, name-independent), so the
-    // assignment is deterministic and idempotent at the convergence
-    // fixed point.
+    // Weights are handle-based, not name-based, so the assignment is idempotent at the fixed point.
     plan_names_weighed(module, preserve, mangle, compute_weights(module))
 }
 
@@ -137,8 +135,6 @@ pub(crate) fn plan_names_weighed(
 ) -> NamePlan {
     let mut used_names = collect_reserved_names(module, preserve, mangle);
 
-    // `seq` is the declaration-order tie-break, so equal weights get a
-    // stable assignment.
     let mut targets: Vec<(Target, usize, usize)> = Vec::new();
     let mut seq = 0usize;
 
@@ -151,10 +147,8 @@ pub(crate) fn plan_names_weighed(
             }
         }
         for (h, ov) in module.overrides.iter() {
-            // An `@id`-less override is identified to the host ONLY by
-            // its declaration name (the pipeline `constants` key), so
-            // renaming it breaks host specialization; it is reserved
-            // instead.
+            // An `@id`-less override is known to the host only by name (the pipeline `constants`
+            // key): it is reserved instead.
             if let Some(name) = ov.name.as_deref()
                 && ov.id.is_some()
                 && !preserve.contains(name)
@@ -173,9 +167,10 @@ pub(crate) fn plan_names_weighed(
         push_target(&mut targets, &mut seq, Target::Global(h), &weights);
     }
 
-    let module_scope: HashSet<&str> = name_gen::module_scope_names(module)
-        .chain(name_gen::type_names(module))
-        .collect();
+    let mut module_scope: HashSet<&str> = HashSet::new();
+    name_gen::for_each_module_name(module, true, &mut |name| {
+        module_scope.insert(name);
+    });
     for (fh, function) in module.functions.iter() {
         if !matches!(function.name.as_deref(), Some(n) if preserve.contains(n)) {
             push_target(&mut targets, &mut seq, Target::Function(fh), &weights);
@@ -204,8 +199,7 @@ pub(crate) fn plan_names_weighed(
         );
     }
 
-    // Heaviest first; `seq` is unique per target, so the order is total
-    // and independent of sort stability.
+    // Heaviest first, ties by declaration order; `seq` is unique, so the order is total.
     targets.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)));
 
     let mut counter = 0usize;
@@ -222,15 +216,13 @@ pub(crate) fn plan_names_weighed(
 }
 
 impl NamePlan {
-    /// Where a further target of `weight` ranks: after every target of at
-    /// least that weight, its sequence number being the largest.  The
-    /// targets stand heaviest first, so that is a partition point.
+    /// Where a further target of `weight` ranks: after every target of at least that weight, its
+    /// sequence number being the largest.
     fn rank_of_weight(&self, weight: usize) -> usize {
         self.targets.partition_point(|t| t.1 >= weight)
     }
 
-    /// Length of the draw at `rank`; the draw is fixed by the reserved set
-    /// alone, whoever takes it.
+    /// Length of the draw at `rank`, fixed by the reserved set alone, whoever takes it.
     fn draw_len(&self, rank: usize) -> usize {
         match self.names.get(rank) {
             Some(name) => name.len(),
@@ -238,24 +230,19 @@ impl NamePlan {
         }
     }
 
-    /// Length of the name a further target of `weight` would draw.
     pub(crate) fn name_len_at_weight(&self, weight: usize) -> usize {
         self.draw_len(self.rank_of_weight(weight))
     }
 
-    /// Bytes the existing targets pay when a further target of `weight`
-    /// joins: every target ranked below it moves one draw down the
-    /// sequence, which costs an occurrence per byte the draws lengthen.
-    /// The draws lengthen at the cliffs alone (the single letters run out
-    /// at the 52nd, the pairs some 3,300 draws later), so the sum has one
-    /// term per cliff at or below the rank: the weight of the target
-    /// standing on its edge.
+    /// What the existing targets pay when a further target of `weight` joins: every target ranked
+    /// below it moves one draw down, costing an occurrence per character its draw lengthens. Draws
+    /// lengthen only at the cliffs where a name length runs out, so the sum has one term per cliff
+    /// at or below the rank: the weight of the target on its edge.
     pub(crate) fn insertion_cost(&self, weight: usize) -> usize {
         let mut cost = 0;
         let mut rank = self.rank_of_weight(weight);
         while let Some(name) = self.names.get(rank) {
-            // The draws never shorten, so the run of this length ends at a
-            // partition point.
+            // Draws never shorten, so the run of this length ends at a partition point.
             let run = self.names[rank..].partition_point(|n| n.len() == name.len());
             let edge = rank + run - 1;
             cost += self.targets[edge].1 * (self.draw_len(edge + 1) - name.len());
@@ -267,8 +254,7 @@ impl NamePlan {
     /// Whether `other` gives every target the name this plan gives it,
     /// whatever their ranks: applying either yields the same module.
     pub(crate) fn spells_like(&self, other: &NamePlan) -> bool {
-        // The declaration sequence numbers the targets of one module the
-        // same in every plan, so it aligns two rankings without a map.
+        // `seq` numbers a module's targets alike in every plan, so it aligns two rankings.
         fn by_sequence(plan: &NamePlan) -> Vec<&str> {
             let mut names = vec![""; plan.targets.len()];
             for ((_, _, seq), name) in plan.targets.iter().zip(&plan.names) {
@@ -286,10 +272,9 @@ impl NamePlan {
         renamed
     }
 
-    /// Write the planned names into `module`; `true` when any slot
-    /// changed.  Module-scope renames are logged (locals are neither
-    /// unique nor host-visible), one batch per sweep so `record_batch` can
-    /// resolve swaps.
+    /// Write the planned names into `module`; `true` when any slot changed. Module-scope renames
+    /// are logged (locals are neither unique nor host-visible), one batch per sweep so
+    /// `record_batch` can resolve swaps.
     pub(crate) fn apply(
         self,
         module: &mut naga::Module,
@@ -364,13 +349,11 @@ enum Target {
     Local(Body, naga::Handle<naga::LocalVariable>),
 }
 
-/// A function body by position: free functions first, then entry points,
-/// the order of [`all_functions`] and of the generator's per-function
-/// caches; the per-body tables here are indexed by it.
+/// A function body by [`all_functions`] position (free functions, then entry points), which
+/// indexes the per-body tables here and the generator's per-function caches.
 pub(crate) type Body = usize;
 
-/// Names assigned this sweep, bucketed by arena so application is one
-/// `iter_mut` per arena; per body, by argument position and by local.
+/// Names assigned this sweep, bucketed by arena so application is one `iter_mut` per arena.
 struct AssignedNames {
     constant: HandleMap<naga::Constant, String>,
     over: HandleMap<naga::Override, String>,
@@ -416,8 +399,7 @@ impl AssignedNames {
     }
 }
 
-/// Occurrence weights; a missing key is a non-renameable handle and counts
-/// as 1.  Per body, by argument position and by local.
+/// Occurrence weights; a missing key is a non-renameable handle and counts as 1.
 #[derive(Default, Debug)]
 pub(crate) struct Weights {
     global: HandleMap<naga::GlobalVariable, usize>,
@@ -429,9 +411,8 @@ pub(crate) struct Weights {
 }
 
 impl Weights {
-    /// The declaration of every target and every call of a function: what
-    /// the text spells once per statement, whichever way the values in
-    /// the bodies render.
+    /// Every target's declaration and every call of a function: what the text spells once per
+    /// statement, however the values in the bodies render.
     pub(crate) fn declared(module: &naga::Module) -> Self {
         let mut w = Weights::default();
         for (h, _) in module.global_variables.iter() {
@@ -460,8 +441,7 @@ impl Weights {
         w
     }
 
-    /// `count` renderings of `expr` in `body`, for the target it names, if
-    /// any.
+    /// `count` renderings of `expr` in `body`, for the target it names, if any.
     pub(crate) fn reference(&mut self, body: Body, expr: &naga::Expression, count: usize) {
         if count == 0 {
             return;
@@ -508,16 +488,13 @@ fn enumerate_locals(
     targets: &mut Vec<(Target, usize, usize)>,
     seq: &mut usize,
 ) {
-    // naga gives each block-scoped shadowing `var` its own handle under the
-    // shared source name, so a preserved name is kept by its FIRST
-    // declaration only: two `var t` in one scope are invalid, and once
-    // `defer_vars` sinks one, reads silently re-bind.  A name a module-scope
-    // declaration or a struct type carries is never kept on a local: the IR
-    // has no declaration position, so a global read the source made before
-    // `var t` shadowed it (`let a = t; var t = 0u;`) re-binds to the kept
-    // local, and a constructor `S(..)` inlined into a kept `var S`'s scope
-    // calls the local.  Locals are not host-visible, so renaming one is
-    // always safe.
+    // naga gives each block-scoped shadowing `var` its own handle under the shared source name,
+    // so a preserved name is kept by its first declaration only: two `var t` in one scope are
+    // invalid, and once `defer_vars` sinks one, reads silently re-bind. A name a module-scope
+    // declaration or a struct type carries is never kept on a local: the IR has no declaration
+    // position, so a global read before `var t` shadowed it (`let a = t; var t = 0u;`) re-binds
+    // to the kept local, and a constructor `S(..)` inlined into a kept `var S`'s scope calls the
+    // local. Locals are not host-visible, so renaming one is always safe.
     fn keeps_name<'n>(
         kept: &mut HashSet<&'n str>,
         preserve: &HashSet<String>,
@@ -551,8 +528,7 @@ fn apply_name(slot: &mut Option<String>, name: Option<String>, changed: &mut boo
     }
 }
 
-/// [`apply_name`] that logs (old, new) for a NAMED slot; an unnamed slot
-/// gaining a name is synthetic and unlogged.
+/// [`apply_name`], logging `(old, new)` when the slot had a name; a first name is synthetic.
 fn apply_module_name(
     slot: &mut Option<String>,
     name: Option<String>,
@@ -585,14 +561,10 @@ fn apply_locals(
 
 // MARK: Occurrence weights
 
-/// Occurrence weights: the declaration plus every live reference in a
-/// function or entry body, mirroring the generator's per-function expression
-/// ref counts (for an inlined `GlobalVariable(g)` that count is the textual
-/// occurrences of `g`).  A size heuristic, not an exact count (module-scope
-/// initializers are not counted, and a value the emitter inlines at several
-/// uses spells its operands once per use): an imperfect weight only yields
-/// a longer name, never a collision, which the all-distinct draw alone
-/// guarantees.
+/// Occurrence weights: the declaration plus every live reference in a body, mirroring the
+/// generator's per-function expression ref counts. A heuristic, not an exact count (module-scope
+/// initializers go uncounted; a value the emitter inlines at several uses spells its operands per
+/// use): a wrong weight only lengthens a name, never collides, since every draw is distinct.
 fn compute_weights(module: &naga::Module) -> Weights {
     let mut w = Weights::declared(module);
     for (body, function) in all_functions(module).enumerate() {
@@ -604,7 +576,6 @@ fn compute_weights(module: &naga::Module) -> Weights {
     w
 }
 
-/// Call counts, so a frequently-called function earns a shorter name.
 fn count_calls(block: &naga::Block, calls: &mut HandleMap<naga::Function, usize>) {
     for_each_statement(block, &mut |stmt| {
         if let naga::Statement::Call { function, .. } = stmt {
@@ -613,20 +584,14 @@ fn count_calls(block: &naga::Block, calls: &mut HandleMap<naga::Function, usize>
     });
 }
 
-/// The names one rename sweep may not mint.  With `mangle = false`,
-/// constant, override, struct type and member names stay verbatim and are
-/// reserved.  With `mangle = true` the sweep rewrites constants and
-/// overrides, and reserving the previous sweep's assignments would shift
-/// every later assignment one slot into a two-sweep oscillation that never
-/// converges; the generator mints struct type and member names clear of
-/// this pass's assignments, and reserving the source's would make a
-/// re-minify skip the letters the previous run minted for them, shifting
-/// every later assignment by one.  Every preserve-listed name is reserved
-/// unconditionally, including names absent from every arena (a preamble
-/// binding a prior pass pruned): the scans see only surviving names, and a
-/// re-minted preamble name would make the generator suppress that body
-/// declaration as preamble-owned and rebind every reference to the host's
-/// binding.
+/// The names one rename sweep may not mint. Without `mangle`, constant, override, struct type and
+/// member names stay verbatim and are reserved. With it, reserving the previous sweep's constant
+/// and override names would shift every later assignment one slot, a two-sweep oscillation, and
+/// reserving the source's struct names (which the generator re-mints clear of this pass's) would
+/// make a re-minify skip the letters the previous run minted, shifting every assignment by one.
+/// Every preserved name is reserved even when no arena holds it (a preamble binding a pass
+/// pruned): re-minted, the generator would suppress that body declaration as preamble-owned and
+/// rebind every reference to the host's binding.
 fn collect_reserved_names(
     module: &naga::Module,
     preserve: &HashSet<String>,
@@ -649,8 +614,6 @@ fn collect_reserved_names(
             }
         }
     } else {
-        // `@id`-less overrides keep their name (the host's pipeline-constant
-        // key).
         for (_, ov) in module.overrides.iter() {
             if let Some(name) = ov.name.as_deref()
                 && ov.id.is_none()
@@ -660,15 +623,12 @@ fn collect_reserved_names(
         }
     }
 
-    // Entry-point names are host-referenced.
     for entry in module.entry_points.iter() {
         reserved.insert(entry.name.clone());
     }
 
-    // Source struct type and member names, without mangling only: the
-    // generator then emits them verbatim, so minting one for a global /
-    // function / local would put two same-named symbols in the output
-    // (round-trip validation catches it, but compaction silently halves).
+    // Source struct type and member names ship verbatim without mangling; minting one elsewhere
+    // would put two same-named symbols in the output.
     if !mangle {
         for (_, ty) in module.types.iter() {
             if let Some(name) = ty.name.as_deref() {
@@ -684,12 +644,10 @@ fn collect_reserved_names(
         }
     }
 
-    // `A` / `B` / `C` are predeclared cooperative-matrix role names in the
-    // `coop_mat<T, role>` type argument.  The generator cannot emit those
-    // types, so such modules fall back to naga's wgsl-out, which spells the
-    // role literally, and a declaration minted onto one makes naga re-read
-    // the role position as that declaration and reject the fallback.  Gated
-    // on actual usage since these are the cheapest names.
+    // `A` / `B` / `C` are the predeclared roles of `coop_mat<T, role>`. The generator cannot emit
+    // those types, so such modules fall back to naga's WGSL writer, which spells the role
+    // literally; a declaration minted onto one makes naga read the role as that declaration and
+    // reject the fallback. Gated on use: these are the cheapest names.
     if module
         .types
         .iter()
@@ -850,8 +808,6 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn cooperative_matrix_reserves_role_enumerants() {
-        // The naga wgsl-out fallback spells the role literally, so a
-        // declaration minted onto `A` / `B` / `C` collides with it.
         let source = "enable wgpu_cooperative_matrix;\n\
             var<private> a: coop_mat8x8<f32, A>;\n\
             var<private> bb: coop_mat8x8<f32, B>;\n\
@@ -882,8 +838,6 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn non_coop_module_leaves_role_enumerants_free() {
-        // Reserved ONLY for coop modules, so every other module keeps the
-        // cheapest names.
         let source = "var<private> some_long_global: f32 = 1.0;\n\
             @compute @workgroup_size(1) fn main() { some_long_global = some_long_global + 1.0; }";
         let module = naga::front::wgsl::parse_str(source).expect("source should parse");
@@ -894,8 +848,6 @@ fn fs_main() -> @location(0) vec4f {
         );
     }
 
-    /// The source read the global before the local shadowed it; a kept
-    /// `var t` re-binds that read to itself (`for(;t<t;)`).
     #[test]
     fn preserved_module_name_is_never_kept_on_a_local() {
         let source = r#"
@@ -927,8 +879,6 @@ fn f() -> u32 {
         );
     }
 
-    /// A local sharing a preserved STRUCT TYPE name shadows the type; a
-    /// constructor inlining moves into its scope would call the local.
     #[test]
     fn preserved_type_name_is_never_kept_on_a_local() {
         let source = r#"
@@ -997,8 +947,7 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn assigns_shortest_name_to_most_referenced_identifier() {
-        // `hot` is declared LAST yet read five times; only weight-sorted
-        // assignment gives it "A".
+        // `hot` is declared last, so only the weight sort gives it `A`.
         let source = r#"
 var<private> cold_a: f32 = 1.0;
 var<private> cold_b: f32 = 2.0;
@@ -1102,8 +1051,7 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn no_collision_with_unrenamed_constant_names() {
-        // The constant `A` is exactly the first generated name, so the sweep
-        // must skip past it.
+        // The constant `A` is the first generated name.
         let source = r#"
 const A: f32 = 1.0;
 var<private> long_global_name: f32 = 2.0;
@@ -1140,7 +1088,6 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn mangle_rename_is_idempotent() {
-        // Otherwise the convergence loop oscillates between two assignments.
         let source = r#"
 const LONG_CONST_A: f32 = 1.0;
 const LONG_CONST_B: f32 = 2.0;
@@ -1177,11 +1124,9 @@ fn fs_main() -> @location(0) vec4f {
         assert_eq!(names1, names2, "names must be identical across runs");
     }
 
-    /// A deferred `var t = init;` spells `t` once where the IR holds the
-    /// declaration and the initialising store: by the census `t` (5)
-    /// outranks a global read three times (4), by the text they tie and
-    /// the global, declared first, takes the first name - as the re-parse
-    /// of the text will rank them.
+    /// A deferred `var t = init;` spells `t` once where the IR holds a declaration and a store: by
+    /// the census `t` (5) outranks the global (4), by the text they tie and the global, declared
+    /// first, takes the first name, as a re-parse of the text ranks them.
     #[test]
     fn the_tail_ranks_names_by_what_the_text_spells() {
         let source = "var<private> g: f32;\
@@ -1213,11 +1158,8 @@ fn fs_main() -> @location(0) vec4f {
         );
     }
 
-    // MARK: Struct-name reservation regression
+    // MARK: Struct-name reservation
 
-    /// Without mangling the generator keeps source struct names verbatim, so
-    /// a minted name colliding with one puts two same-named symbols in the
-    /// WGSL.
     #[test]
     fn reserves_source_struct_type_names_without_mangle() {
         let src = r#"
@@ -1248,10 +1190,6 @@ fn h(p: f32, q: f32, r: f32) -> A {
         );
     }
 
-    /// Under `mangle = true` the generator mints struct type and member
-    /// names clear of the pass's assignments, so reserving the source's
-    /// would cost letters and, on a re-minify, idempotence
-    /// ([`collect_reserved_names`]).
     #[test]
     fn does_not_reserve_source_struct_type_names_with_mangle() {
         let src = r#"
@@ -1274,9 +1212,6 @@ struct A { x: f32 }
         );
     }
 
-    /// A further target draws the name at its weight's rank; past the 52nd
-    /// single letter the draws lengthen, and every target ranked below the
-    /// newcomer pays an occurrence per byte its own draw grows.
     #[test]
     fn a_planned_name_and_what_the_others_pay_for_it() {
         let mut src = String::new();
@@ -1297,10 +1232,7 @@ struct A { x: f32 }
         assert_eq!(plan.insertion_cost(2), 1);
     }
 
-    /// The cliff sum is the sum over every target ranked below the
-    /// newcomer of its weight times the bytes its draw grows, at every
-    /// weight; here the edge of the single letters is held by a heavy
-    /// target and two-letter draws follow it.
+    /// The cliff sum equals the brute-force sum over every target ranked below the newcomer.
     #[test]
     fn the_insertion_cost_is_the_weight_on_each_cliff() {
         let mut src = String::new();
@@ -1341,9 +1273,6 @@ struct A { x: f32 }
         assert_eq!(plan.insertion_cost(2), 0);
     }
 
-    /// naga gives each block-scoped shadowing `var` its own handle under the
-    /// shared source name; a preserved name is kept by the first declaration
-    /// only, or both keep it and one scope ends up declaring it twice.
     #[test]
     fn a_preserved_name_is_kept_by_one_declaration_only() {
         let source = r#"

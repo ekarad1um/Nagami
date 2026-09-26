@@ -1,7 +1,7 @@
-//! Short-identifier generator for the rename and mangling passes: bijective
-//! numeration over a const-sorted table of every WGSL keyword, reserved
+//! Short identifiers for renaming: bijective numeration, skipping every WGSL keyword, reserved
 //! word, predeclared type and built-in function.
 
+use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 
 const RESERVED_SORTED_LEN: usize = WGSL_RESERVED.len() + WGSL_PREDECLARED.len();
@@ -21,13 +21,9 @@ const fn const_str_lt(a: &str, b: &str) -> bool {
     a.len() < b.len()
 }
 
-/// Both source tables merged and sorted in const-eval, so [`is_reserved`]
-/// is a `binary_search` over a `.rodata` array with no runtime init.
-/// Binary search beats a `HashSet` here: the hot caller probes 1-3
-/// character identifiers, where SipHash setup dwarfs the ~9 compares that
-/// short-circuit on the first byte.  The source arrays stay in curated,
-/// categorised order; the sorted, duplicate-free invariant is enforced at
-/// compile time by the `const _` assertion.
+/// Both tables merged and sorted in const eval, so [`is_reserved`] binary-searches a `.rodata`
+/// array: cheaper than hashing the short names it probes, whose compares end at the first byte.
+/// The sources keep their curated order.
 const RESERVED_SORTED: [&str; RESERVED_SORTED_LEN] = {
     let mut arr: [&str; RESERVED_SORTED_LEN] = [""; RESERVED_SORTED_LEN];
     let mut i = 0;
@@ -40,8 +36,7 @@ const RESERVED_SORTED: [&str; RESERVED_SORTED_LEN] = {
         arr[WGSL_RESERVED.len() + j] = WGSL_PREDECLARED[j];
         j += 1;
     }
-    // Insertion sort: N < 400, so ~125k byte-compares at compile time is
-    // negligible.
+    // Insertion sort: quadratic, but at compile time.
     let mut k = 1;
     while k < RESERVED_SORTED_LEN {
         let mut m = k;
@@ -56,9 +51,7 @@ const RESERVED_SORTED: [&str; RESERVED_SORTED_LEN] = {
     arr
 };
 
-/// Strictly ascending adjacent pairs prove sorted and duplicate-free; a
-/// duplicate in either source array fails the build instead of degrading
-/// `binary_search`.
+/// Sorted and duplicate-free, or the build fails.
 const _: () = {
     let mut i = 1;
     while i < RESERVED_SORTED_LEN {
@@ -531,66 +524,62 @@ const WGSL_PREDECLARED: &[&str] = &[
 
 // MARK: Module name census
 
-/// Every named module-scope declaration the rename pass owns; types and
-/// struct members are the generator's namespace.
-pub(crate) fn module_scope_names(module: &naga::Module) -> impl Iterator<Item = &str> {
-    module
-        .constants
-        .iter()
-        .filter_map(|(_, c)| c.name.as_deref())
-        .chain(
-            module
-                .overrides
-                .iter()
-                .filter_map(|(_, o)| o.name.as_deref()),
-        )
-        .chain(
-            module
-                .global_variables
-                .iter()
-                .filter_map(|(_, g)| g.name.as_deref()),
-        )
-        .chain(
-            module
-                .functions
-                .iter()
-                .filter_map(|(_, f)| f.name.as_deref()),
-        )
-        .chain(module.entry_points.iter().map(|ep| ep.name.as_str()))
+/// Every named module-scope declaration the rename pass owns, then with `types` every type name
+/// (the generator's namespace).  A callback, not an iterator: each caller's adapters would
+/// instantiate the chain again.
+pub(crate) fn for_each_module_name<'m>(
+    module: &'m naga::Module,
+    types: bool,
+    name: &mut dyn FnMut(&'m str),
+) {
+    let names = module.constants.iter().map(|(_, c)| &c.name);
+    let names = names.chain(module.overrides.iter().map(|(_, o)| &o.name));
+    let names = names.chain(module.global_variables.iter().map(|(_, g)| &g.name));
+    let names = names.chain(module.functions.iter().map(|(_, f)| &f.name));
+    for n in names.flatten() {
+        name(n);
+    }
+    for ep in &module.entry_points {
+        name(&ep.name);
+    }
+    if types {
+        for (_, ty) in module.types.iter() {
+            if let Some(n) = &ty.name {
+                name(n);
+            }
+        }
+    }
 }
 
-pub(crate) fn type_names(module: &naga::Module) -> impl Iterator<Item = &str> {
-    module.types.iter().filter_map(|(_, ty)| ty.name.as_deref())
+pub(crate) fn for_each_struct_member_name<'m>(
+    module: &'m naga::Module,
+    name: &mut dyn FnMut(&'m str),
+) {
+    for (_, ty) in module.types.iter() {
+        if let naga::TypeInner::Struct { members, .. } = &ty.inner {
+            for n in members.iter().filter_map(|m| m.name.as_deref()) {
+                name(n);
+            }
+        }
+    }
 }
 
-pub(crate) fn struct_member_names(module: &naga::Module) -> impl Iterator<Item = &str> {
-    module
-        .types
-        .iter()
-        .flat_map(|(_, ty)| match &ty.inner {
-            naga::TypeInner::Struct { members, .. } => members.as_slice(),
-            _ => &[],
-        })
-        .filter_map(|m| m.name.as_deref())
-}
-
-/// Argument and local-variable names of one function body; a module-scope
-/// name minted equal to one would be shadowed inside that function.
-pub(crate) fn function_local_names(func: &naga::Function) -> impl Iterator<Item = &str> {
-    func.arguments
-        .iter()
-        .filter_map(|a| a.name.as_deref())
-        .chain(
-            func.local_variables
-                .iter()
-                .filter_map(|(_, l)| l.name.as_deref()),
-        )
+/// Argument and local names, which shadow a module-scope name minted equal to one.
+pub(crate) fn for_each_local_name<'f>(func: &'f naga::Function, name: &mut dyn FnMut(&'f str)) {
+    for n in func.arguments.iter().filter_map(|a| a.name.as_deref()) {
+        name(n);
+    }
+    for (_, local) in func.local_variables.iter() {
+        if let Some(n) = local.name.as_deref() {
+            name(n);
+        }
+    }
 }
 
 // MARK: Name generation
 
-/// Bijective numeration (first char from 52 letters, later chars from 63
-/// symbols), so distinct counters give distinct names.
+/// Bijective numeration over [`FIRST_LETTERS`], then [`NEXT_LETTERS`]: distinct counters give
+/// distinct names.
 fn name_from_counter(counter: usize) -> String {
     let mut id = counter;
     let mut name = String::from(FIRST_LETTERS[id % FIRST_LETTERS.len()]);
@@ -641,16 +630,13 @@ pub fn next_name_insert(counter: &mut usize, used: &mut HashSet<String>) -> Stri
 
 // MARK: Short-name scope
 
-/// How many of the generator's first names a [`ShortNames`] tracks: the
-/// single letters and the two-letter names through the `..i` series, more
-/// than a module and the locals of its functions together hold.
+/// How many of the generator's first names a [`ShortNames`] tracks: the single letters and the
+/// two-letter names through the `..i` series, more than a module and its locals hold.
 const SHORT_NAMES: usize = 1024;
 
-/// Which of the generator's first [`SHORT_NAMES`] names a scope holds, so
-/// the shortest free name is a word scan instead of an allocation and a
-/// hash probe per name walked past.  Exact: the first clear bit that is
-/// not a reserved word is what [`next_name_unique`] returns, and a scope
-/// holding every short name searches on past them through the full sets.
+/// Which of the generator's first [`SHORT_NAMES`] names a scope holds, so the shortest free name
+/// is a word scan, not a hash probe per name walked past.  Exact: the first clear bit that is not
+/// a reserved word is what [`next_name_unique`] returns.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ShortNames([u64; SHORT_NAMES / 64]);
 
@@ -688,9 +674,8 @@ impl ShortNames {
     }
 }
 
-/// The counter [`name_from_counter`] maps to `name`, when below
-/// [`SHORT_NAMES`]; a name past the width or outside the alphabet (a
-/// leading `_`) has no bit.
+/// The counter [`name_from_counter`] maps to `name`, when below [`SHORT_NAMES`]; a longer name or
+/// one outside the alphabet (a leading `_`) has no bit.
 fn short_counter(name: &str) -> Option<usize> {
     let mut chars = name.chars();
     let first = chars
@@ -713,6 +698,9 @@ fn short_counter(name: &str) -> Option<usize> {
 pub(crate) struct NameScope {
     short: ShortNames,
     all: HashSet<String>,
+    /// The counter below which every name past the short ones is in `all`, where the search past
+    /// them resumes; names are only added, so it only rises (restarting would be quadratic).
+    long_floor: std::cell::Cell<usize>,
 }
 
 impl NameScope {
@@ -742,16 +730,17 @@ impl FromIterator<String> for NameScope {
     }
 }
 
-/// One function's argument and local names, which shadow a module-scope
-/// name minted equal to one of them.
+/// One function's argument and local names.
 pub(crate) struct LocalNames<'a> {
     short: ShortNames,
+    /// Every name, merged into one set per search past the short names.
     names: Vec<&'a str>,
 }
 
 impl<'a> LocalNames<'a> {
     pub(crate) fn of(func: &'a naga::Function) -> Self {
-        let names: Vec<&str> = function_local_names(func).collect();
+        let mut names: Vec<&str> = Vec::new();
+        for_each_local_name(func, &mut |name| names.push(name));
         let mut short = ShortNames::default();
         for name in &names {
             short.insert(name);
@@ -760,10 +749,8 @@ impl<'a> LocalNames<'a> {
     }
 }
 
-/// The shortest name free in `scope` and in the `locals` of every
-/// function `in_scope` selects: the first clear bit of their
-/// [`ShortNames`], or, once every short name is taken, the first name
-/// past them that no set holds.
+/// The shortest name free in `scope` and the `locals` of every function `in_scope` selects: the
+/// first clear bit of their [`ShortNames`], else the first longer name no set holds.
 pub(crate) fn shortest_free_name(
     scope: &NameScope,
     locals: &[LocalNames<'_>],
@@ -777,14 +764,27 @@ pub(crate) fn shortest_free_name(
     if let Some(name) = short.first_free() {
         return name;
     }
-    let mut counter = SHORT_NAMES;
+    // One merged set: a probe per candidate, not one per function per candidate.
+    let taken: FxHashSet<&str> = selected()
+        .flat_map(|(_, function)| function.names.iter().copied())
+        .collect();
+    let mut counter = scope.long_floor.get().max(SHORT_NAMES);
+    // The floor passes only names the scope itself holds: a local's name is
+    // free for another selection of functions.
+    let mut raise_floor = true;
     loop {
         let name = next_name(&mut counter);
-        if !scope.all.contains(&name)
-            && !selected().any(|(_, function)| function.names.contains(&name.as_str()))
-        {
-            return name;
+        if scope.all.contains(&name) {
+            if raise_floor {
+                scope.long_floor.set(counter);
+            }
+            continue;
         }
+        if taken.contains(name.as_str()) {
+            raise_floor = false;
+            continue;
+        }
+        return name;
     }
 }
 
@@ -834,9 +834,7 @@ mod tests {
         assert!(used.contains("A"));
     }
 
-    /// The bit set mirrors the counter for the first `SHORT_NAMES` names:
-    /// each maps back to its counter, and a reserved one among them
-    /// (`if`) is skipped as `next_name` skips it.
+    /// `if`, a reserved short name, is skipped as `next_name` skips it.
     #[test]
     fn short_names_mirror_the_counter() {
         for counter in 0..SHORT_NAMES {
@@ -857,8 +855,6 @@ mod tests {
         );
     }
 
-    /// The scan dodges the scope and the locals it is given, and a scope
-    /// holding every short name searches on past them, locals included.
     #[test]
     fn the_shortest_free_name_scans_then_searches() {
         let module = naga::front::wgsl::parse_str(&format!(
@@ -916,7 +912,6 @@ mod tests {
     #[test]
     fn extended_builtin_names_are_reserved() {
         for name in &[
-            // atomic
             "atomicAdd",
             "atomicAnd",
             "atomicCompareExchangeWeak",
@@ -928,14 +923,12 @@ mod tests {
             "atomicStore",
             "atomicSub",
             "atomicXor",
-            // texture atomics
             "textureAtomicAdd",
             "textureAtomicAnd",
             "textureAtomicMax",
             "textureAtomicMin",
             "textureAtomicOr",
             "textureAtomicXor",
-            // subgroup
             "subgroupAdd",
             "subgroupAll",
             "subgroupAnd",
@@ -958,12 +951,10 @@ mod tests {
             "subgroupShuffleUp",
             "subgroupShuffleXor",
             "subgroupXor",
-            // quad
             "quadBroadcast",
             "quadSwapDiagonal",
             "quadSwapX",
             "quadSwapY",
-            // ray query
             "rayQueryConfirmIntersection",
             "rayQueryGenerateIntersection",
             "rayQueryGetCandidateIntersection",
@@ -971,14 +962,11 @@ mod tests {
             "rayQueryInitialize",
             "rayQueryProceed",
             "rayQueryTerminate",
-            // ray query predeclared types
             "ray_query",
             "acceleration_structure",
             "RayDesc",
             "RayIntersection",
-            // synchronization
             "textureBarrier",
-            // data packing (8-bit packed integer ops) + clamp-to-edge sample
             "pack4xI8",
             "pack4xI8Clamp",
             "pack4xU8",
@@ -994,7 +982,6 @@ mod tests {
         }
     }
 
-    /// A duplicate in the hand-maintained list usually masks an omission.
     #[test]
     fn predeclared_list_has_no_duplicates() {
         let mut seen = HashSet::new();

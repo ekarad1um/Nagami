@@ -1,13 +1,8 @@
-//! Scope-aware hash map with `O(in-scope writes)` restoration.
-//!
-//! Dominance-scoped passes (CSE canonicals, known local values, cached
-//! loads) would otherwise clone the whole map at every control-flow
-//! boundary: `O(map_size * branches)`.  Here every write appends its
-//! prior value to an undo log; a scope records the log length on entry
-//! and pops back to it on exit.
-//!
-//! Invariant: rolling back to a checkpoint yields a map observationally
-//! equal to the one present when the checkpoint was taken.
+//! Scope-aware hash map with `O(in-scope writes)` restoration, where a dominance-scoped pass
+//! (known local values, cached loads) would otherwise clone the map at every control-flow
+//! boundary: every write logs its prior value, and a scope records the log length on entry and
+//! pops back to it on exit.  Rolling back to a checkpoint yields a map observationally equal to
+//! the one it was taken from.
 
 use rustc_hash::FxHashMap;
 use std::hash::Hash;
@@ -49,11 +44,8 @@ impl<K: Eq + Hash + Clone, V: Clone> ScopedMap<K, V> {
         self.undo.len()
     }
 
-    /// Restore the map to its state at `checkpoint`.
-    ///
-    /// Asserts in release too: a checkpoint from another instance or one
-    /// already popped past would otherwise silently leave dataflow acting
-    /// on a stale map.
+    /// Restore the map to its state at `checkpoint`; asserts in release too, as a foreign or
+    /// already-popped checkpoint would leave dataflow acting on a stale map.
     pub(crate) fn rollback_to(&mut self, checkpoint: usize) {
         assert!(
             checkpoint <= self.undo.len(),
@@ -77,10 +69,8 @@ impl<K: Eq + Hash + Clone, V: Clone> ScopedMap<K, V> {
         &self.map
     }
 
-    /// Logged clear: rollback reinstates everything.  Built for loop
-    /// handlers, where body and continuing must start from an empty map
-    /// (iteration count unknown) yet pre-loop entries return afterwards;
-    /// per-key `remove` would cost a second lookup and a key clone each.
+    /// Logged clear, which rollback reinstates: a loop's body and continuing start empty while
+    /// pre-loop entries return after it; cheaper than a per-key `remove`.
     pub(crate) fn drain_logged(&mut self) {
         self.undo.reserve(self.map.len());
         for (k, v) in self.map.drain() {
@@ -88,9 +78,8 @@ impl<K: Eq + Hash + Clone, V: Clone> ScopedMap<K, V> {
         }
     }
 
-    /// Logged `HashMap::retain`: removed pairs come back on rollback.
-    /// Collect-then-`remove` would cost a `Vec<K>` plus a second lookup
-    /// per removal on the per-store cache-invalidation hot path.
+    /// Logged `HashMap::retain`: removed pairs come back on rollback.  Cheaper than
+    /// collect-then-`remove` on the per-store cache-invalidation hot path.
     pub(crate) fn retain_logged<F>(&mut self, mut predicate: F)
     where
         F: FnMut(&K, &V) -> bool,
@@ -209,7 +198,6 @@ mod tests {
 
     #[test]
     fn drain_logged_composes_with_subsequent_writes() {
-        // Loop-handler shape: body writes roll back independently of the drain.
         let mut m = ScopedMap::<u32, u32>::new();
         m.insert(1, 10);
         m.insert(2, 20);

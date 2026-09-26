@@ -1,6 +1,3 @@
-//! WGSL texture built-ins: stores, gathers, sample variants, array-indexed
-//! sampling, image atomics; one MARK block per built-in.
-
 use super::helpers::*;
 
 // MARK: textureStore (ImageStore)
@@ -22,9 +19,6 @@ fn texture_store_roundtrip() {
     assert_valid_wgsl(&out);
 }
 
-/// A single-use image operation bound before a loop keeps its `let`
-/// (`loop_sunk_work`), and so does the arithmetic over a buffer load beside
-/// it: the platform compiler does not hoist either back out.
 #[test]
 fn image_op_is_not_sunk_into_a_loop() {
     let src = r#"
@@ -58,8 +52,6 @@ fn image_op_is_not_sunk_into_a_loop() {
     );
     assert_valid_wgsl(&out);
 
-    // Emitted and consumed at the same loop depth, the op crosses no loop
-    // boundary and renders at its use.
     let same_depth = r#"
         @group(0) @binding(0) var tex: texture_2d<f32>;
         @group(0) @binding(2) var<storage, read_write> o: array<f32>;
@@ -272,10 +264,7 @@ fn image_atomic_multi_use_coord_roundtrip() {
 
 // MARK: Guards over image operations
 
-/// End to end: the pipeline neither hoists an implicit-LOD sample out of
-/// the `&&` it was guarded by nor speculates the resolve's loads into a
-/// `select`.  A merge or a hoist would put a fetch in the body's top-level
-/// statements; only the tail load behind `D`'s early return belongs there.
+/// A hoist or a `select` merge would put a guarded fetch among a body's top-level statements.
 #[test]
 fn image_operations_keep_their_guards_through_the_pipeline() {
     let src = r#"
@@ -321,9 +310,7 @@ fn image_operations_keep_their_guards_through_the_pipeline() {
     assert_eq!(top_level, 1, "only the tail load runs unguarded: {out}");
 }
 
-/// A fetch read once through a consumer read twice: the consumer's `let`
-/// would carry the fetch ahead of the `&&`, so the guard stays an `if`
-/// and the load renders inside it.
+/// `s` binds (read twice), and its `let` would carry the fetch ahead of an `&&`.
 #[test]
 fn a_fetch_behind_a_bound_consumer_keeps_its_guard() {
     let src = r#"

@@ -1,17 +1,8 @@
-//! `alias T = ...;` introduction: profitability thresholds, mangling
-//! interaction, which type categories participate, and round-trip validity.
-
 use super::helpers::{assert_valid_wgsl, compact, compact_aliased, compact_mangled_aliased};
 use crate::config::Config;
 
 // MARK: Priced by the text
 
-/// The shipped render prices an alias by the spellings the tail's render
-/// produced (`GenerateOptions::type_uses`), not the IR census: four
-/// constructors a pinning component lets the text spell `vec3(` are 12
-/// bytes of alias use against a 14-byte declaration - the census, counting
-/// four `vec3f`, declares it and the text grows by two.  The census alone
-/// (`compact_aliased`) still declares it.
 #[test]
 fn an_alias_is_priced_by_what_the_text_spells() {
     let src = "@group(0) @binding(0) var<storage, read_write> o: array<f32>;\
@@ -31,9 +22,6 @@ fn an_alias_is_priced_by_what_the_text_spells() {
     assert_valid_wgsl(&out);
 }
 
-/// The census counts constructors and declarations only; a conversion
-/// (`vec3f(v)`) spells the type as well, and four of them beside one
-/// parameter pay for the alias the census never saw.
 #[test]
 fn a_conversion_counts_as_a_spelling_of_its_type() {
     let src = "@group(0) @binding(0) var<storage, read_write> o: array<f32>;\
@@ -53,11 +41,6 @@ fn a_conversion_counts_as_a_spelling_of_its_type() {
     assert_valid_wgsl(&out);
 }
 
-/// naga keeps an alias as a named type, and a bare `array(...)` takes its
-/// element type from the first component's: a splat (`D(1)`) resolves to
-/// the anonymous `vec4f`, a full constructor or `D()` to `D`, so one `var`
-/// stored from both forms fails validation.  With `vec4f` aliased and the
-/// array type not, the first form keeps its typed constructor.
 #[test]
 fn a_bare_array_constructor_keeps_its_type_under_an_aliased_element() {
     let src = "@group(0) @binding(0) var<storage, read_write> o: array<vec4f>;\
@@ -82,9 +65,6 @@ fn a_bare_array_constructor_keeps_its_type_under_an_aliased_element() {
     assert_valid_wgsl(&out.source);
 }
 
-/// A preamble owns its declarations; the text never spells their types, so
-/// an alias for one is a declaration used nowhere.  The tail's render
-/// leaves them out as the shipped one does.
 #[test]
 fn a_type_only_the_preamble_spells_gets_no_alias() {
     let preamble = "@group(0) @binding(0) var t: texture_2d<f32>;\
@@ -103,9 +83,6 @@ fn a_type_only_the_preamble_spells_gets_no_alias() {
 
 // MARK: Basic alias thresholds
 
-/// An alias dodges only the locals of functions that spell its type
-/// (`plan_type_aliases`), so a same-named local elsewhere leaves it the
-/// shortest free name.
 #[test]
 fn alias_ignores_locals_of_functions_not_spelling_the_type() {
     let src = r#"
@@ -126,7 +103,6 @@ fn alias_ignores_locals_of_functions_not_spelling_the_type() {
         out.contains("alias A=vec4f"),
         "`A` is a local only in f, which never spells vec4f: {out}"
     );
-    // The same local inside a spelling function shadows it.
     let src = src.replace("let v = vec4<f32>(q.x", "var A = q.x; let v = vec4<f32>(A");
     let out = compact_aliased(&src);
     assert_valid_wgsl(&out);
@@ -136,8 +112,6 @@ fn alias_ignores_locals_of_functions_not_spelling_the_type() {
     );
 }
 
-/// Dead locals are never printed, so their type's refs must not count toward
-/// the alias break-even or the `alias` itself is dead text.
 #[test]
 fn no_alias_for_type_used_only_by_dead_locals() {
     let src = r#"
@@ -442,8 +416,6 @@ fn sampler_and_texture_types() {
 
 #[test]
 fn splat_uses_type_alias() {
-    // A Splat's type resolves as `TypeResolution::Value`, not a handle, so the
-    // alias lookup cannot key on the handle alone.
     let src = r#"
         fn a(x: vec3<f32>) -> vec3<f32> { return x; }
         fn b(x: vec3<f32>) -> vec3<f32> { return x; }
@@ -540,9 +512,6 @@ fn cast_uses_type_alias() {
 
 #[test]
 fn splat_alias_with_source_alias_duplicate_inner() {
-    // A source-level `alias F3 = vec3f;` gives naga two Type entries with one
-    // TypeInner; the alias must apply whichever handle the arena scan meets
-    // first.
     let src = r#"
         alias F3 = vec3<f32>;
         fn a(x: F3) -> F3 { return x; }
@@ -568,9 +537,7 @@ fn splat_alias_with_source_alias_duplicate_inner() {
 
 #[test]
 fn alias_with_split_ref_counts_across_duplicate_inner() {
-    // Refs split across the two same-TypeInner handles (2 via F3 + 2 bare)
-    // each miss the threshold (2*4=8 < decl cost 14); the combined 4*4=16 > 14
-    // must alias.
+    // Two spellings per handle miss the break-even; the group's four pay.
     let src = r#"
         alias F3 = vec3<f32>;
         fn a(x: F3) -> F3 { return x; }

@@ -1,19 +1,13 @@
-//! Structurally equal values in one function.  The front-end shares no
-//! tree (each spelling of `a*b+c` is its own expression, and a spliced
-//! callee brings its own copies of the caller's), so the census aliases
-//! every later twin to the first spelling of its value: the binder prices
-//! the value by the uses of all of them, and a twin renders as the first's
-//! `let` name once it has one (`FunctionCtx::name_twins`), as itself
-//! otherwise.
+//! Structurally equal values in one function.  The front-end shares no tree (each spelling of
+//! `a*b+c` is its own expression, a spliced callee brings its own copies), so the census aliases
+//! every later twin to the first spelling of its value: the binder prices the value by all their
+//! uses, and a twin renders as the first's `let` name once it has one, as itself otherwise.
 //!
-//! Exact by construction: a twin is the same pure operation over the same
-//! operand VALUES - an emitted operand is one handle (a `Load` reads at
-//! its `Emit`, a statement result at its statement, an image or derivative
-//! op is never a candidate), a pre-emit operand one value (a literal's
-//! bits, a constant, an argument) - and the first spelling dominates the
-//! twin: the map is block-scoped, and a loop's `continuing` starts afresh,
-//! since the `for` header renders it ahead of the body's `let`s.  Constant
-//! cones are `const_hoist`'s, keyed by value across the module.
+//! Exact by construction: a twin is the same pure operation over the same operand values (an
+//! emitted operand is one handle, a `Load` reading at its `Emit`; a pre-emit one is a literal's
+//! bits, a constant or an argument), and the first spelling dominates it: the map is
+//! block-scoped, and a loop's `continuing` starts afresh, the `for` header rendering it ahead of
+//! the body's `let`s.  Constant cones are `const_hoist`'s.
 
 use std::hash::{Hash, Hasher};
 
@@ -26,10 +20,8 @@ use crate::passes::expr_util::{KeyToken, RefCount, lit_key};
 
 type Handle = naga::Handle<naga::Expression>;
 
-/// Every later twin to the first spelling of its value, by twin.  A few
-/// pairs of a body's expressions, so a list rather than a map over the
-/// arena: the context clones it per render round and the emission
-/// carries it.
+/// `(twin, first)` pairs sorted by twin: a few per body, so a list rather than an arena-wide
+/// map, the context cloning it per render round.
 #[derive(Clone, Default)]
 pub(in crate::generator) struct Twins(Vec<(Handle, Handle)>);
 
@@ -47,7 +39,6 @@ impl Twins {
         )
     }
 
-    /// The first spelling `twin` renders as, if it is a twin.
     pub(in crate::generator) fn first_of(&self, twin: Handle) -> Option<Handle> {
         self.0
             .binary_search_by_key(&twin, |&(twin, _)| twin)
@@ -63,17 +54,14 @@ impl Twins {
         self.0.is_empty()
     }
 
-    /// `(twin, first)` pairs.
     pub(in crate::generator) fn iter(&self) -> impl Iterator<Item = (Handle, Handle)> + '_ {
         self.0.iter().copied()
     }
 }
 
-/// The value of `expr` as tokens: a pre-emit leaf by what it names, a
-/// pure operation by its kind and fields, then its operands by class.
-/// `false` for a node that is a value of its own (a load, a statement
-/// result, an image or derivative op).  `SwizzleComponent` is
-/// `#[repr(u8)]`, so `as u8` is exact.
+/// The value of `expr` as tokens: a pre-emit leaf by what it names, a pure operation by its kind
+/// and fields, then its operands by class; `false` for a value of its own (a load, a statement
+/// result, an image or derivative op).  `SwizzleComponent` is `#[repr(u8)]`, so `as u8` is exact.
 fn tokens(expr: &naga::Expression, class: &[Handle], out: &mut Vec<KeyToken>) -> bool {
     use naga::Expression as E;
     let cls = |h: Handle| (0u8, class[h.index()].index() as u64);
@@ -129,11 +117,9 @@ fn tokens(expr: &naga::Expression, class: &[Handle], out: &mut Vec<KeyToken>) ->
     true
 }
 
-/// The spellings in scope, by the hash of their value: one map type the
-/// crate instantiates already, where a map per key type is a hash table
-/// copy in the wasm build.  A bucket holds the spellings of one hash; the
-/// log, what each scope inserted, which is the tail of every bucket it
-/// touched since scopes nest.
+/// The spellings in scope by value hash, a map type the crate instantiates already (each key
+/// type is another hash-table copy in the wasm build).  The log holds what each scope inserted,
+/// the tail of every bucket it touched since scopes nest.
 #[derive(Default)]
 struct Scope {
     buckets: FxHashMap<usize, Vec<Handle>>,
@@ -174,9 +160,8 @@ impl Scope {
     }
 }
 
-/// The census state: the class of each handle - the first spelling of its
-/// value, itself until an earlier one is found - and the spellings in
-/// scope.
+/// Per handle its class, the first spelling of its value (itself until an earlier one is found),
+/// and the spellings in scope.
 struct Census<'a> {
     exprs: &'a naga::Arena<naga::Expression>,
     class: Vec<Handle>,
@@ -235,26 +220,22 @@ impl Census<'_> {
     }
 }
 
-/// Every later twin of a value in scope, keyed by the twin, valued by the
-/// first spelling, whose `counts` and `parens` then hold the twin's uses
-/// too - less a use by a consumer that is itself a twin, which renders as
-/// a name once its own first binds (the longer value binds first); the
-/// render's measured counts settle the rest.  A value nothing renders is
-/// neither a first nor a twin.
+/// The twins of `func`, each first spelling's `counts` and `parens` absorbing its twins' uses,
+/// less a use by a consumer that is itself a twin (it renders as a name once its own first
+/// binds); the render's own counts settle the rest.  A value nothing renders is neither.
 pub(super) fn structural_twins(
     func: &naga::Function,
     types: &naga::UniqueArena<naga::Type>,
     finfo: &naga::valid::FunctionInfo,
+    classes: &Classes,
     counts: &mut [RefCount],
     parens: &mut [u16],
 ) -> Twins {
     use naga::Expression as E;
     let exprs = &func.expressions;
-    let classes = Classes::of(exprs);
-    // A value whose inline text is its consumer's choice, not its own, is
-    // priced wrong by its `let` text: a splat elides to its scalar under a
-    // mixed arithmetic operator, a column of a matrix the emitter flattens
-    // renders as its lanes.  Neither is a candidate.
+    // Not a candidate: a value whose inline text is its consumer's choice, which its `let` text
+    // misprices (a splat elides to its scalar under a mixed operator, a flattened matrix's column
+    // renders as its lanes).
     let mut consumer_spelled = vec![false; exprs.len()];
     for (h, expr) in exprs.iter() {
         match *expr {
@@ -263,7 +244,7 @@ pub(super) fn structural_twins(
                 if components.len() > 1 && compose_is_splat(components, exprs, &|_| false) {
                     consumer_spelled[h.index()] = true;
                 }
-                if matrix_flatten_scalars(ty, components, types, exprs).is_some() {
+                if matrix_flatten_scalars(ty, components, types, exprs, &|_| false).is_some() {
                     for &c in components.iter() {
                         consumer_spelled[c.index()] = true;
                     }

@@ -18,6 +18,12 @@ impl Pass for EmitMergePass {
         "emit_merge"
     }
 
+    /// `Emit` ranges only, which neither compaction nor the dead-local
+    /// removal reads.
+    fn keeps_canonical_form(&self) -> bool {
+        true
+    }
+
     fn run(&mut self, module: &mut naga::Module, _ctx: &PassContext<'_>) -> Result<bool, Error> {
         let mut changed = false;
         for_each_function_mut(&mut module.functions, &mut module.entry_points, &mut |f| {
@@ -27,10 +33,8 @@ impl Pass for EmitMergePass {
     }
 }
 
-/// The scan recurses into nested blocks and decides whether this level
-/// needs a rebuild (a contiguous pair or an empty Emit to drop), so
-/// converged IR skips the `mem::take` + `with_capacity` rebuild on every
-/// sweep.
+/// A first scan recurses and decides whether this level needs a rebuild (a contiguous pair or an
+/// empty Emit to drop), so converged IR skips it.
 fn merge_emits_in_block(block: &mut naga::Block) -> bool {
     let mut nested_changed = false;
     let mut has_work = false;
@@ -91,9 +95,7 @@ fn merge_emits_in_block(block: &mut naga::Block) -> bool {
         if let naga::Statement::Emit(ref range) = statement {
             let mut iter = range.clone();
             let Some(first) = iter.next() else {
-                // Dropping an empty Emit is a change: otherwise the block
-                // shrinks while reporting `false`, defeating the convergence
-                // signal.
+                // Dropping an empty Emit is a change, or the block shrinks reporting `false`.
                 changed = true;
                 return;
             };
@@ -155,7 +157,6 @@ mod tests {
 
     #[test]
     fn no_change_when_emits_already_merged() {
-        // A single-expression function has only one Emit; nothing to merge.
         let src = "fn f(a: f32) -> f32 { return a; }";
         let mut module = naga::front::wgsl::parse_str(src).expect("parse failed");
         let config = crate::config::Config::default();
@@ -196,8 +197,6 @@ mod tests {
     /// The allocator skip is not observable; its `changed = false` signal is.
     #[test]
     fn fast_path_reports_no_change_on_already_merged_nested_blocks() {
-        // Control flow forces nested recursion; every inner block holds at
-        // most one Emit.
         let src = r#"
             fn f(a: f32, c: bool) -> f32 {
                 if c {
@@ -219,14 +218,11 @@ mod tests {
         );
     }
 
-    /// A rebuild that only drops empty Emits still mutates the block and
-    /// must say so.
     #[test]
     fn dropping_only_empty_emits_reports_changed() {
         use naga::{Span, Statement};
 
-        // naga's front-end never produces empty Emits; upstream passes
-        // (const_fold emptying a run) can.
+        // naga's front-end never produces an empty Emit; const_fold emptying a run can.
         let mut module = naga::Module::default();
         let mut function = naga::Function::default();
         let empty = naga::Range::from_index_range(0..0, &function.expressions);

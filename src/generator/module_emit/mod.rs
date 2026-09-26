@@ -1,7 +1,5 @@
-//! Module-level emission driver: [`Generator::generate_module`] emits every
-//! module-scope declaration in the order WGSL requires (directives, aliases,
-//! structs, constants, overrides, globals, functions, entry points), each
-//! section gated on liveness and on the alias plan computed up front.
+//! Module-level emission: the directives, each module-scope declaration section, then the
+//! function bodies, each rendered until its binding decisions settle.
 
 use crate::error::Error;
 
@@ -24,11 +22,8 @@ pub(super) use twins::Twins;
 
 use crate::analysis::compute_fn_effects;
 use crate::handle_set::HandleSet;
-/// Renders of one function before its binding decisions are taken as they
-/// stand: the first prices by the census, each next by the counts of the
-/// one before.  Two settle a function whose decisions converge; a bistable
-/// pair (each consistent state the other's flip) has shown both its states
-/// by the third, and the shorter ships.
+/// Renders of one function before its binding decisions stand: two settle a converging function,
+/// and a bistable pair (each state the other's flip) has shown both its states by the third.
 const RENDER_ROUNDS: usize = 3;
 
 use call_inline::find_inlineable_calls;
@@ -39,10 +34,43 @@ use ref_counts::{
 };
 use twins::structural_twins;
 
-/// The `enable` directives the emitted text needs.  Mirrors naga's own
-/// writer scan except where noted: a liveness gate on 16-bit scalars, the
-/// expression scans for 16-bit values that register no standalone type, and
-/// `ray_query` (naga's writer has no ray-query arm at all).
+/// [`FunctionCtx::const_operands`] of `func`.  A broadcast is a statement whose result is a
+/// `SubgroupOperationResult`, so only an arena holding one has statements to walk.
+fn const_operands(func: &naga::Function) -> HandleSet<naga::Expression> {
+    let mut stack = Vec::new();
+    let mut gathers = false;
+    for (_, expr) in func.expressions.iter() {
+        match *expr {
+            naga::Expression::ImageSample {
+                offset: Some(offset),
+                ..
+            } => stack.push(offset),
+            naga::Expression::SubgroupOperationResult { .. } => gathers = true,
+            _ => {}
+        }
+    }
+    if gathers {
+        crate::ir::visit::for_each_statement(&func.body, &mut |stmt| {
+            if let naga::Statement::SubgroupGather {
+                mode: naga::GatherMode::Broadcast(index) | naga::GatherMode::QuadBroadcast(index),
+                ..
+            } = *stmt
+            {
+                stack.push(index);
+            }
+        });
+    }
+    let mut cones = HandleSet::default();
+    while let Some(h) = stack.pop() {
+        if cones.insert(h) {
+            crate::ir::visit::visit_expression_children(&func.expressions[h], |c| stack.push(c));
+        }
+    }
+    cones
+}
+
+/// The `enable` directives the emitted text needs: naga's writer scan except where noted, and
+/// `ray_query`, which naga's writer has no arm for.
 #[derive(Default)]
 struct Enables {
     f16: bool,
@@ -103,11 +131,9 @@ impl Enables {
         let mut has_acceleration_structure = false;
         for (h, ty) in module.types.iter() {
             match ty.inner {
-                // Liveness-gated, unlike naga's raw scan: the compactor roots
-                // `special_types`, so a dead `__frexp_result_f16` would keep
-                // `enable f16;` on text with no f16 token (non-idempotent, and
-                // over-declares a device feature).  Under-detection is
-                // fail-safe: the re-parse self-check rejects f16 text without
+                // Liveness-gated, unlike naga's scan: compaction roots `special_types`, and a
+                // dead `__frexp_result_f16` would declare the f16 device feature over f16-free
+                // text.  Under-detection is fail-safe: the self-check rejects f16 text without
                 // the enable.
                 naga::TypeInner::Scalar(s)
                 | naga::TypeInner::Vector { scalar: s, .. }
@@ -123,9 +149,8 @@ impl Enables {
                     }
                 }
                 naga::TypeInner::CooperativeMatrix { .. } => e.cooperative_matrix = true,
-                // `acceleration_structure` parses under either `wgpu_ray_query`
-                // or `wgpu_ray_tracing_pipeline`; resolved once every pipeline
-                // signal is known.
+                // `acceleration_structure` parses under `wgpu_ray_query` or
+                // `wgpu_ray_tracing_pipeline`: resolved once every pipeline signal is known.
                 naga::TypeInner::AccelerationStructure { vertex_return } => {
                     has_acceleration_structure = true;
                     e.ray_query_vertex_return |= vertex_return;
@@ -134,15 +159,14 @@ impl Enables {
                     e.ray_query = true;
                     e.ray_query_vertex_return |= vertex_return;
                 }
-                // naga 30 requires this to parse a `binding_array<...>`; it is
-                // naga-only and `run` strips it from the shipped text.
+                // naga 30 needs it to parse a `binding_array<...>`; naga-only, so `run` drops it
+                // unless the input declared it.
                 naga::TypeInner::BindingArray { .. } => e.binding_array = true,
                 _ => {}
             }
         }
-        // A bare 16-bit literal or a value-changing cast to a 16-bit scalar
-        // that survives folding (a runtime operand) registers no standalone
-        // type yet still emits text the enable must cover.
+        // A 16-bit literal or a value-changing cast to a 16-bit scalar registers no standalone
+        // type, yet its text needs the enable.
         if !e.f16 {
             e.f16 = any_expression(module, |expr| {
                 matches!(
@@ -198,14 +222,12 @@ impl Enables {
         }) {
             e.ray_tracing = true;
         }
-        // With a pipeline signal the pipeline enable covers the type; the IR
-        // records no other admitting directive, so a signal-free module is
-        // deliberately rewritten to the query enable.
+        // A pipeline signal's enable covers the type; the IR records no other admitting
+        // directive, so a signal-free module takes the query enable.
         if has_acceleration_structure && !e.ray_tracing {
             e.ray_query = true;
         }
-        // No `enable subgroups;` is ever synthesised: naga's text front-end
-        // cannot parse it, and tiny subgroup-only shaders would only grow.
+        // Never `enable subgroups;`: naga's front-end cannot parse it.
         e
     }
 
@@ -234,8 +256,6 @@ impl Enables {
     }
 }
 
-/// `true` when any expression in any arena (const-init, function, entry
-/// point) satisfies `pred`.
 fn any_expression(module: &naga::Module, pred: impl Fn(&naga::Expression) -> bool) -> bool {
     module
         .global_expressions
@@ -244,9 +264,8 @@ fn any_expression(module: &naga::Module, pred: impl Fn(&naga::Expression) -> boo
         .any(|(_, e)| pred(e))
 }
 
-/// naga's special / predeclared struct types (`RayDesc`, `RayIntersection`,
-/// `__modf_result_*`, ...), per naga's own `is_builtin_wgsl_struct`; neither
-/// declared nor renamed by the emitter.
+/// naga's special and predeclared struct types (`RayDesc`, `__modf_result_*`, ...), as naga's
+/// `is_builtin_wgsl_struct` sees them: never declared nor renamed.
 pub(super) fn special_struct_handles(module: &naga::Module) -> HandleSet<naga::Type> {
     let st = &module.special_types;
     let mut set: HandleSet<naga::Type> = [
@@ -263,12 +282,9 @@ pub(super) fn special_struct_handles(module: &naga::Module) -> HandleSet<naga::T
     set
 }
 
-/// `true` when a constant's init text already spells its concrete type
-/// (`Compose` / `ZeroValue` / `Splat` constructors, a concrete `Literal`'s
-/// suffix), making `const NAME: T` redundant.  Single source of truth: the
-/// constant emitter omits the annotation and the alias cost model counts the
-/// declared type in exactly the complementary cases, or the alias-savings
-/// estimate diverges from the output.
+/// Whether a constant's init spells its concrete type (a constructor, a suffixed literal), making
+/// `const NAME: T` redundant.  The alias cost model shares it: it must count the declared type in
+/// exactly the cases the emitter prints one.
 pub(super) fn const_init_has_explicit_type(init: &naga::Expression) -> bool {
     match init {
         naga::Expression::Compose { .. }
@@ -282,19 +298,64 @@ pub(super) fn const_init_has_explicit_type(init: &naga::Expression) -> bool {
     }
 }
 
-/// A declaration the `--preamble` text already carries under `name`: the
-/// consumer splices that text ahead of the output, so emitting it again would
-/// declare it twice.
+/// A declaration the `--preamble` text carries: the consumer splices that text ahead of the
+/// output, so emitting it would declare it twice.
 fn preamble_owns(preamble: &std::collections::HashSet<String>, name: Option<&str>) -> bool {
     name.is_some_and(|n| preamble.contains(n))
 }
 
+/// What pipeline creation evaluates, spelled under [`Generator::with_exact_floats`]: override
+/// initializers (anonymous ones behind array sizes too), workgroup sizes, mesh limits, variable
+/// initializers reading an override, and every constant they reach.
+fn pipeline_evaluated(module: &naga::Module) -> HandleSet<naga::Expression> {
+    let reads_override = |root| {
+        let mut stack = vec![root];
+        while let Some(h) = stack.pop() {
+            match module.global_expressions[h] {
+                naga::Expression::Override(_) => return true,
+                ref expr => crate::ir::visit::visit_expression_children(expr, |c| stack.push(c)),
+            }
+        }
+        false
+    };
+    let mut pending: Vec<_> = module
+        .overrides
+        .iter()
+        .filter_map(|(_, o)| o.init)
+        .chain(
+            module
+                .global_variables
+                .iter()
+                .filter_map(|(_, g)| g.init)
+                .filter(|&init| reads_override(init)),
+        )
+        .collect();
+    for ep in &module.entry_points {
+        if let Some(sizes) = ep.workgroup_size_overrides {
+            pending.extend(sizes.into_iter().flatten());
+        }
+        if let Some(mesh) = &ep.mesh_info {
+            pending.extend(mesh.max_vertices_override);
+            pending.extend(mesh.max_primitives_override);
+        }
+    }
+    let mut seen = HandleSet::default();
+    while let Some(h) = pending.pop() {
+        if !seen.insert(h) {
+            continue;
+        }
+        match module.global_expressions[h] {
+            naga::Expression::Constant(c) => pending.push(module.constants[c].init),
+            ref expr => crate::ir::visit::visit_expression_children(expr, |c| pending.push(c)),
+        }
+    }
+    seen
+}
+
 impl<'a> Generator<'a> {
-    /// The module-wide analyses every function's rendering reads: ref
-    /// counts, callee purity, and the literal extraction (a literal renders
-    /// as its `const` name from here on).  Once, before any text.  The
-    /// census serves the literal count and the bodies' analyses, both of
-    /// which a render of these arenas may have left already.
+    /// The module-wide analyses every body's render reads: ref counts, callee effects and the
+    /// literal extraction (a literal renders as its `const` name from here on).  The census feeds
+    /// the literal counts and the bodies' analyses, so it is skipped when a render left them.
     pub(super) fn prepare(&mut self) {
         if self.analyses.literal_counts.is_none() {
             self.ref_count_cache = crate::ir::visit::all_functions(self.module)
@@ -308,20 +369,18 @@ impl<'a> Generator<'a> {
         self.scan_and_extract_literals();
     }
 
-    /// The names a function body's `let`s must dodge.  Preserved names are
-    /// in scope because a `let` shadowing one is legal but would leave the
-    /// name map unable to account for the extra occurrences.
-    /// Function-locals are not: `local_used_names` tracks the ones actually
-    /// in scope.
+    /// The module-scope names a body's `let`s must dodge, preserved ones included: shadowing one
+    /// is legal but leaves the name map unable to account for the extra occurrences.  The locals
+    /// in scope are `FunctionCtx::local_used_names`.
     pub(super) fn module_used_names(&self) -> std::collections::HashSet<String> {
-        let mut names: std::collections::HashSet<String> =
-            self.emitted_module_names().map(str::to_owned).collect();
+        let mut names = std::collections::HashSet::new();
+        self.emitted_module_names(&mut |name| {
+            names.insert(name.to_owned());
+        });
         names.extend(self.extracted_literals.values().cloned());
         names
     }
 
-    /// Emit the module: the per-function analyses and literal extraction, then
-    /// every declaration section in spec order.
     pub(super) fn generate_module(&mut self) -> Result<(), Error> {
         if let Some(error) = self.unspelled.take() {
             return Err(error);
@@ -330,10 +389,8 @@ impl<'a> Generator<'a> {
 
         self.prepare();
 
-        // One context for every declaration section: rebuilding it per
-        // declaration clones every constant name, quadratic on a module that
-        // is mostly constants.  Each constant is named in it as it is emitted,
-        // exactly as `expr_to_const` names it for the function sections.
+        // One context for every declaration section: one per declaration clones every constant
+        // name, quadratic on a constant-heavy module.  Each constant is named in it as emitted.
         let mut decl_ctx = self.module_ctx();
 
         let enables = Enables::scan(self.module, &self.live_types);
@@ -387,8 +444,6 @@ impl<'a> Generator<'a> {
         self.emit_override_decls(&preamble, &mut decl_ctx, &mut has_prev_section)?;
         self.emit_global_decls(&preamble, &mut decl_ctx, &mut has_prev_section)?;
 
-        // Pre-rendered so the borrow of `extracted_literals` ends before
-        // `self.out` is written.
         let extracted_lines: Vec<String> = {
             let assign_tok = self.assign_sep();
             let mut pairs: Vec<(&super::syntax::LiteralExtractKey, &String)> =
@@ -465,7 +520,9 @@ impl<'a> Generator<'a> {
                     let overrides = ep.workgroup_size_overrides.as_ref();
 
                     if let Some(handle) = overrides.and_then(|o| o[0]) {
-                        let text = self.emit_global_expr_in(handle, false, &mut decl_ctx)?;
+                        let text = self.with_exact_floats(|g| {
+                            g.emit_global_expr_in(handle, false, &mut decl_ctx)
+                        })?;
                         self.out.push_str(&text);
                     } else {
                         self.out.push_str(&ep.workgroup_size[0].to_string());
@@ -479,7 +536,9 @@ impl<'a> Generator<'a> {
                     if has_dim1 || has_dim2 {
                         self.push_separator();
                         if let Some(handle) = overrides.and_then(|o| o[1]) {
-                            let text = self.emit_global_expr_in(handle, false, &mut decl_ctx)?;
+                            let text = self.with_exact_floats(|g| {
+                                g.emit_global_expr_in(handle, false, &mut decl_ctx)
+                            })?;
                             self.out.push_str(&text);
                         } else {
                             self.out.push_str(&ep.workgroup_size[1].to_string());
@@ -487,8 +546,9 @@ impl<'a> Generator<'a> {
                         if has_dim2 {
                             self.push_separator();
                             if let Some(handle) = overrides.and_then(|o| o[2]) {
-                                let text =
-                                    self.emit_global_expr_in(handle, false, &mut decl_ctx)?;
+                                let text = self.with_exact_floats(|g| {
+                                    g.emit_global_expr_in(handle, false, &mut decl_ctx)
+                                })?;
                                 self.out.push_str(&text);
                             } else {
                                 self.out.push_str(&ep.workgroup_size[2].to_string());
@@ -507,9 +567,6 @@ impl<'a> Generator<'a> {
                         naga::ShaderStage::ClosestHit => "@closest_hit",
                         _ => "@miss",
                     });
-                    // This entry point's own recorded payload: scanning for the
-                    // first `IncomingRayPayload` global would wire every hit /
-                    // miss entry point to the same payload.
                     if let Some(h) = ep.incoming_ray_payload {
                         self.out.push_str(if self.options.beautify {
                             " @incoming_payload("
@@ -556,13 +613,9 @@ impl<'a> Generator<'a> {
         members: &[naga::StructMember],
         struct_span: u32,
     ) -> Result<(), Error> {
-        // A failed `Layouter::update` leaves every later type unpopulated and
-        // `self.layouter[h]` panics on it; refuse so the fallback emitter
-        // handles the struct.
         if !self.layouter_complete {
             return Err(Error::Emit(format!(
-                "layouter is incomplete (some module types could not be \
-                 laid out); cannot safely emit struct '{}'",
+                "struct '{}' has no layout",
                 self.type_names[&ty_handle]
             )));
         }
@@ -570,9 +623,8 @@ impl<'a> Generator<'a> {
         self.out.push_str(&self.type_names[&ty_handle]);
         self.open_brace();
 
-        // Simulate the default WGSL layout and emit `@size` / `@align` only
-        // where naga's actual offsets diverge from it; `default_offset` is where
-        // the default algorithm would place the next member.
+        // Replays the default layout: `@size` / `@align` only where naga's offsets diverge from
+        // it, `default_offset` being where it places the next member.
         let member_count = members.len();
 
         let mut default_offset: u32 = 0;
@@ -586,17 +638,15 @@ impl<'a> Generator<'a> {
 
             let expected_offset = natural_align.round_up(default_offset);
 
-            // `need_align` is provably never true: naga lays every member at
-            // `round_up(running_offset, natural_align)`, exactly
-            // `expected_offset`, and a wider explicit `@align` gap is reproduced
-            // by `@size` on the prior member, which advances `default_offset` to
-            // the forced offset.  Kept as a defensive net that `Err`s to the
-            // alternate emitter: a wrong offset is a silent layout miscompile.
+            // Never true: naga places each member at `round_up(running_offset, natural_align)`,
+            // exactly `expected_offset`, and a wider `@align` gap shows as `@size` on the prior
+            // member, which advances `default_offset` to the forced offset.  A net all the same:
+            // a wrong offset is a silent layout miscompile.
             let need_align = member.offset != expected_offset && member.offset > expected_offset;
 
             if need_align {
-                // `trailing_zeros()` is 32 for offset 0, which `need_align`
-                // already rules out; `checked_shl` keeps that inspection-proof.
+                // `need_align` rules out offset 0, whose `trailing_zeros()` is 32; `checked_shl`
+                // holds regardless.
                 let a = 1u32
                     .checked_shl(member.offset.trailing_zeros())
                     .unwrap_or(0);
@@ -610,15 +660,11 @@ impl<'a> Generator<'a> {
                         self.out.push(' ');
                     }
                 } else {
-                    // The gap is not a power-of-two alignment expressible here;
-                    // it needs `@size` on the previous member, whose text is
-                    // already committed, so refuse and let the fallback emitter
-                    // handle it.
+                    // Only `@size` on the previous member, already printed, could carry the gap.
                     return Err(Error::Emit(format!(
-                        "struct member '{}'[{}] requires padding that can be expressed \
-                         only with @size on the previous member; cannot emit safely \
-                         (member.offset={}, default_offset={}, computed_align={})",
-                        self.type_names[&ty_handle], idx, member.offset, default_offset, a,
+                        "struct '{}' member {idx} needs padding only `@size` on the previous \
+                         member can express",
+                        self.type_names[&ty_handle],
                     )));
                 }
             }
@@ -645,10 +691,8 @@ impl<'a> Generator<'a> {
                 struct_align.round_up(actual_start + natural_size) - actual_start
             };
 
-            // WGSL forbids `@size` on a runtime-sized array (always the last
-            // member) and tint rejects it; span rounding (an `@align` on an
-            // earlier member) can make the two sizes diverge here, so suppress
-            // it - the array's footprint is fixed at binding time.
+            // WGSL forbids `@size` on a runtime-sized array, yet span rounding (an earlier
+            // `@align`) can make the two sizes differ here; its footprint is fixed at binding.
             let is_runtime_array = matches!(
                 self.module.types[member.ty].inner,
                 naga::TypeInner::Array {
@@ -689,7 +733,6 @@ impl<'a> Generator<'a> {
             self.push_colon();
             let spelled = self.declare_type(member.ty)?;
             self.out.push_str(&spelled);
-            // The last comma is optional; beautify keeps it, compact drops it.
             if idx + 1 < member_count || self.options.beautify {
                 self.out.push(',');
             }
@@ -728,17 +771,15 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// [`Generator::push_newline`] pushes nothing in compact output, so this
-    /// is the beautified layout's only blank-line rule: one ahead of each
-    /// section, struct, function and entry point when anything precedes.
+    /// The beautified layout's only blank-line rule ([`Generator::push_newline`] pushes nothing
+    /// in compact output): one ahead of each section, struct and function when anything precedes.
     fn section_gap(&mut self, has_prev: bool) {
         if has_prev {
             self.push_newline();
         }
     }
 
-    /// The gap ahead of a section's first item, and the section on record:
-    /// called before every item, it acts once.
+    /// Called before every item of a section: the first puts the gap and the section on record.
     fn section_start(&mut self, has_prev_section: &mut bool, first: &mut bool) {
         if std::mem::take(first) {
             self.section_gap(*has_prev_section);
@@ -746,18 +787,15 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// Emit the `struct` declarations: every live, non-predeclared struct the
-    /// preamble does not already own.  Each is recorded host-addressable
-    /// before the preamble filter, so a preamble-owned struct still reaches
-    /// the name map.
+    /// Each live struct is recorded host-addressable before the preamble filter, so a
+    /// preamble-owned one still reaches the name map.
     fn emit_struct_decls(
         &mut self,
         preamble: &std::collections::HashSet<String>,
         has_prev_section: &mut bool,
     ) -> Result<(), Error> {
-        // naga's predeclared struct types are not declarable WGSL: a declaration
-        // gives the user struct and the predeclared type different type-arena
-        // handles, so constructor expressions fail validation.
+        // A predeclared struct is not declarable: the declared twin gets another type handle,
+        // and constructor expressions fail validation.
         let special_type_handles = special_struct_handles(self.module);
         for (h, ty) in self.module.types.iter() {
             if let naga::TypeInner::Struct { members, span } = &ty.inner {
@@ -781,8 +819,6 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
-    /// Emit the named `const` declarations, recording each in
-    /// [`Generator::expr_to_const`] and `decl_ctx` as it goes.
     fn emit_constant_decls(
         &mut self,
         preamble: &std::collections::HashSet<String>,
@@ -790,6 +826,7 @@ impl<'a> Generator<'a> {
         has_prev_section: &mut bool,
     ) -> Result<(), Error> {
         let mut first = true;
+        let pipeline_read = pipeline_evaluated(self.module);
         for (h, c) in self.module.constants.iter() {
             if c.name.is_none()
                 || !self.live_constants.contains(h)
@@ -808,7 +845,13 @@ impl<'a> Generator<'a> {
                 self.out.push_str(&spelled);
             }
             self.push_assign();
-            let expr = self.emit_global_expr_in(c.init, self_typed, decl_ctx)?;
+            // A constant an override-expression reads by name (a mangled
+            // library keeps the reference) is part of that expression.
+            let expr = if pipeline_read.contains(c.init) {
+                self.with_exact_floats(|g| g.emit_global_expr_in(c.init, self_typed, decl_ctx))?
+            } else {
+                self.emit_global_expr_in(c.init, self_typed, decl_ctx)?
+            };
             self.out.push_str(&expr);
             self.out.push(';');
             self.push_newline();
@@ -847,7 +890,8 @@ impl<'a> Generator<'a> {
             self.out.push_str(&spelled);
             if let Some(init) = ov.init {
                 self.push_assign();
-                let text = self.emit_global_expr_in(init, false, decl_ctx)?;
+                let text =
+                    self.with_exact_floats(|g| g.emit_global_expr_in(init, false, decl_ctx))?;
                 self.out.push_str(&text);
             }
             self.out.push(';');
@@ -864,6 +908,7 @@ impl<'a> Generator<'a> {
         has_prev_section: &mut bool,
     ) -> Result<(), Error> {
         let mut first = true;
+        let pipeline_read = pipeline_evaluated(self.module);
         for (h, g) in self.module.global_variables.iter() {
             if preamble_owns(preamble, g.name.as_deref()) {
                 continue;
@@ -903,7 +948,11 @@ impl<'a> Generator<'a> {
             self.out.push_str(&spelled);
             if let Some(init) = g.init {
                 self.push_assign();
-                let text = self.emit_global_expr_in(init, false, decl_ctx)?;
+                let text = if pipeline_read.contains(init) {
+                    self.with_exact_floats(|g| g.emit_global_expr_in(init, false, decl_ctx))?
+                } else {
+                    self.emit_global_expr_in(init, false, decl_ctx)?
+                };
                 self.out.push_str(&text);
             }
             self.out.push(';');
@@ -912,9 +961,8 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
-    /// The analyses `func`'s context is built from: the ones a render of
-    /// these arenas left ([`super::core::Analyses`]), else built over the
-    /// prepared caches (taken, so each function is built once).
+    /// The analyses `func`'s context is built from: those a render of these arenas left
+    /// ([`super::core::Analyses`]), else built over the prepared caches (taken: once per body).
     fn function_analyses(
         &mut self,
         func: &'a naga::Function,
@@ -934,22 +982,30 @@ impl<'a> Generator<'a> {
             .get_mut(cache_idx)
             .map(std::mem::take)
             .unwrap_or_else(|| compute_expression_ref_counts(func));
+        let classes = std::rc::Rc::new(crate::analysis::Classes::of(&func.expressions));
         // A value is priced by the uses of all its spellings, so the loop
         // model below sees it bound where the byte rule will bind it.
         let twins = structural_twins(
             func,
             &self.module.types,
             finfo,
+            &classes,
             &mut ref_counts,
             &mut paren_uses,
         );
         let must_bind = compute_must_bind(func, self.module, &self.fn_effects, &ref_counts);
+        let flat_composes = super::core::flat_composes(&func.expressions, &classes, [], |h| {
+            super::core::Shape::of(finfo[h].ty.inner_with(&self.module.types))
+        });
+        let const_operands = const_operands(func);
         discount_compose_folds(
             func,
             finfo,
             &self.module.types,
+            &classes,
             &must_bind,
             &live,
+            &flat_composes,
             &twins,
             &mut ref_counts,
         );
@@ -958,6 +1014,9 @@ impl<'a> Generator<'a> {
         let inlineable_calls =
             find_inlineable_calls(&func.body, &ref_counts, &func.expressions, &self.fn_effects);
         FunctionAnalyses {
+            classes,
+            flat_composes,
+            const_operands,
             ref_counts,
             paren_uses,
             twins,
@@ -967,10 +1026,8 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// The context one function body renders in: its analyses
-    /// ([`Self::function_analyses`]) and its argument and local names
-    /// claimed.  `cache_idx` indexes `ref_count_cache` / `Analyses::defer`:
-    /// `module.functions` order, then the entry points.
+    /// The context one body renders in, names claimed.  `cache_idx` indexes `ref_count_cache` and
+    /// `Analyses::defer`: `module.functions` order, then the entry points.
     pub(super) fn function_ctx<'m>(
         &mut self,
         displayed_name: &str,
@@ -980,6 +1037,9 @@ impl<'a> Generator<'a> {
         cache_idx: usize,
     ) -> FunctionCtx<'a, 'm> {
         let FunctionAnalyses {
+            classes,
+            flat_composes,
+            const_operands,
             ref_counts,
             paren_uses,
             twins,
@@ -997,6 +1057,11 @@ impl<'a> Generator<'a> {
             types: ExprTypes::Function(finfo),
             elide_array_ctor: true,
             pinned_root: None,
+            classes,
+            flat_composes,
+            lane_memo: Default::default(),
+            const_operands,
+            for_header_values: HandleSet::default(),
             argument_names: Vec::with_capacity(func.arguments.len()),
             local_names: Default::default(),
             expr_names: Default::default(),
@@ -1066,19 +1131,14 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
-    /// The declaration of `func` as `fn_name`, from a context in the state
-    /// [`Self::function_ctx`] built it: nothing bound yet.  The text then
-    /// judges its own binding decisions: work the bytes inlined into a loop
-    /// (`loop_sunk_work` over the names given) is pinned, and a `let` the
-    /// text's own counts would decide the other way is repriced by them (a
-    /// consumer the rule inlines renders its operand at each of its uses,
-    /// which the census counted once; a twin's counts are its first
-    /// spelling's, `counts_by_value`), either rendering the function again
-    /// from the context as built.  At [`RENDER_ROUNDS`] an unsettled
-    /// function is a bistable pair whose two states are the last two
-    /// renders: the shorter ships, a tie keeping the later, so the text is
-    /// defined by its bytes rather than by which state came first.  Hands
-    /// back the context as passed, the rendered one in `ctx`.
+    /// Renders `func` as `fn_name` from a context as [`Self::function_ctx`] built it (nothing
+    /// bound), then lets the text judge its own binding decisions: work the bytes inlined into a
+    /// loop (`loop_sunk_work` over the names given) is pinned, and a `let` the text's own counts
+    /// would decide the other way is repriced by them (an inlined consumer renders its operand at
+    /// each use, which the census counted once), either one rendering again.  At
+    /// [`RENDER_ROUNDS`] an unsettled function is a bistable pair, its last two renders: the
+    /// shorter ships, a tie keeping the later, so the bytes define the text, not which state came
+    /// first.  Returns the context as passed and leaves the rendered one in `ctx`.
     pub(super) fn generate_function_in<'m>(
         &mut self,
         fn_name: &str,
@@ -1088,11 +1148,9 @@ impl<'a> Generator<'a> {
     ) -> Result<FunctionCtx<'a, 'm>, Error> {
         let start = self.out.len();
         let has_loop = must_bind::has_loop(func);
-        // What a further round overwrites in `ctx`, as passed: `must_bind`
-        // and `measured`.
+        // What a further round overwrites in `ctx`, as passed.
         let mut passed = None;
-        // The render before the cap, when it could ship: the pair's other
-        // state.
+        // The render before the cap, when it could ship: the pair's other state.
         let mut prior: Option<(String, FunctionCtx<'a, 'm>)> = None;
         for round in 1.. {
             let mut attempt = ctx.clone();
@@ -1148,17 +1206,11 @@ impl<'a> Generator<'a> {
         unreachable!("the round cap returns")
     }
 
-    /// The pins the body prints (`ctx.pins`, less the globals the text
-    /// mentioned): every printed mention of a global rendered its
-    /// `GlobalVariable` expression through `ctx.rendered`, and the count
-    /// journal undid what the text dropped, so the counts say which
-    /// globals the body mentions - whatever statement the emitter elided
-    /// on the way (a no-op `p = p`, a vacuous tail).  Rendered after the
-    /// body, moved to its start at `body_start`.  WGSL's phony assignment
-    /// takes a constructible value, a pointer, a texture or a sampler - so
-    /// `&` where the store type cannot be loaded (a runtime-sized array,
-    /// an atomic), never on a handle, and the first element of a binding
-    /// array.
+    /// Prints `ctx.pins` less the globals the body mentions, moved to `body_start`: every printed
+    /// mention of a global rendered its `GlobalVariable` through `ctx.rendered` and the count
+    /// journal undid what the text dropped, so the counts see past any statement the emitter
+    /// elided (`p = p`, a vacuous tail).  WGSL's phony assignment takes a constructible value, a
+    /// pointer, a texture or a sampler, so a binding array pins its first element.
     #[inline(never)]
     fn emit_pins(&mut self, ctx: &mut FunctionCtx<'a, '_>, body_start: usize) {
         let pins = std::mem::take(&mut ctx.pins);
@@ -1184,12 +1236,19 @@ impl<'a> Generator<'a> {
                 types[global_var.ty].inner,
                 naga::TypeInner::BindingArray { .. }
             );
+            // A buffer pins by reference: `_=N;` loads the whole value, which backends expand
+            // element by element (naga's HLSL writer; Dawn's DXC and FXC time out on tint's).  A
+            // handle has no reference, an immediate pins by its load, and a non-constructible
+            // store type (a runtime-sized array, an atomic) has no value to load.
+            let by_reference = match global_var.space {
+                naga::AddressSpace::Uniform | naga::AddressSpace::Storage { .. } => true,
+                naga::AddressSpace::Handle => false,
+                _ => !types[global_var.ty].inner.is_constructible(types),
+            };
             self.push_indent();
             self.out
                 .push_str(if self.options.beautify { "_ = " } else { "_=" });
-            if global_var.space != naga::AddressSpace::Handle
-                && !types[global_var.ty].inner.is_constructible(types)
-            {
+            if by_reference {
                 self.out.push('&');
             }
             self.out.push_str(&self.global_names[global.index()]);
@@ -1268,10 +1327,9 @@ impl<'a> Generator<'a> {
             self.out.push_str(&ctx.local_names[&h]);
             if let Some(init) = local.init {
                 let init_expr = &func.expressions[init];
-                // `:type` is redundant when the init text carries a concrete
-                // type: a constructor, a suffixed literal, or the name of a
-                // constant declared with one (an abstract-typed `const K=5;`
-                // would leave the `var` abstract).
+                // `:type` is redundant when the init names a concrete type: a constructor, a
+                // suffixed literal, or a named constant of concrete type (`const K=5;` would
+                // make the `var` an `i32`).
                 let can_elide_type = match init_expr {
                     naga::Expression::Compose { .. }
                     | naga::Expression::ZeroValue(_)
@@ -1296,17 +1354,13 @@ impl<'a> Generator<'a> {
                     self.out.push_str(&spelled);
                 }
                 self.push_assign();
-                // A concrete literal keeps its suffix so the elided type still infers.
-                if let (true, naga::Expression::Literal(lit)) = (can_elide_type, init_expr) {
-                    self.out.push_str(&super::syntax::literal_to_wgsl(
-                        *lit,
-                        &self.options.float_precision,
-                    ));
+                // With the type elided, the literal alone types the local: an open site.
+                if can_elide_type && matches!(init_expr, naga::Expression::Literal(_)) {
+                    self.push_literal_or_expr(init, super::literal_site::LiteralSite::Open, ctx)?;
                 } else {
                     self.push_expr(init, ctx)?;
                 }
             } else {
-                // Zero-initialised by WGSL: the shorter of `:type` / `=0i`.
                 self.emit_zero_init_tail(local.ty, ctx)?;
             }
             self.out.push(';');
@@ -1316,17 +1370,11 @@ impl<'a> Generator<'a> {
         self.generate_block_elide_trailing_return(&func.body, ctx)?;
         self.emit_pins(ctx, body_start);
 
-        // On re-parse naga's `ensure_block_returns` appends an implicit `return;`
-        // after a tail `loop` (it never proves a loop non-falling-through), an
-        // `InvalidReturnType` in a non-void function; dead-branch / DCE legally
-        // produce that shape by stripping the unreachable return after an
-        // always-returning loop.  naga inspects only a block's LAST statement,
-        // so one synthesised trailing return suppresses the whole injection.
-        // Append only when the body provably never falls through (the same
-        // judgement that authorised stripping the original), so the return is
-        // dead; a body that CAN reach its end (a live return wrongly dropped by
-        // some pass) must keep failing validation rather than silently return
-        // zero.
+        // naga's re-parse appends `return;` behind a tail `loop`, an `InvalidReturnType` in a
+        // non-void function, and dead-branch elimination leaves that shape by stripping the
+        // unreachable return after an always-returning loop; one trailing return suppresses it.
+        // Only behind a body that provably never falls through: one that can (a live return some
+        // pass dropped) must keep failing validation, not return zero.
         if let Some(result) = &func.result
             && !block_naga_terminates(&func.body)
             && crate::passes::dead_branch::block_definitely_terminates(&func.body)
@@ -1373,11 +1421,9 @@ fn typed_pointer_arg_locals(
     out
 }
 
-/// Mirror of naga's `proc::ensure_block_returns`: `true` when naga's front-end
-/// would not inject an implicit `return;` at this block's tail.  naga appends
-/// one whenever the tail is not a returning terminator, a `loop` included
-/// (never proven non-falling-through, even when its body always returns), so
-/// unlike `dead_branch::tail_terminates` the `Loop` arm is `false`.
+/// Mirror of naga's `proc::ensure_block_returns`: `false` where naga's front-end appends
+/// `return;` at the block's tail, behind a `loop` too (never proven non-falling-through), unlike
+/// `dead_branch::tail_terminates`.
 fn block_naga_terminates(block: &naga::Block) -> bool {
     match block.last() {
         Some(
@@ -1394,8 +1440,6 @@ fn block_naga_terminates(block: &naga::Block) -> bool {
         Some(naga::Statement::Switch { cases, .. }) => cases
             .iter()
             .all(|c| c.fall_through || block_naga_terminates(&c.body)),
-        // `Loop`, `Emit`, `Store`, `Call`, `Atomic`, ... and the empty block
-        // (`None`) are exactly naga's "append `Return { None }`" arms.
         _ => false,
     }
 }

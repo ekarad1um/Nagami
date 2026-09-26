@@ -1,9 +1,3 @@
-//! Identifier allocation and mode-specific output: short binding names,
-//! mangling with preserved symbols, shared literal extraction, deferred
-//! variables, struct layout attributes, workgroup-size trimming, override
-//! `@id`, float precision, beautify with mangling, and parenthesisation
-//! edge cases.
-
 use super::super::{GenerateOptions, generate};
 use super::helpers::*;
 
@@ -274,9 +268,7 @@ fn mangle_no_preserve_still_mangles_everything() {
 
 #[test]
 fn mangle_preserve_short_type_no_collision_with_next_struct() {
-    // A preserved "A" must sit in `used_names` or the counter hands "A" to
-    // struct B as well; B is declared first so the counter reaches "A" before
-    // the preserved one.
+    // `B` is declared first, so the counter offers it "A" before reaching the preserved `A`.
     let out = compact_mangled_preserved(
         r#"
             struct B { y: f32 }
@@ -322,8 +314,6 @@ fn mangle_preserve_short_member_no_collision_within_struct() {
 
 #[test]
 fn mangle_struct_names_avoid_collision_with_short_param_names() {
-    // Parameters may already carry short names (rename pass); the struct
-    // counter must skip them.
     let out = compact_mangled(
         r#"
             struct S { val: f32 }
@@ -376,9 +366,7 @@ fn no_extraction_for_short_or_rare_literal() {
 
 #[test]
 fn extracts_typed_only_f64_literal_at_lower_break_even() {
-    // Standalone (non-constructor) uses emit the typed `123.456lf` (9 chars),
-    // so three uses break even (3*(9-1) - (8+1+9) = 6 > 0); priced at the bare
-    // length (3*(7-1) - 18 = 0) the extraction would be missed.
+    // Three uses pay priced at the typed `123.456lf` they render, not at the bare `123.456`.
     let src = r#"
             fn a() -> f64 { return 123.456lf; }
             fn b() -> f64 { return 123.456lf; }
@@ -399,10 +387,8 @@ fn extracts_typed_only_f64_literal_at_lower_break_even() {
 
 #[test]
 fn does_not_over_extract_bare_heavy_needs_typed_literal() {
-    // Bare constructor uses emit the short `1.5`; pricing them at the typed
-    // `1.5lf` length would over-extract and grow the output.  With any bare
-    // use the bare price holds: 5*(3-1) - (8+1+5) = -4 <= 0.  Distinct second
-    // components keep the constructors from being one value.
+    // Priced at the typed `1.5lf`, the five bare `1.5` would pay; distinct second lanes keep the
+    // constructors from being one value.
     let src = r#"
             fn a() -> vec2<f64> { return vec2<f64>(1.5lf, 2lf); }
             fn b() -> vec2<f64> { return vec2<f64>(1.5lf, 3lf); }
@@ -516,15 +502,8 @@ fn literal_extraction_no_collision_with_mangled_names() {
 
 // MARK: count_literals adjustment regressions
 
-// Emission-bypass paths where `ref_counts` overstates the textual emission
-// count `count_literals` must price: splat-collapsed vector `Compose` (only
-// `components[0]` is emitted), `Select`/`Derivative` direct-literal type-pins,
-// and integer-literal atomic operands.  An uncorrected count extracts a
-// `const` the typed-form emission never references.
-
 #[test]
 fn count_literals_does_not_extract_splat_only_literal() {
-    // Naive counting sees 6 refs (3 per Compose); only 2 splats are emitted.
     let src = r#"
             fn h(p: vec3f) -> vec3f {
                 return p + vec3f(1.234567, 1.234567, 1.234567);
@@ -551,17 +530,16 @@ fn count_literals_does_not_extract_splat_only_literal() {
 
 #[test]
 fn count_literals_does_not_over_extract_deferred_var_store_literal() {
-    // The deferred first store emits `var acc = 3.333333f` in typed form;
-    // discounting it leaves 2 shrinking uses, below break-even, so extraction
-    // would grow the output.
+    // A `u32` first store prints typed (nothing pins a declaration's initializer), so it is no
+    // extraction-consulting use: the two stores that remain are below break-even.
     let src = r#"
-            @group(0) @binding(0) var<storage, read_write> buf: array<f32, 4>;
+            @group(0) @binding(0) var<storage, read_write> buf: array<u32, 4>;
             @compute @workgroup_size(1)
             fn main() {
-                var acc: f32;
-                acc = 3.333333;
-                buf[0] = 3.333333;
-                buf[1] = 3.333333;
+                var acc: u32;
+                acc = 3333333u;
+                buf[0] = 3333333u;
+                buf[1] = 3333333u;
                 buf[2] = acc;
             }
         "#;
@@ -572,16 +550,14 @@ fn count_literals_does_not_over_extract_deferred_var_store_literal() {
          shrinking use; 2 real uses are below break-even, so no const: {out}"
     );
     assert!(
-        out.contains("3.333333"),
-        "literal should still appear inline: {out}"
+        out.contains("=3333333u;"),
+        "the declaration's literal keeps its suffix: {out}"
     );
     assert_valid_wgsl(&out);
 }
 
 #[test]
-fn count_literals_does_not_extract_select_literal_operand() {
-    // `Select`'s direct literal operands emit typed regardless of
-    // `extracted_literals`.
+fn count_literals_extracts_select_literal_operands() {
     let src = r#"
             fn p(c: bool) -> f32 { return select(0.1234567f, 0.7654321f, c); }
             fn q(c: bool) -> f32 { return select(0.1234567f, 0.7654321f, c); }
@@ -590,21 +566,16 @@ fn count_literals_does_not_extract_select_literal_operand() {
             fn main() { _ = p(true) + q(false) + r(true); }
         "#;
     let out = compact(src);
+    // A `select` arm converts an abstract operand, so three bare spellings pay for a `const`.
     assert!(
-        out.contains(".1234567"),
-        "literal should still appear in output: {out}"
-    );
-    assert!(
-        !out.contains("=.1234567") && !out.contains("= .1234567"),
-        "literal should NOT have been extracted into a const decl: {out}"
+        out.contains("=.1234567;") && out.contains("=.7654321;"),
+        "both arms' literals should be extracted: {out}"
     );
     assert_valid_wgsl(&out);
 }
 
 #[test]
-fn count_literals_does_not_extract_atomic_int_literal() {
-    // `emit_expr_for_atomic` type-pins integer operands, bypassing
-    // `extracted_literals`.
+fn count_literals_extracts_atomic_int_literal() {
     let src = r#"
             @group(0) @binding(0) var<storage, read_write> ai: atomic<i32>;
             fn t1() { atomicAdd(&ai, 12345678); }
@@ -614,20 +585,17 @@ fn count_literals_does_not_extract_atomic_int_literal() {
             fn main() { t1(); t2(); t3(); }
         "#;
     let out = compact(src);
+    // An atomic's operand converts an abstract token like any argument: three bare spellings
+    // pay for a `const`.
     assert!(
-        out.contains("12345678"),
-        "literal should still appear in output: {out}"
-    );
-    assert!(
-        !out.contains("=12345678") && !out.contains("= 12345678"),
-        "literal should NOT have been extracted into a const decl: {out}"
+        out.contains("=12345678;"),
+        "the atomic operand should be extracted into a const decl: {out}"
     );
     assert_valid_wgsl(&out);
 }
 
 #[test]
-fn count_literals_does_not_extract_atomic_store_int_literal() {
-    // `emit_atomic_store` type-pins its value like `atomicAdd`.
+fn count_literals_extracts_atomic_store_int_literal() {
     let src = r#"
             @group(0) @binding(0) var<storage, read_write> au: atomic<u32>;
             fn t1() { atomicStore(&au, 12345678u); }
@@ -638,12 +606,8 @@ fn count_literals_does_not_extract_atomic_store_int_literal() {
         "#;
     let out = compact(src);
     assert!(
-        out.contains("12345678"),
-        "literal should still appear in output: {out}"
-    );
-    assert!(
-        !out.contains("=12345678") && !out.contains("= 12345678"),
-        "atomicStore literal should NOT have been extracted into a const decl: {out}"
+        out.contains("=12345678;"),
+        "the atomicStore operand should be extracted into a const decl: {out}"
     );
     assert_valid_wgsl(&out);
 }
@@ -939,9 +903,7 @@ fn precision_rounds_float() {
 
 #[test]
 fn significant_figures_round_trips_f16_near_max() {
-    // f16 emits through f32 widening, so rounding 65504 up (-> 70000) can
-    // produce an out-of-range `70000h`; driven through `generate` so no
-    // `run()` fallback masks it.
+    // Through `generate`, so no `run()` fallback masks an out-of-range `70000h`.
     let src = r#"
         enable f16;
         @compute @workgroup_size(1)
@@ -965,8 +927,6 @@ fn significant_figures_round_trips_f16_near_max() {
 
 #[test]
 fn significant_figures_round_trips_near_type_max() {
-    // A literal at the type maximum must not round up across the leading
-    // decade into `inff`/`inflf`.
     let src = r#"
         @compute @workgroup_size(1)
         fn main() {
@@ -1003,9 +963,7 @@ fn precision_preserves_integers() {
 
 #[test]
 fn typed_f64_and_f16_short_suffix_forms_round_trip() {
-    // The hex-float (`0x1p50lf`) and scientific (`1e15lf`, `1e4h`) typed forms
-    // are re-parsed so a naga grammar change trips here rather than shipping
-    // invalid output.
+    // Re-parsed, so a naga grammar change trips here rather than in shipped output.
     let src = r#"
         enable f16;
         @compute @workgroup_size(1)
@@ -1106,7 +1064,6 @@ fn postfix_access_on_binary_base_is_parenthesized() {
 
 #[test]
 fn less_than_comparison_in_vec_bool_constructor() {
-    // A bare `<` inside `vec3<bool>(...)` is ambiguous with template syntax.
     let src = r#"
             fn f(p: vec2f, a: vec2f, b: vec2f) -> f32 {
                 let c = vec3<bool>(p.y >= a.y, (p.y < b.y), (a.x > b.x));
@@ -1120,10 +1077,6 @@ fn less_than_comparison_in_vec_bool_constructor() {
     assert_valid_wgsl(&out);
 }
 
-/// A bare `<` in a non-final argument pairs with a later argument's `>` in
-/// the template-list scanner (`f(a<b,c>d)` is the template `a<b,c>` applied
-/// to `d`).  A self-check failure ships the input verbatim, which the newline
-/// assertion detects.
 #[test]
 fn less_than_call_and_select_arguments_get_template_guard_parens() {
     let src = r#"
@@ -1153,10 +1106,6 @@ fn less_than_call_and_select_arguments_get_template_guard_parens() {
     );
 }
 
-/// Parenthesisation and template guards classify children by arena variant,
-/// so a `Unary` rendered as a bare comparison would ship atom-tight into a
-/// comparison parent (`a<b==c`: tint rejects, naga's self-check accepts).
-/// The flip is condition-only (if/break_if).
 #[test]
 fn value_context_negated_comparison_keeps_unary_shape() {
     let src = r#"
@@ -1170,15 +1119,12 @@ fn value_context_negated_comparison_keeps_unary_shape() {
         "#;
     let out = compact(src);
     assert_valid_wgsl(&out);
-    // A regressed flip renders r2's negation as a bare comparison.
     assert!(
         out.matches("!(").count() >= 2,
         "value-context negations must keep the prefix form: {out}"
     );
 }
 
-/// `a<b>>c` scans as the template `a<b>` plus `>c`; precedence alone leaves
-/// the tighter-binding shift bare, so the emitter needs a dedicated wrap.
 #[test]
 fn shift_right_under_less_gets_template_guard_parens() {
     let src = r#"
@@ -1201,10 +1147,7 @@ fn shift_right_under_less_gets_template_guard_parens() {
     );
 }
 
-/// Per struct of the re-parsed `out`, the member names and the names of
-/// the types its members spell must be disjoint: WGSL keeps the two
-/// namespaces apart, the C++ naga's MSL writer emits does not, and a
-/// member named like the type of a later member hides it.
+/// Per struct of the re-parsed `out`, no member is named like a member's type.
 fn assert_members_dodge_member_types(out: &str) {
     let module = naga::front::wgsl::parse_str(out).expect("re-parse failed");
     for (_, ty) in module.types.iter() {
@@ -1263,8 +1206,6 @@ fn preserved_struct_name_keeps_dodging_member_types() {
     assert_members_dodge_member_types(&out);
 }
 
-/// The other direction: a member the host reads by name keeps its letter,
-/// so the type letters have to move out of its way.
 #[test]
 fn minted_type_name_dodges_a_kept_member_name() {
     let src = r#"

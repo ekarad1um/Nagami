@@ -1,5 +1,5 @@
-//! Pipeline driver: the [`Pass`] trait, the convergence loop, and the
-//! per-pass bookkeeping (validation, rollback, trace dumps, [`PassReport`]).
+//! Pipeline driver: the [`Pass`] trait, the convergence loop, and the per-pass bookkeeping
+//! (validation, rollback, trace dumps, [`PassReport`]).
 
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
@@ -16,35 +16,43 @@ mod report;
 pub use context::{AnalysisCache, ModuleInfoCell, PassContext, Rendered, TailRender};
 pub use report::{PassReport, Report};
 
-/// Hard cap on sweeps; real pipelines converge well under it.
-const MAX_PIPELINE_SWEEPS: usize = 16;
+/// Hard cap on sweeps; real pipelines converge well under it. A run it cuts short reports
+/// [`Report::converged`] `false`.
+pub const MAX_PIPELINE_SWEEPS: usize = 16;
 
 /// An IR optimization pass that mutates a naga module in place.
 pub trait Pass {
-    /// Short, unique identifier for reports and trace filenames.
+    /// Short identifier for reports and trace file names; one name means one configuration,
+    /// which the late ring's inherited clean state relies on.
     fn name(&self) -> &'static str;
-    /// Run against `module`; `Ok(true)` iff it was modified.  The driver
-    /// validates only after a declared change and normalizes the module
-    /// behind it (`crate::passes::normalize`), skips a pass whose input
-    /// is unchanged since it last contributed none, and re-runs accepted
-    /// passes to rebuild the pre-failure state after a rollback: a pass
-    /// must be a deterministic function of the module and must not touch
-    /// it (or the name log) while returning `Ok(false)`.
+    /// Runs against `module`; `Ok(true)` iff it changed it.  The driver may skip validating and
+    /// normalizing behind `Ok(false)` and re-running a pass on an input it left unchanged, and
+    /// replays accepted passes after a rollback, so a pass must be a deterministic function of the
+    /// module and touch neither it nor the name log while returning `Ok(false)`.
     fn run(&mut self, module: &mut naga::Module, ctx: &PassContext<'_>) -> Result<bool, Error>;
+
+    /// Whether this pass's changes keep the canonical form (`crate::passes::normalize` would
+    /// remove nothing), so the driver skips normalizing behind it: they touch no operand
+    /// compaction traces, no name it roots a declaration by (a preserved one, an override's), and
+    /// no local's last reference.
+    fn keeps_canonical_form(&self) -> bool {
+        false
+    }
+
+    /// Whether this pass's changes touch only names of constants, overrides, globals, functions,
+    /// arguments and locals (never an entry point's or a type's), which neither naga's analysis
+    /// nor the shared analyses read, so the driver keeps both across it.
+    fn renames_only(&self) -> bool {
+        false
+    }
 }
 
-/// naga's WGSL text for `module` under an already computed `info`, so the
-/// trace / `validate_each_pass` emissions never pay the validator twice
-/// per pass; a stale `info` panics inside the backend through
-/// out-of-bounds arena indexing.
+/// naga's WGSL text for `module` under an `info` already computed; a stale `info` panics in the
+/// backend (out-of-bounds arena indexing).
 fn emit_wgsl_with_info(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,
 ) -> Result<String, Error> {
-    // The backend hits `unreachable!()` (an abort under `panic = "abort"`) on
-    // override-sized arrays and non-const global initializers; the
-    // comment-only placeholder re-parses as an empty module, which is why the
-    // text round-trip check skips these modules.
     if crate::module_needs_naga_baseline_skip(module) {
         return Ok("// (naga WGSL backend skipped: unsupported emit)\n".to_string());
     }
@@ -59,32 +67,26 @@ fn emit_wgsl_with_info(
 
 // MARK: Driver
 
-/// How many sweeps a pass list gets.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sweeps {
-    /// Until no pass reports a change, capped at `MAX_PIPELINE_SWEEPS`; a
-    /// cap hit is reported as non-convergence.
+    /// Until no pass reports a change, capped at `MAX_PIPELINE_SWEEPS` (reported as
+    /// non-convergence).
     ToFixedPoint,
-    /// Exactly one, for a list whose passes reach their fixed point in one
-    /// application and price against the converged module.
+    /// For a list whose passes reach their fixed point in one application and price against the
+    /// converged module.
     Once,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Validation {
-    /// After every declared change, before the next pass runs; a failure
-    /// rolls that pass back on the spot.  Trace and CI runs, whose
-    /// per-pass text needs the info, and the re-run that locates the
-    /// failure a lazy run met.
+    /// After every declared change, a failure rolling that pass back on the spot: trace and CI
+    /// runs, whose per-pass text needs the info, and the re-run locating a lazy run's failure.
     PerPass,
-    /// When a pass reads the info and once at the end: most passes never
-    /// read it.  A failure cannot say which pass is at fault, so the
-    /// pipeline is re-run per pass from a backup.
+    /// When a pass reads the info, and once at the end; a failure cannot name the pass at fault,
+    /// so the pipeline re-runs per pass from a backup.
     Lazy,
 }
 
-/// The pass lists of one run: the ring swept to a fixed point, the late
-/// ring swept to its own, the tail run once.
 struct Stages<'p> {
     ring: &'p mut [Box<dyn Pass>],
     late: &'p mut [Box<dyn Pass>],
@@ -97,16 +99,14 @@ struct Shared<'a> {
     name_log: &'a std::cell::RefCell<crate::name_map::NameLog>,
     tail: &'a TailRender,
     analyses: &'a AnalysisCache,
-    /// Accepted changes so far, across the stages of one run: the bisect
-    /// limit counts them all.
+    /// Accepted changes so far, across the stages of one run: the bisect limit counts them all.
     version: &'a std::cell::Cell<u64>,
 }
 
-/// Run the IR pipeline: [`crate::passes::build_ir_passes`] to a fixed
-/// point, [`crate::passes::build_late_passes`] to its own, then
-/// [`crate::passes::build_tail_passes`] once.  `info` must describe
-/// `module` as passed in; the returned info describes it as returned, so a
-/// caller never validates the same state twice.
+/// Runs the IR pipeline: [`crate::passes::build_ir_passes`] to a fixed point,
+/// [`crate::passes::build_late_passes`] to its own, then [`crate::passes::build_tail_passes`]
+/// once.  `info` must describe `module` as passed in; the returned info describes it as
+/// returned, so a caller never validates the same state twice.
 pub fn run_ir_passes(
     module: &mut naga::Module,
     info: naga::valid::ModuleInfo,
@@ -135,12 +135,10 @@ pub fn run_ir_passes(
     )
 }
 
-/// [`run_ir_passes`] over explicit pass lists.  Every declared change is
-/// validated: per pass where a mode needs the per-pass info, lazily
-/// otherwise.  A lazy run that meets an invalid module is discarded and
-/// redone per pass from a backup, which reports and rolls back the pass
-/// at fault as the per-pass run always did, so the lazy run has no
-/// observable outcome of its own.
+/// [`run_ir_passes`] over explicit pass lists, validating per pass under trace or
+/// `validate_each_pass` and lazily otherwise.  A lazy run that meets an invalid module is
+/// discarded and redone per pass from a backup, which reports and rolls back the pass at fault:
+/// the lazy run has no observable outcome of its own.
 fn run_lists(
     module: &mut naga::Module,
     info: naga::valid::ModuleInfo,
@@ -149,13 +147,10 @@ fn run_lists(
     tail: &TailRender,
     stages: &mut Stages<'_>,
 ) -> Result<Converged, Error> {
-    // The front-end's `named_expressions` are an artifact of the input
-    // text: naga's compaction roots them, so a dead value keeps its slot
-    // for as long as its name, and every pass that replaces an expression
-    // would have to retire the name.  The pipeline runs without them, so
-    // no pass clears them and no sweep waits for the clear.  The pins stay
-    // (`crate::pins`): a root is exactly what a static access needs, and
-    // no pass replaces a bare `GlobalVariable`.
+    // Of the input's `named_expressions` only the pins stay (`crate::pins`): compaction roots a
+    // named value, so a dead one would keep its slot as long as its name and every pass
+    // replacing an expression would have to retire it; a pin is a root a static access needs,
+    // and no pass replaces a bare `GlobalVariable`.
     let globals = &module.global_variables;
     crate::ir::visit::for_each_function_mut(
         &mut module.functions,
@@ -190,8 +185,8 @@ fn run_lists(
                 });
             }
         }
-        // Back to the pre-run state: the report entries, the renames and
-        // the tail's render were the discarded run's.
+        // Back to the pre-run state: the report entries, renames and tail render were the
+        // discarded run's.
         *module = backup;
         *name_log.borrow_mut() = crate::name_map::NameLog::default();
         report.pass_reports.truncate(reports);
@@ -217,8 +212,6 @@ fn run_lists(
     })
 }
 
-/// The ring to a fixed point, the late ring to its own, the tail once,
-/// then the info of the result.
 fn run_stages(
     module: &mut naga::Module,
     config: &Config,
@@ -227,7 +220,7 @@ fn run_stages(
     stages: &mut Stages<'_>,
     validation: Validation,
 ) -> Result<naga::valid::ModuleInfo, Error> {
-    run_ir_passes_with(
+    let ring_clean = run_ir_passes_with(
         module,
         config,
         report,
@@ -235,8 +228,12 @@ fn run_stages(
         shared,
         Sweeps::ToFixedPoint,
         validation,
+        Entry::Normalize,
     )?;
     if !stages.late.is_empty() {
+        // A pass the ring left clean at the current version is clean in the late ring too,
+        // passes being deterministic in the module.
+        let clean = inherit_clean(stages.ring, &ring_clean, stages.late);
         run_ir_passes_with(
             module,
             config,
@@ -245,9 +242,11 @@ fn run_stages(
             shared,
             Sweeps::ToFixedPoint,
             validation,
+            Entry::Canonical(clean),
         )?;
     }
     if !stages.tail.is_empty() {
+        // Nothing known: the tail's rename shares the ring's pass name, not its weighing.
         run_ir_passes_with(
             module,
             config,
@@ -256,26 +255,53 @@ fn run_stages(
             shared,
             Sweeps::Once,
             validation,
+            Entry::Canonical(vec![None; stages.tail.len()]),
         )?;
     }
     shared.cell.take_or_validate(module)
 }
 
-/// What [`run_ir_passes`] leaves beside the module: the renames it made,
-/// naga's analysis of the result, and the tail's render of it (`None`
-/// without that render).
+enum Entry {
+    /// As handed to the pipeline: normalized before the first pass.
+    Normalize,
+    /// As an earlier list left it, canonical already, with the version at which each pass of
+    /// the list is known clean (`None` where unknown).
+    Canonical(Vec<Option<u64>>),
+}
+
+/// The late ring's clean state from the ring's: `late` is `ring` with passes inserted, both
+/// built by `passes::ring`, so each late pass is the next ring pass, configured alike, or one
+/// the ring never ran.
+fn inherit_clean(
+    ring: &[Box<dyn Pass>],
+    ring_clean: &[Option<u64>],
+    late: &[Box<dyn Pass>],
+) -> Vec<Option<u64>> {
+    let mut next = 0;
+    late.iter()
+        .map(|pass| {
+            if ring.get(next).is_some_and(|r| r.name() == pass.name()) {
+                next += 1;
+                ring_clean[next - 1]
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// What [`run_ir_passes`] returns beside the module.
 pub struct Converged {
     /// The module-scope renames, for the name map.
     pub name_log: crate::name_map::NameLog,
     /// Validation info describing the module as returned.
     pub info: naga::valid::ModuleInfo,
-    /// The tail's render, for the emission that ships.
+    /// The tail's render, if any, for the emission that ships.
     pub render: Option<Rendered>,
 }
 
-/// A hash of the module's `Debug` rendering, the whole IR included: the
-/// under-reporting check's oracle.  Debug builds only; the rendering links
-/// every naga `Debug` impl, which the release binary must not carry.
+/// A hash of the module's `Debug` rendering, the under-reporting check's oracle; debug builds
+/// only, since it links every naga `Debug` impl.
 #[cfg(debug_assertions)]
 fn module_fingerprint(module: &naga::Module) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -284,7 +310,8 @@ fn module_fingerprint(module: &naga::Module) -> u64 {
     hasher.finish()
 }
 
-/// Driver parameterised on the pass list so tests can inject synthetic passes.
+/// One pass list's sweeps; returns the version at which each pass was last clean.
+#[allow(clippy::too_many_arguments)]
 fn run_ir_passes_with(
     module: &mut naga::Module,
     config: &Config,
@@ -293,7 +320,8 @@ fn run_ir_passes_with(
     shared: Shared<'_>,
     sweep_policy: Sweeps,
     validation: Validation,
-) -> Result<(), Error> {
+    entry: Entry,
+) -> Result<Vec<Option<u64>>, Error> {
     let Shared {
         cell,
         name_log,
@@ -305,8 +333,8 @@ fn run_ir_passes_with(
     let mut sweeps = 0usize;
     let trace_enabled = config.trace.enabled;
     let needs_text_validation = config.trace.validate_each_pass;
-    // CI mode also holds every pass to the host interface the run entered
-    // with; the plain path checks it once, on the shipped text.
+    // CI mode holds every pass to the host interface the run entered with; the plain path
+    // checks it once, on the shipped text.
     let entry_interface = needs_text_validation
         .then(|| Interface::of(module, crate::interface::Options::from_config(config)));
     // Trace / CI runs report every pass; the plain path skips idle ones.
@@ -323,24 +351,28 @@ fn run_ir_passes_with(
         trace_run_dir: trace_run_dir.as_deref(),
         interface: entry_interface.as_ref(),
     };
-    // Every pass reads the canonical form, the first one included.
-    normalize.step(module, config, report, shared, None, "entry")?;
+    // `clean_at[i]`: the version at which pass `i` last contributed nothing (no change, or
+    // rejected); passes being deterministic, one clean at the current version is skipped.
+    let mut clean_at = match entry {
+        Entry::Normalize => {
+            normalize.step(module, config, report, shared, None, "entry")?;
+            vec![None; passes.len()]
+        }
+        Entry::Canonical(clean) => {
+            debug_assert!(
+                !crate::passes::normalize(&mut module.clone(), &preserved),
+                "a later stage entered a module with something to cull"
+            );
+            clean
+        }
+    };
+    debug_assert_eq!(clean_at.len(), passes.len());
 
-    // `version` counts accepted changes across the stages of the run;
-    // `clean_at[i]` is the version at which pass `i` last contributed none
-    // (no change, or rejected).  Passes are deterministic in the module, so
-    // a pass clean at the current version is skipped; only the report omits
-    // the idle runs.
-    let mut clean_at: Vec<Option<u64>> = vec![None; passes.len()];
-
-    // Per-pass rollback state: module + name log (a stale log would report
-    // renames the shipped names lack) as of the run start, plus every
-    // accepted pass run since, in order.  A failure restores it and replays
-    // exactly those: determinism rebuilds the pre-pass state, and a rejected
-    // pass never joins the list, so a second failure cannot resurrect the
-    // first one's output.  Cloned once per run; not under
-    // `validate_each_pass`, where every failure is an `Err`, nor under lazy
-    // validation, whose failure redoes the pipeline from its own backup.
+    // Rollback state, taken once: the module and name log (a stale log would report renames the
+    // shipped names lack) before the first pass this list runs, then every accepted pass, in
+    // order.  A failure restores it and replays exactly those; a rejected pass never joins, so a
+    // second failure cannot resurrect the first one's output.  Not under `validate_each_pass`,
+    // where a failure is an `Err`, nor lazy validation, whose failure redoes the pipeline.
     let mut backup: Option<(naga::Module, crate::name_map::NameLog)> = None;
     let mut accepted: Vec<usize> = Vec::new();
 
@@ -348,8 +380,7 @@ fn run_ir_passes_with(
         let mut any_changed = false;
 
         for i in 0..passes.len() {
-            // `opt_bisect_limit` reached: the sweep it cuts short still
-            // counts in the report, and the cut is not a fixed point.
+            // The sweep the bisect limit cuts short still counts, and the cut is no fixed point.
             if config
                 .trace
                 .opt_bisect_limit
@@ -376,12 +407,8 @@ fn run_ir_passes_with(
             #[cfg(not(target_arch = "wasm32"))]
             let start = Instant::now();
 
-            // The rollback replay and the `clean_at` skip both rest on "no
-            // declared change, no change": a pass that rewrites the arena
-            // behind a `false` leaves the replayed state short of the
-            // timeline's, which `compact` then reports every sweep.
-            // `changed_by_text` cannot see an orphaned expression, so debug
-            // builds hash the IR itself.
+            // The replay and the `clean_at` skip rest on "no declared change, no change", and
+            // `changed_by_text` cannot see an orphaned expression, so debug builds hash the IR.
             #[cfg(debug_assertions)]
             let fingerprint_before = module_fingerprint(module);
             let declared_changed = passes[i].run(
@@ -394,9 +421,8 @@ fn run_ir_passes_with(
                     analyses,
                 },
             )?;
-            // A pass may swallow the error a failed lazy validation returned
-            // it; the cell remembers, and the run stops here rather than
-            // pile more passes onto an invalid module.
+            // A pass may swallow the error a failed lazy validation returned it; the cell
+            // remembers, and the run stops rather than pile passes onto an invalid module.
             if cell.failed() {
                 return Err(Error::Validation(format!(
                     "pass '{}' read an invalid module",
@@ -415,18 +441,18 @@ fn run_ir_passes_with(
             let duration_us = 0u64;
             let mut validation_ok = true;
             let mut rolled_back = false;
-            let mut text_validation_ok = None;
 
             if lazy {
                 if declared_changed {
-                    cell.invalidate();
-                    analyses.clear();
+                    if !passes[i].renames_only() {
+                        cell.invalidate();
+                        analyses.clear();
+                    }
                     version.set(version.get() + 1);
                 }
             } else if declared_changed || needs_text_validation {
-                // No declared change -> the module is still the state the
-                // last validation blessed, so only CI mode re-validates; an
-                // under-reporting pass trips the fingerprint debug_assert.
+                // Without a declared change only CI mode re-validates: the module is the state
+                // the last validation blessed.
                 match io::validate_module(module) {
                     Ok(info) => {
                         if let Some(interface) = &entry_interface
@@ -446,7 +472,6 @@ fn run_ir_passes_with(
                     }
                     Err(e) => {
                         if needs_text_validation {
-                            // CI mode: a regressing pass is an error, not a warning.
                             return Err(Error::Validation(format!(
                                 "pass '{}' produced invalid IR: {}",
                                 passes[i].name(),
@@ -454,18 +479,13 @@ fn run_ir_passes_with(
                             )));
                         }
                         eprintln!(
-                            "warning: validation failed after pass '{}', rolling back: {}",
+                            "warning: pass '{}' produced invalid IR, rolled back: {}",
                             passes[i].name(),
                             e
                         );
-                        // Pre-pass state again.  Each replayed pass reads
-                        // the info of the state it first ran on, so the
-                        // replay re-validates as the timeline did, on a
-                        // path few shaders take; replay is deterministic
-                        // by the `Pass` contract, and re-deriving the final
-                        // info turns a contract violation into an error
-                        // instead of a stale `info` the backend indexes
-                        // out of bounds.
+                        // Re-validating behind every replayed pass hands each the info of
+                        // the state it first ran on, and turns a `Pass` contract breach into
+                        // an error instead of a stale `info` the backend indexes out of bounds.
                         let (saved_module, saved_log) = backup
                             .as_ref()
                             .expect("backup is taken whenever validate_each_pass is off");
@@ -511,37 +531,12 @@ fn run_ir_passes_with(
             };
             let after_bytes = after_text.as_ref().map(|text| text.len());
 
-            // A baseline-skipped module's placeholder text re-parses as an
-            // empty module: no verdict rather than a spurious clean round-trip.
-            if !rolled_back
-                && needs_text_validation
-                && !crate::module_needs_naga_baseline_skip(module)
-            {
-                let verdict = io::validate_wgsl_text(
-                    after_text
-                        .as_deref()
-                        .expect("after text must be available for text validation"),
-                );
-                text_validation_ok = Some(verdict.is_ok());
-                if let Err(e) = verdict {
-                    // The diagnostic is the whole point of this mode; without
-                    // it the pass name alone leaves nothing to act on.
-                    return Err(Error::Validation(format!(
-                        "pass '{}' produced IR that round-trips to invalid WGSL text: {e}",
-                        passes[i].name()
-                    )));
-                }
-            }
-
             let changed_by_text = match (before_text.as_ref(), after_text.as_ref()) {
                 (Some(before), Some(after)) => before != after,
                 _ => false,
             };
-            // Convergence follows the declarations alone: `changed_by_text`
-            // exists only under `--trace`, and letting it drive the loop
-            // would make convergence depth depend on a debug flag; it only
-            // enriches the report and, in debug builds, exposes an
-            // under-reporting pass.
+            // Convergence follows the declarations alone: `changed_by_text` exists only under
+            // `--trace`, which must not change the sweep count.
             any_changed |= !rolled_back && declared_changed;
             #[cfg(debug_assertions)]
             if trace_enabled && !rolled_back && !declared_changed {
@@ -552,77 +547,71 @@ fn run_ir_passes_with(
                 );
             }
             let changed = !rolled_back && (declared_changed || changed_by_text);
-
-            let pass_report = PassReport {
-                pass_name: passes[i].name().to_string(),
-                before_bytes,
-                after_bytes,
-                changed,
-                duration_us,
-                validation_ok,
-                text_validation_ok,
-                rolled_back,
-            };
-
-            if let Some(run_dir) = trace_run_dir.as_deref() {
-                dump_trace_step(
-                    run_dir,
-                    report.pass_reports.len(),
-                    before_text
-                        .as_deref()
-                        .expect("before text must be available when tracing"),
-                    after_text
-                        .as_deref()
-                        .expect("after text must be available when tracing"),
-                    &pass_report,
-                )?;
-            }
-
-            report.pass_reports.push(pass_report);
+            finish_step(
+                config,
+                report,
+                trace_run_dir.as_deref(),
+                module,
+                &format!("pass '{}'", passes[i].name()),
+                PassReport {
+                    pass_name: passes[i].name().to_string(),
+                    before_bytes,
+                    after_bytes,
+                    changed,
+                    duration_us,
+                    validation_ok,
+                    text_validation_ok: None,
+                    rolled_back,
+                },
+                before_text.as_deref(),
+                after_text.as_deref(),
+            )?;
 
             if declared_changed && !rolled_back {
-                normalize.step(module, config, report, shared, after_text, passes[i].name())?;
+                if passes[i].keeps_canonical_form() {
+                    debug_assert!(
+                        !crate::passes::normalize(&mut module.clone(), &preserved),
+                        "pass '{}' claims the canonical form but left something to cull",
+                        passes[i].name()
+                    );
+                } else {
+                    normalize.step(module, config, report, shared, after_text, passes[i].name())?;
+                }
             }
         }
 
         sweeps += 1;
         if sweep_policy == Sweeps::Once {
-            return Ok(());
+            return Ok(clean_at);
         }
         if !any_changed || sweeps >= MAX_PIPELINE_SWEEPS {
             if sweeps >= MAX_PIPELINE_SWEEPS && any_changed {
-                // An invalid module can keep a lazy run's passes busy to
-                // the cap; the per-pass re-run judges that, not this
-                // warning.
+                // An invalid module can keep a lazy run busy to the cap; the per-pass re-run
+                // judges that, not this warning.
                 if lazy {
                     drop(cell.get(module)?);
                 }
                 report.converged = false;
                 if config.trace.validate_each_pass {
-                    // The report is observable on the `Err` path too, so
-                    // the sweep count lands before the escalation.
+                    // The sweep count lands first: the report is observable on `Err` too.
                     report.sweeps += sweeps;
                     return Err(Error::Validation(format!(
-                        "pipeline did not converge after {MAX_PIPELINE_SWEEPS} sweeps; \
-                         a pass is producing oscillating IR"
+                        "passes did not converge in {MAX_PIPELINE_SWEEPS} sweeps"
                     )));
                 }
-                eprintln!("warning: pipeline did not converge after {MAX_PIPELINE_SWEEPS} sweeps");
             }
             break;
         }
     }
 
     report.sweeps += sweeps;
-    Ok(())
+    Ok(clean_at)
 }
 
-/// The driver's normalization ([`crate::passes::normalize`]): before the
-/// first pass of a list and behind every accepted change, so no pass reads
-/// another's orphans and no sweep is spent culling them.  Part of the
-/// change it follows, not a change of its own: the version, the bisect
-/// count and the replay list never see it (a replay re-normalizes behind
-/// each pass it re-runs).
+/// The driver's normalization ([`crate::passes::normalize`]), before a list's first pass and
+/// behind every accepted change that may leave the canonical form, so no pass reads another's
+/// orphans.  Part of the change it follows: the version, the bisect count and the replay list
+/// never see it (a replay re-normalizes behind each pass it re-runs).
 struct Normalize<'a> {
     preserved: &'a dyn Fn(&str) -> bool,
     lazy: bool,
@@ -632,13 +621,10 @@ struct Normalize<'a> {
 }
 
 impl Normalize<'_> {
-    /// Normalize `module` behind `after` (a pass name, or `entry`); what
-    /// it removed is reported as a `normalize` step, with text under trace
-    /// / CI (`before_text` being the triggering pass's after text, emitted
-    /// here at entry), and nothing removed is nothing reported.  The info
-    /// follows the validation mode: invalidated, or re-derived now, an
-    /// invalid module being a defect of the normalization itself that no
-    /// rollback can mend.
+    /// Normalizes `module` behind `after` (a pass name, or `entry`), reporting a `normalize`
+    /// step only when it removed something; `before_text` is the triggering pass's after text.
+    /// Under per-pass validation an invalid result is an `Err`, a defect of the normalization
+    /// itself that no rollback can mend.
     fn step(
         &self,
         module: &mut naga::Module,
@@ -673,14 +659,14 @@ impl Normalize<'_> {
                         && let Err(e) = interface.check(module)
                     {
                         return Err(Error::Validation(format!(
-                            "normalization behind '{after}' {e}"
+                            "normalization after '{after}' {e}"
                         )));
                     }
                     cell.set(info);
                 }
                 Err(e) => {
                     return Err(Error::Validation(format!(
-                        "normalization behind '{after}' produced invalid IR: {e}"
+                        "normalization after '{after}' produced invalid IR: {e}"
                     )));
                 }
             }
@@ -690,46 +676,68 @@ impl Normalize<'_> {
         } else {
             None
         };
-        let mut text_validation_ok = None;
-        if config.trace.validate_each_pass && !crate::module_needs_naga_baseline_skip(module) {
-            let verdict = io::validate_wgsl_text(
-                after_text
-                    .as_deref()
-                    .expect("after text must be available for text validation"),
-            );
-            text_validation_ok = Some(verdict.is_ok());
-            if let Err(e) = verdict {
-                return Err(Error::Validation(format!(
-                    "normalization behind '{after}' produced IR that round-trips to invalid WGSL text: {e}"
-                )));
-            }
-        }
-        let pass_report = PassReport {
-            pass_name: "normalize".to_string(),
-            before_bytes: before_text.as_ref().map(|text| text.len()),
-            after_bytes: after_text.as_ref().map(|text| text.len()),
-            changed: true,
-            duration_us,
-            validation_ok: true,
-            text_validation_ok,
-            rolled_back: false,
-        };
-        if let Some(run_dir) = self.trace_run_dir {
-            dump_trace_step(
-                run_dir,
-                report.pass_reports.len(),
-                before_text
-                    .as_deref()
-                    .expect("before text must be available when tracing"),
-                after_text
-                    .as_deref()
-                    .expect("after text must be available when tracing"),
-                &pass_report,
-            )?;
-        }
-        report.pass_reports.push(pass_report);
-        Ok(())
+        finish_step(
+            config,
+            report,
+            self.trace_run_dir,
+            module,
+            &format!("normalization after '{after}'"),
+            PassReport {
+                pass_name: "normalize".to_string(),
+                before_bytes: before_text.as_ref().map(|text| text.len()),
+                after_bytes: after_text.as_ref().map(|text| text.len()),
+                changed: true,
+                duration_us,
+                validation_ok: true,
+                text_validation_ok: None,
+                rolled_back: false,
+            },
+            before_text.as_deref(),
+            after_text.as_deref(),
+        )
     }
+}
+
+/// The bookkeeping behind one step, a pass's or the normalization's: the text verdict under
+/// `validate_each_pass` (`label` names the step in a failure; a rolled-back step and a
+/// baseline-skipped module, whose placeholder re-parses as an empty module, have none), then
+/// the report entry, dumped where the run traces.
+#[allow(clippy::too_many_arguments)]
+fn finish_step(
+    config: &Config,
+    report: &mut Report,
+    trace_run_dir: Option<&std::path::Path>,
+    module: &naga::Module,
+    label: &str,
+    mut step: PassReport,
+    before_text: Option<&str>,
+    after_text: Option<&str>,
+) -> Result<(), Error> {
+    if config.trace.validate_each_pass
+        && !step.rolled_back
+        && !crate::module_needs_naga_baseline_skip(module)
+    {
+        let verdict = io::validate_wgsl_text(
+            after_text.expect("after text must be available for text validation"),
+        );
+        step.text_validation_ok = Some(verdict.is_ok());
+        if let Err(e) = verdict {
+            return Err(Error::Validation(format!(
+                "{label} produced invalid WGSL text: {e}"
+            )));
+        }
+    }
+    if let Some(run_dir) = trace_run_dir {
+        dump_trace_step(
+            run_dir,
+            report.pass_reports.len(),
+            before_text.expect("before text must be available when tracing"),
+            after_text.expect("after text must be available when tracing"),
+            &step,
+        )?;
+    }
+    report.pass_reports.push(step);
+    Ok(())
 }
 
 // MARK: Trace directory allocation
@@ -763,10 +771,9 @@ fn prepare_trace_dir(config: &Config) -> Result<Option<PathBuf>, Error> {
     }
 }
 
-/// Claims `run-{stamp}[-suffix]` under `base` with `create_dir` (not
-/// `create_dir_all`) as the primitive: same-millisecond or concurrent
-/// callers agreeing on a stamp get `AlreadyExists`, the suffix increments,
-/// and first available wins with no check-then-act race window.
+/// Claims `run-{stamp}[-suffix]` under `base` through `create_dir`, not `create_dir_all`:
+/// callers agreeing on a stamp get `AlreadyExists` and move to the next suffix, with no
+/// check-then-act race.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn allocate_trace_run_dir(
     base: &std::path::Path,
@@ -898,8 +905,6 @@ mod trace_dir_tests {
 
     #[test]
     fn concurrent_claims_do_not_share_a_directory() {
-        // Two callers agreeing on a stamp: an idempotent `create_dir_all`
-        // primitive would hand both `run-{stamp}`.
         let tmp = TestTempDir::new();
         let first = allocate_trace_run_dir(tmp.path(), 99).expect("first");
         let second = allocate_trace_run_dir(tmp.path(), 99).expect("second");
@@ -913,9 +918,7 @@ mod trace_dir_tests {
 
 #[cfg(test)]
 mod driver_tests {
-    //! Rollback, hard-fail escalation, and idle-skip coverage on synthetic
-    //! passes; each is a deterministic function of the module, as
-    //! `Pass::run` demands.
+    //! Synthetic passes, each a deterministic function of the module as `Pass::run` demands.
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -1016,9 +1019,8 @@ mod driver_tests {
         }
     }
 
-    /// Adds `var t: u32;` and a store to it when exactly `.0` locals
-    /// exist: a valid change the rollback tests can watch survive,
-    /// stageable across sweeps, and live, so normalization keeps it.
+    /// Adds `var t: u32;` and a store to it when exactly `.0` locals exist: a valid, live change,
+    /// stageable across sweeps.
     struct AddLocalPass(usize);
 
     impl Pass for AddLocalPass {
@@ -1065,9 +1067,7 @@ mod driver_tests {
         }
     }
 
-    /// Empties the first function's body when it has one: everything the
-    /// body reached is unreachable from then on, which normalization culls
-    /// right behind the pass.
+    /// Empties the first function's body, orphaning everything it reached.
     struct EmptyBodyPass;
     impl Pass for EmptyBodyPass {
         fn name(&self) -> &'static str {
@@ -1087,8 +1087,7 @@ mod driver_tests {
         }
     }
 
-    /// Reads the module's info, counting the reads that succeed; never
-    /// changes anything.
+    /// Reads the module's info, counting the reads that succeed.
     struct ReadInfoPass(Rc<Cell<usize>>);
 
     impl Pass for ReadInfoPass {
@@ -1102,9 +1101,8 @@ mod driver_tests {
         }
     }
 
-    /// Reads the shared analysis of the first body and keeps every answer,
-    /// so a recomputed one cannot land at a freed address; never changes
-    /// anything.
+    /// Reads the shared analysis of the first body and keeps every answer, so a recomputed one
+    /// cannot land at a freed address.
     struct ReadLensPass(Rc<std::cell::RefCell<Vec<super::context::AccessLens>>>);
 
     impl Pass for ReadLensPass {
@@ -1120,7 +1118,30 @@ mod driver_tests {
         }
     }
 
-    /// Counts the driver's invocations; never changes anything.
+    /// Names the first function's first local `renamed`, once: a change of names alone.
+    struct RenameLocalPass;
+
+    impl Pass for RenameLocalPass {
+        fn name(&self) -> &'static str {
+            "synthetic_rename_local"
+        }
+        fn renames_only(&self) -> bool {
+            true
+        }
+        fn run(&mut self, module: &mut naga::Module, _: &PassContext<'_>) -> Result<bool, Error> {
+            let function = first_function(module);
+            let Some((_, local)) = function.local_variables.iter_mut().next() else {
+                return Ok(false);
+            };
+            if local.name.as_deref() == Some("renamed") {
+                return Ok(false);
+            }
+            local.name = Some("renamed".to_owned());
+            Ok(true)
+        }
+    }
+
+    /// Counts its runs.
     struct CountingPass(Rc<Cell<usize>>);
 
     impl Pass for CountingPass {
@@ -1168,8 +1189,6 @@ mod driver_tests {
         }
     }
 
-    /// The interface postcondition in CI mode names the pass, like an
-    /// invalid IR does; the plain path judges the shipped text once.
     #[test]
     fn validate_each_pass_escalates_an_interface_change_to_err() {
         let mut module = parsed_module();
@@ -1221,9 +1240,6 @@ mod driver_tests {
         );
     }
 
-    /// Two failures in one sweep: the second rollback must rebuild from the
-    /// accepted pass only; replaying every earlier pass would ship the first
-    /// corruption unvalidated.
     #[test]
     fn rollback_replays_only_accepted_passes() {
         let mut module = parsed_module();
@@ -1269,15 +1285,13 @@ mod driver_tests {
         );
     }
 
-    /// The backup is taken once per run, so a rejection in sweep two must
-    /// replay sweep one's accepted work as well as its own.
     #[test]
     fn rollback_replays_accepted_passes_from_earlier_sweeps() {
         let mut module = parsed_module();
         let cfg = baseline_config(/*validate_each_pass=*/ false);
         let mut report = Report::new(0);
-        // Sweep 1: the second pass adds the first local; sweep 2: the first
-        // pass adds the second.  The corrupting pass is rejected in both.
+        // Sweep 1: the second pass adds the first local; sweep 2: the first adds the second.  The
+        // corrupting pass is rejected in both.
         let passes: Vec<Box<dyn Pass>> = vec![
             Box::new(AddLocalPass(1)),
             Box::new(AddLocalPass(0)),
@@ -1310,8 +1324,7 @@ mod driver_tests {
             ];
             let info = io::validate_module(&module).expect("valid input");
             run_to_fixed_point(&mut module, info, &cfg, &mut report, passes).expect("converges");
-            // Sweep 2 re-runs only the pass that changed (now idle) and
-            // skips the one already clean at that version.
+            // Sweep 2 re-runs only the pass that changed, skipping the one clean at that version.
             assert_eq!(report.sweeps, 2, "validate_each_pass={validate_each_pass}");
             assert_eq!(
                 runs.get(),
@@ -1326,7 +1339,52 @@ mod driver_tests {
         }
     }
 
-    /// `opt_bisect_limit = N` ships exactly the first N accepted changes.
+    /// The late ring's first sweep runs only the pass the ring never ran, and what follows a
+    /// change it makes.
+    #[test]
+    fn the_late_ring_starts_from_the_rings_clean_state() {
+        for (inserted_changes, expected_late_counts) in [(false, 0), (true, 1)] {
+            let (ring_counts, late_counts) = (Rc::new(Cell::new(0usize)), Rc::new(Cell::new(0)));
+            let inserted_runs = Rc::new(Cell::new(0usize));
+            let inserted: Box<dyn Pass> = if inserted_changes {
+                Box::new(AddLocalPass(1))
+            } else {
+                Box::new(ReadInfoPass(Rc::clone(&inserted_runs)))
+            };
+            let mut module = parsed_module();
+            let cfg = baseline_config(/*validate_each_pass=*/ false);
+            let mut report = Report::new(0);
+            let info = io::validate_module(&module).expect("valid input");
+            run_lists(
+                &mut module,
+                info,
+                &cfg,
+                &mut report,
+                &TailRender::default(),
+                &mut Stages {
+                    ring: &mut [
+                        Box::new(AddLocalPass(0)),
+                        Box::new(CountingPass(Rc::clone(&ring_counts))),
+                    ],
+                    late: &mut [
+                        Box::new(AddLocalPass(0)),
+                        inserted,
+                        Box::new(CountingPass(Rc::clone(&late_counts))),
+                    ],
+                    tail: &mut [],
+                },
+            )
+            .expect("converges");
+            assert_eq!(ring_counts.get(), 1);
+            assert_eq!(
+                late_counts.get(),
+                expected_late_counts,
+                "inserted_changes={inserted_changes}"
+            );
+            assert_eq!(inserted_runs.get(), usize::from(!inserted_changes));
+        }
+    }
+
     #[test]
     fn opt_bisect_limit_keeps_exactly_n_accepted_changes() {
         for (limit, expected_locals) in [(0u64, 0usize), (1, 1), (2, 2), (5, 2)] {
@@ -1374,9 +1432,6 @@ mod driver_tests {
         )
     }
 
-    /// The input's `let` names are gone before the first pass runs, so
-    /// no pass has to clear them and nothing waits a sweep for it; the
-    /// pins - a phony access to a binding - stay.
     #[test]
     fn named_expressions_are_cleared_at_entry_but_the_pins() {
         let mut module = io::parse_wgsl(
@@ -1403,9 +1458,6 @@ mod driver_tests {
         io::validate_module(&module).expect("still valid");
     }
 
-    /// Normalization runs behind every accepted change, reported as its
-    /// own step only when it removed something, and never counts as a
-    /// change of its own.
     #[test]
     fn normalization_follows_every_accepted_change() {
         let mut module =
@@ -1449,9 +1501,8 @@ mod driver_tests {
         assert!(module.entry_points[0].function.local_variables.is_empty());
     }
 
-    /// The lazy driver is an optimisation of the per-pass one: module and
-    /// report agree whether the run is clean, meets an invalid module a
-    /// pass reads, or one nobody reads.
+    /// Module and report agree whether the run is clean, meets an invalid module a pass reads, or
+    /// one nobody reads.
     #[test]
     fn lazy_and_per_pass_validation_agree() {
         type Passes = Vec<Box<dyn Pass>>;
@@ -1518,8 +1569,7 @@ mod driver_tests {
         }
     }
 
-    /// Lazy validation pays once per read of a changed module, plus the
-    /// final one; per-pass validation pays once per change.
+    /// One validation per read of a changed module, plus the final one.
     #[test]
     fn lazy_validation_pays_per_read_not_per_change() {
         let cfg = baseline_config(/*validate_each_pass=*/ false);
@@ -1563,8 +1613,6 @@ mod driver_tests {
         }
     }
 
-    /// Passes that leave the module unchanged share an analysis; an
-    /// accepted change drops it.
     #[test]
     fn shared_analyses_survive_idle_passes_and_not_a_change() {
         let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -1588,9 +1636,51 @@ mod driver_tests {
         assert!(!Rc::ptr_eq(&seen[1], &seen[2]), "a change drops it");
     }
 
-    /// A pass reading an invalid module fails its read; the re-run per
-    /// pass names and rolls back the pass at fault, and the reader then
-    /// reads the restored module.
+    #[test]
+    fn a_rename_keeps_the_info_and_the_analyses() {
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut module = parsed_module();
+        let cfg = baseline_config(/*validate_each_pass=*/ false);
+        let mut report = Report::new(0);
+        let name_log = std::cell::RefCell::new(crate::name_map::NameLog::default());
+        let tail = TailRender::default();
+        let cell = ModuleInfoCell::new(io::validate_module(&module).expect("valid input"));
+        let analyses = AnalysisCache::default();
+        let version = Cell::new(0u64);
+        let shared = Shared {
+            cell: &cell,
+            name_log: &name_log,
+            tail: &tail,
+            analyses: &analyses,
+            version: &version,
+        };
+        let reads = || Box::new(ReadInfoPass(Rc::new(Cell::new(0))));
+        run_stages(
+            &mut module,
+            &cfg,
+            &mut report,
+            shared,
+            &mut Stages {
+                ring: &mut [
+                    Box::new(AddLocalPass(0)),
+                    Box::new(ReadLensPass(Rc::clone(&seen))),
+                    reads(),
+                    Box::new(RenameLocalPass),
+                    Box::new(ReadLensPass(Rc::clone(&seen))),
+                    reads(),
+                ],
+                late: &mut [],
+                tail: &mut [],
+            },
+            Validation::Lazy,
+        )
+        .expect("converges");
+        assert_eq!(first_function(&mut module).local_variables.len(), 1);
+        assert_eq!(cell.validations.get(), 1, "one read after the added local");
+        let seen = seen.borrow();
+        assert!(Rc::ptr_eq(&seen[0], &seen[1]), "the rename kept the entry");
+    }
+
     #[test]
     fn a_read_of_an_invalid_module_names_the_pass_at_fault() {
         let reads = Rc::new(Cell::new(0usize));

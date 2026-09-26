@@ -5,6 +5,7 @@
     error: string | null;
     bailout: string | null;
     fallback: string | null;
+    dropped: string[];
     loading: boolean;
     optionsOpen: boolean;
     onToggleOptions: () => void;
@@ -16,28 +17,44 @@
     error,
     bailout,
     fallback,
+    dropped,
     loading,
     optionsOpen,
     onToggleOptions,
   }: Props = $props();
 
-  // Error (red), bailout or fallback (amber): a bailout ships the input
-  // compacted, so byte stats would overstate the win; a fallback ships naga's
-  // emitter text, which only the CLI otherwise warns about.
+  // Error (red), bailout, fallback or dropped constants (amber): a bailout
+  // ships the input compacted, so byte stats would overstate the win, and a
+  // fallback ships naga's emitter text; both stand in for the stats.  Dropped
+  // constants leave a library without declarations its consumer may name and
+  // sit beside the stats.  Only the CLI otherwise warns about the last two.
+  // Constants drop only from IR-printed text, so they may join a fallback
+  // but never a bailout.
+  let droppedText = $derived(
+    dropped.length > 0
+      ? `Not declared in the output: ${dropped.join(", ")}\nThese abstract constants were folded into their uses; give each a type (const NAME: T = ...) to keep it.`
+      : null,
+  );
   let notice = $derived(
     error
-      ? { text: error, amber: false }
+      ? { text: error, amber: false, stats: false }
       : bailout
         ? {
-            text: `Not optimized: ${bailout}\nThe output is the input with comments removed and whitespace collapsed.`,
+            text: `Not optimized: ${bailout}\nThe output is the input, at most with comments removed and whitespace collapsed.`,
             amber: true,
+            stats: false,
           }
         : fallback
           ? {
-              text: `Partially optimized: ${fallback}.\nThe output was minified by the IR passes but printed by naga's emitter, so it is larger than nagami's own text.`,
+              text:
+                `Partially optimized: ${fallback}.\nThe output was minified by the IR passes but printed by naga's emitter, so it is larger than nagami's own text.` +
+                (droppedText ? `\n${droppedText}` : ""),
               amber: true,
+              stats: false,
             }
-          : null,
+          : droppedText
+            ? { text: droppedText, amber: true, stats: true }
+            : null,
   );
 
   let noticeExpanded = $state(false);
@@ -78,7 +95,9 @@
     {#if notice}
       <div class="relative flex items-center" bind:this={noticeContainer}>
         <button
-          class="flex items-center gap-1 transition-colors px-1.5 py-0.5 rounded hover:bg-white/6 cursor-pointer max-w-[60vw] {notice.amber
+          class="flex items-center gap-1 transition-colors px-1.5 py-0.5 rounded hover:bg-white/6 cursor-pointer {notice.stats
+            ? 'max-w-[35vw]'
+            : 'max-w-[60vw]'} {notice.amber
             ? 'text-amber-400 hover:text-amber-300'
             : 'text-red-400 hover:text-red-300'}"
           onclick={() => (noticeExpanded = !noticeExpanded)}
@@ -107,6 +126,9 @@
           </div>
         {/if}
       </div>
+    {/if}
+    {#if notice && !notice.stats}
+      <!-- The notice stands in for the stats. -->
     {:else if inputBytes > 0}
       <span>{inputBytes.toLocaleString()}</span>
       <span class="text-slate-600">→</span>

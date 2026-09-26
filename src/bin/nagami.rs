@@ -1,12 +1,7 @@
-//! Nagami CLI: arguments -> [`nagami::config::Config`] -> [`nagami::run`],
-//! output to stdout, a file, or in place.
+//! Nagami CLI: arguments -> [`nagami::config::Config`] -> [`nagami::run`].
 //!
-//! Exit codes:
-//!
-//! * `0` - success (or `--check` passed with no proposed changes).
-//! * `1` - `--check` detected that minification would modify the input.
-//! * `2` - any other failure (I/O, parse, validation, emit), including a
-//!   text-only bailout under `--strict-fallback`.
+//! Exit codes: `0` success (`--check`: nothing to change), `1` `--check` would change the input,
+//! `2` any other failure, a bailout under `--strict-fallback` included.
 
 #![cfg(feature = "cli")]
 
@@ -17,8 +12,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, ValueEnum};
 
-/// `json`: one document on stdout with the source as a field, so agent
-/// callers parse a single stream; diagnostics stay on stderr either way.
+/// `json`: one document on stdout, the source a field of it; diagnostics stay on stderr.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 enum OutputFormat {
     #[default]
@@ -98,7 +92,7 @@ struct Args {
         short = 'q',
         long,
         conflicts_with = "stats",
-        help = "Suppress non-error CLI output (including stats)."
+        help = "Suppress the size summary; warnings still print."
     )]
     quiet: bool,
 
@@ -115,7 +109,7 @@ struct Args {
 
     #[arg(
         long,
-        help = "Re-validate emitted WGSL text after every pass and escalate any failure to a hard error (instead of the default silent per-pass rollback)."
+        help = "Re-validate emitted WGSL text after every pass and fail on an invalid one (instead of rolling the pass back)."
     )]
     validate_each_pass: bool,
 
@@ -136,14 +130,14 @@ struct Args {
     #[arg(
         long,
         value_name = "N",
-        help = "Max expression node count for inlining a function (default: 48, baseline/aggressive: 24)."
+        help = "Max expression node count for inlining a function (default: 48, aggressive: 24; baseline never inlines)."
     )]
     max_inline_node_count: Option<usize>,
 
     #[arg(
         long,
         value_name = "N",
-        help = "Max call sites for inlining a function (default: 6, baseline/aggressive: 3)."
+        help = "Max call sites for inlining a function (default: 6, aggressive: 3; baseline never inlines)."
     )]
     max_inline_call_sites: Option<usize>,
 
@@ -176,14 +170,14 @@ struct Args {
         long,
         value_name = "N",
         conflicts_with = "sig_figs",
-        help = "Round every float literal to at most N decimal places (lossy)."
+        help = "Round float literals to at most N decimal places (lossy; override declarations, workgroup sizes and module-scope initializers that read an override stay exact)."
     )]
     decimal_places: Option<u8>,
 
     #[arg(
         long,
         value_name = "N",
-        help = "Round every float literal to at most N significant figures (lossy)."
+        help = "Round float literals to at most N significant figures (lossy; override declarations, workgroup sizes and module-scope initializers that read an override stay exact)."
     )]
     sig_figs: Option<u8>,
 
@@ -206,8 +200,7 @@ struct Args {
     format: OutputFormat,
 }
 
-/// Clap rejects both flags together, so only the at-most-one-set case
-/// needs mapping; neither set means `Full` for every float kind.
+/// Clap rejects both flags together.
 fn precision_from_cli(
     decimal_places: Option<u8>,
     sig_figs: Option<u8>,
@@ -222,25 +215,46 @@ fn precision_from_cli(
     }
 }
 
-/// What a bailout earns the caller: `Err` under `--strict-fallback`, otherwise
-/// the warning text.  Split out to be testable - `cargo test` does not rebuild
-/// this binary, so a spawn test would assert against a stale one.
+/// `Err` under `--strict-fallback`, else the warning.  A function for unit tests: `cargo test`
+/// does not rebuild this binary, so a spawn test would run a stale one.
 fn bailout_notice(bailout: Option<&str>, strict: bool) -> Result<Option<String>, String> {
     match bailout {
         None => Ok(None),
-        Some(reason) if strict => Err(format!("--strict-fallback: {reason}")),
+        Some(reason) if strict => Err(format!(
+            "--strict-fallback: input would ship unoptimized: {reason}"
+        )),
         Some(reason) => Ok(Some(format!(
-            "warning: output is lexically compacted only, the IR pipeline did not apply:\n{reason}"
+            "warning: input shipped unoptimized: {reason}"
         ))),
     }
 }
 
+/// The warning for [`nagami::pipeline::Report::dropped_constants`], if any.
+fn dropped_constants_notice(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        format!(
+            "warning: abstract constants not declared in the output: {} (give each a type to \
+             keep it)",
+            names.join(", ")
+        )
+    })
+}
+
+/// The warning for a run the sweep cap cut short, once per run; a bisect limit's cut was asked
+/// for.
+fn convergence_notice(converged: bool, bisect_limit: Option<u64>) -> Option<String> {
+    (!converged && bisect_limit.is_none()).then(|| {
+        format!(
+            "warning: passes did not converge in {} sweeps",
+            nagami::pipeline::MAX_PIPELINE_SWEEPS
+        )
+    })
+}
+
 fn main() -> ExitCode {
-    // Forward-substitution builds expression trees as deep as the input's
-    // statement count and several IR walks recurse per level: the 8 MiB
-    // main stack overflows (SIGABRT under `panic = "abort"`) near ~9k
-    // chained reassignments; a lazily-committed 256 MiB worker stack moves
-    // that cliff far past any real shader.
+    // Forward substitution builds expression trees as deep as the input's statement count and IR
+    // walks recurse per level, so the main stack overflows (an abort) on long reassignment chains;
+    // a lazily committed worker stack moves that cliff past any real shader.
     const WORKER_STACK_BYTES: usize = 256 * 1024 * 1024;
     match std::thread::Builder::new()
         .name("nagami".into())
@@ -249,11 +263,9 @@ fn main() -> ExitCode {
     {
         Ok(worker) => match worker.join() {
             Ok(code) => code,
-            // Unreachable under `panic = "abort"`; a defined exit beats an
-            // unwrap if that ever changes.
+            // Unreachable under `panic = "abort"`, but defined if that changes.
             Err(_) => ExitCode::from(2),
         },
-        // Stack reservation failed: run on the default stack.
         Err(_) => cli_main(),
     }
 }
@@ -265,11 +277,9 @@ fn cli_main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
             eprintln!("{err}");
-            // The JSON contract holds on every failure past argument
-            // parsing: one document on stdout, the diagnostic on stderr,
-            // exit 2.  A failure `nagami::run` did not produce (a file the
-            // CLI could not read or write, `--strict-fallback`) is filed
-            // under the kind nearest to it.
+            // Every failure past argument parsing prints one document; one `nagami::run` did not
+            // produce (a file the CLI could not read or write, `--strict-fallback`) takes the
+            // nearest kind.
             if json {
                 let err = match err.downcast::<nagami::error::Error>() {
                     Ok(err) => *err,
@@ -285,8 +295,8 @@ fn cli_main() -> ExitCode {
     }
 }
 
-/// `--strict-fallback` refusing a bailout: an error of its own kind, so the
-/// JSON document can file it apart from an I/O failure.
+/// `--strict-fallback` refusing a bailout, a type of its own so the JSON document files it as
+/// `emit`, not `io`.
 #[derive(Debug)]
 struct StrictFallback(String);
 
@@ -298,7 +308,7 @@ impl std::fmt::Display for StrictFallback {
 
 impl std::error::Error for StrictFallback {}
 
-/// Exit code per the module header; hard failures are the `Err` arm.
+/// The exit code; hard failures are `Err`.
 fn run_cli(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
     if args.in_place && is_dash_path(&args.input) {
         return Err(io::Error::new(
@@ -308,8 +318,6 @@ fn run_cli(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         .into());
     }
 
-    // Writing the output over the `--preamble` file would destroy the
-    // declarations the run strips.
     if let Some(preamble_path) = args.preamble.as_ref() {
         let dest: Option<&Path> = if args.in_place {
             Some(args.input.as_path())
@@ -335,9 +343,8 @@ fn run_cli(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         }
     }
 
-    // Preflight --name-map destinations so a refusal changes nothing on
-    // disk (a late guard would fire after --in-place rewrote the input);
-    // a not-yet-created -o falls back to path equality.
+    // Before any write, so a refusal leaves the disk untouched; a not-yet-created -o compares by
+    // path.
     if let Some(map_path) = args.name_map.as_deref() {
         if is_dash_path(map_path) {
             return Err(io::Error::new(
@@ -371,12 +378,10 @@ fn run_cli(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         }
     }
 
-    // stdout carries raw WGSL or the JSON document, never both.
     if args.format == OutputFormat::Json && args.output.as_deref().is_some_and(is_dash_path) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "-o - conflicts with --format json (the JSON document on stdout \
-             embeds the source; drop -o - or use -o <file>)",
+            "-o - conflicts with --format json: stdout carries the JSON document",
         )
         .into());
     }
@@ -426,7 +431,15 @@ fn run_cli(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         Ok(None) => {}
     }
     if let Some(reason) = output.report.fallback.as_deref() {
-        eprintln!("warning: {reason}; shipping naga emitter output (still IR-minified)");
+        eprintln!("warning: {reason}; naga's writer printed the output");
+    }
+    if let Some(warning) = dropped_constants_notice(&output.report.dropped_constants) {
+        eprintln!("{warning}");
+    }
+    if let Some(warning) =
+        convergence_notice(output.report.converged, config.trace.opt_bisect_limit)
+    {
+        eprintln!("{warning}");
     }
 
     if args.check {
@@ -453,8 +466,7 @@ fn run_cli(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
         write_atomic(&args.input, &output.source)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", args.input.display())))?;
     } else if let Some(path) = args.output.as_deref() {
-        // `-o -` gets no path prefix (`-` is no path); `-o` onto the input
-        // itself writes atomically like --in-place.
+        // `-o` onto the input writes atomically like --in-place; `-o -` errors carry no path.
         let r = if !is_dash_path(path) && same_file(path, &args.input) {
             write_atomic(path, &output.source)
         } else {
@@ -472,8 +484,8 @@ fn run_cli(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
     if args.format == OutputFormat::Json {
         write_json(&output)?;
     }
-    // `--stats` is explicit; the implicit summary rides only a text run that
-    // wrote a file.
+    // `--stats` is explicit; the implicit summary rides only a text run with `-o` or
+    // `--in-place`.
     let show_summary = args.stats
         || (args.format == OutputFormat::Text
             && !args.quiet
@@ -485,8 +497,7 @@ fn run_cli(args: Args) -> Result<u8, Box<dyn std::error::Error>> {
     Ok(0)
 }
 
-/// The JSON document on stdout through the same error path as the shader: a
-/// closed pipe is the documented I/O failure, not a panic.
+/// Through [`write_output`], so a closed pipe is an I/O error, not a `println!` panic.
 fn write_json(output: &nagami::Output) -> Result<(), io::Error> {
     let mut document = nagami::json::render_output(output);
     document.push('\n');
@@ -497,9 +508,8 @@ fn is_dash_path(path: &Path) -> bool {
     path == Path::new("-")
 }
 
-/// Same on-disk file: device + inode on Unix (hard links included),
-/// canonical paths elsewhere.  `false` when either path cannot be
-/// stat-ed, so a not-yet-created output never matches.
+/// Device and inode on Unix (hard links included), canonical paths elsewhere; `false` when either
+/// path cannot be stat-ed, so a not-yet-created output never matches.
 fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -540,13 +550,10 @@ fn write_output(path: &Path, content: &str) -> Result<(), io::Error> {
     }
 }
 
-/// Sibling temp file, then `rename` over `path`: atomic on POSIX and
-/// `MoveFileEx(REPLACE_EXISTING)` on Windows, so the destination always
-/// holds the old or the new contents.  No non-atomic fallback: it would
-/// overwrite the input on exactly the failures (ENOSPC, EACCES, ENOTSUP)
-/// the atomic write defends against.  Temp names are salted with pid +
-/// nanos and opened `create_new`, so concurrent invocations cannot
-/// clobber each other.
+/// A sibling temp file renamed over `path` (`MoveFileEx(REPLACE_EXISTING)` on Windows), so the
+/// destination holds the old or the new contents; no non-atomic fallback, which would clobber the
+/// input on the very failures (ENOSPC, EACCES, ENOTSUP) this defends against.  The temp name
+/// (pid, nanos) is opened `create_new`, so concurrent runs cannot collide.
 fn write_atomic(path: &Path, content: &str) -> Result<(), io::Error> {
     // Through a symlink the real shader is what changes, not the link, and
     // the temp lands beside it (`rename` needs one filesystem).
@@ -577,9 +584,8 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), io::Error> {
                 .create_new(true)
                 .open(&tmp_path)?;
             file.write_all(content.as_bytes())?;
-            // Page-cache writes succeed on a full device; ENOSPC surfaces at
-            // `sync_all`, and swallowing it would rename a file whose
-            // contents never reached the disk.
+            // Page-cache writes succeed on a full device: ENOSPC surfaces only here, before the
+            // rename.
             file.sync_all()?;
         }
         // `create_new` used the default mode; the destination's permissions
@@ -594,8 +600,6 @@ fn write_atomic(path: &Path, content: &str) -> Result<(), io::Error> {
     result
 }
 
-/// Byte-delta summary on stderr; growth is reported too so a parser
-/// survives a regression.
 fn print_summary(report: &nagami::pipeline::Report) {
     let input = report.input_bytes;
     let output = report.output_bytes;
@@ -631,11 +635,27 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
-    /// Clap's `debug_assert` catches arg-name drift in `conflicts_with` /
-    /// `requires` lists, which otherwise panics only at user invocation.
-    /// Without the escalation a build ships input-shaped output on exit 0.
-    /// Only the decision is covered; the process-level half (exit 2, no output
-    /// file) needs a rebuilt binary.
+    #[test]
+    fn dropped_constants_are_named_in_one_warning() {
+        assert_eq!(dropped_constants_notice(&[]), None);
+        let warning = dropped_constants_notice(&["TWO_PI".to_owned(), "SEGMENTS".to_owned()])
+            .expect("a dropped constant must be announced");
+        assert!(warning.starts_with("warning: "), "{warning}");
+        assert!(warning.contains(": TWO_PI, SEGMENTS ("), "{warning}");
+        assert!(warning.contains("give each a type"), "{warning}");
+    }
+
+    #[test]
+    fn non_convergence_warns_once_unless_bisected() {
+        assert_eq!(convergence_notice(true, None), None);
+        assert_eq!(convergence_notice(false, Some(3)), None);
+        let warning = convergence_notice(false, None).expect("a capped run must be announced");
+        assert!(
+            warning.starts_with("warning: passes did not converge"),
+            "{warning}"
+        );
+    }
+
     #[test]
     fn strict_fallback_escalates_a_bailout_that_otherwise_only_warns() {
         assert!(matches!(bailout_notice(None, false), Ok(None)));
@@ -645,8 +665,8 @@ mod tests {
             .expect("the default must not fail the run")
             .expect("a bailout must still be announced");
         assert!(
-            warning.contains("lexically compacted only"),
-            "the warning must say the IR pipeline did not apply: {warning}"
+            warning.starts_with("warning: input shipped unoptimized: "),
+            "{warning}"
         );
         assert!(warning.contains("naga cannot parse the input"));
 
@@ -659,6 +679,7 @@ mod tests {
         );
     }
 
+    /// Arg-name drift in `conflicts_with` / `requires` otherwise panics only when a user hits it.
     #[test]
     fn args_command_definition_is_internally_consistent() {
         Args::command().debug_assert();

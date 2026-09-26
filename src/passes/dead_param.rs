@@ -1,8 +1,6 @@
-//! Dead-parameter elimination: arguments never read inside the callee are
-//! stripped from the signature and from every call site.  Entry points are
-//! skipped because their signatures are part of the pipeline contract, and
-//! a library module (no entry point) is left alone: its functions are its
-//! exports, whose arity callers outside the module pass.
+//! Dead-parameter elimination: a parameter the callee never reads leaves the signature and every
+//! call site. Entry points, preserved functions and a library module's functions keep their
+//! declared arity, which a pipeline or an outside caller passes.
 
 use super::expr_util::is_library_module;
 use crate::error::Error;
@@ -10,9 +8,7 @@ use crate::handle_set::{HandleMap, HandleSet};
 use crate::ir::visit::for_each_function_mut;
 use crate::pipeline::{Pass, PassContext};
 
-/// Removes unused parameters from ordinary functions and their call sites;
-/// entry points, preserve-listed functions and every function of a library
-/// module export a fixed signature.
+/// Removes unused parameters from ordinary functions and their call sites.
 #[derive(Debug, Default)]
 pub struct DeadParamPass;
 
@@ -25,8 +21,7 @@ impl Pass for DeadParamPass {
         if is_library_module(module) {
             return Ok(false);
         }
-        // Unused: the `FunctionArgument` handle is unreachable from every
-        // statement root.
+        // Unused: its `FunctionArgument` is unreachable from every statement root.
         let mut removals: HandleMap<naga::Function, Vec<usize>> = Default::default();
 
         for (fh, func) in module.functions.iter() {
@@ -34,9 +29,8 @@ impl Pass for DeadParamPass {
                 continue;
             }
 
-            // A preserved function's signature is an external contract:
-            // `--preserve-symbol` callers and re-prepended `--preamble`
-            // definitions pass the original arity.
+            // A preserved signature is a contract: `--preserve-symbol` callers and re-prepended
+            // `--preamble` definitions pass the original arity.
             if func
                 .name
                 .as_deref()
@@ -47,7 +41,6 @@ impl Pass for DeadParamPass {
 
             let live = compute_live_expr_set(func);
 
-            // One arena pass, so the filter is O(1) per parameter.
             let mut live_arg = vec![false; func.arguments.len()];
             for (h, e) in func.expressions.iter() {
                 if let naga::Expression::FunctionArgument(idx) = e
@@ -77,36 +70,12 @@ impl Pass for DeadParamPass {
         }
 
         for (&fh, indices) in &removals {
-            let func = &mut module.functions[fh];
-
-            // Removed slots' types, parallel to `indices`, needed after
-            // `func.arguments` has shrunk.
-            let removed_types: Vec<naga::Handle<naga::Type>> =
-                indices.iter().map(|&i| func.arguments[i].ty).collect();
-
-            // Reverse iteration keeps earlier indices valid.
-            for &idx in indices.iter().rev() {
-                func.arguments.remove(idx);
-            }
-
-            // Dead args become a typed `ZeroValue`, live args shift down past
-            // removed slots; `indices` is tiny, so a linear scan beats a
-            // hash set.
-            for (_, expr) in func.expressions.iter_mut() {
-                if let naga::Expression::FunctionArgument(arg_idx) = expr {
-                    let old = *arg_idx as usize;
-                    if let Some(removed) = indices.iter().position(|&i| i == old) {
-                        *expr = naga::Expression::ZeroValue(removed_types[removed]);
-                    } else {
-                        let shift = indices.iter().filter(|&&i| i < old).count();
-                        *arg_idx = (old - shift) as u32;
-                    }
-                }
-            }
+            // The arena still holds the dead reads: each becomes a typed `ZeroValue`.
+            crate::ir::rewrite::remove_parameters(&mut module.functions[fh], indices, |_, arg| {
+                naga::Expression::ZeroValue(arg.ty)
+            });
         }
 
-        // A callback cannot `?`: hold the first error, skip the rest of the
-        // walk, and raise it after.
         let mut result = Ok(());
         for_each_function_mut(&mut module.functions, &mut module.entry_points, &mut |f| {
             if result.is_ok() {
@@ -121,7 +90,6 @@ impl Pass for DeadParamPass {
 
 // MARK: Call-site surgery
 
-/// Indices are consumed in reverse so earlier positions stay valid.
 fn remove_call_args_in_block(
     block: &mut naga::Block,
     removals: &HandleMap<naga::Function, Vec<usize>>,
@@ -139,9 +107,7 @@ fn remove_call_args_in_block(
             && let Some(indices) = removals.get(function)
         {
             for &idx in indices.iter().rev() {
-                // Arity drift surfaces as an error attributed to this pass,
-                // not a downstream validation failure under another pass's
-                // name.
+                // Arity drift errors here, under this pass's name, not in a later validation.
                 if idx >= arguments.len() {
                     result = Err(Error::Validation(format!(
                         "dead_param: removal index {idx} out of bounds for call \
@@ -180,10 +146,8 @@ fn compute_live_expr_set(func: &naga::Function) -> HandleSet<naga::Expression> {
     live
 }
 
-/// Every handle a statement directly references, Emit'd ones included
-/// (let-bound names reachable from elsewhere); a missed statement variant
-/// would under-track liveness and remove a live parameter, which the shared
-/// walker's exhaustive match defends against.
+/// Every handle a statement references, `Emit`ted ones included (a bound name is read from
+/// elsewhere); the shared walker's exhaustive match keeps a new variant from hiding a live read.
 fn collect_stmt_expr_roots(block: &naga::Block, roots: &mut Vec<naga::Handle<naga::Expression>>) {
     crate::ir::visit::visit_block_expression_handles(
         block,
@@ -194,15 +158,9 @@ fn collect_stmt_expr_roots(block: &naga::Block, roots: &mut Vec<naga::Handle<nag
 
 // MARK: Constructibility gating
 
-/// Dead uses are rewritten to `ZeroValue(ty)`, which the validator rejects
-/// for any type without the `CONSTRUCTIBLE` flag.  naga's own
-/// `is_constructible` mirrors that flag exactly: it rejects the opaque
-/// leaves (pointers, samplers, images, atomics, acceleration structures,
-/// binding arrays) and recurses into aggregates, so an override- or
-/// runtime-sized array, or a struct containing one, is rejected too - such
-/// arrays carry `ARGUMENT` but not `CONSTRUCTIBLE`, and a flat deny-list
-/// treating every `Array` as constructible would force a whole-pass
-/// rollback.
+/// Dead uses become `ZeroValue(ty)`, which the validator rejects for a type without the
+/// `CONSTRUCTIBLE` flag; naga's `is_constructible` mirrors that flag exactly, opaque leaves and
+/// override-sized arrays (`ARGUMENT` but not `CONSTRUCTIBLE`) included.
 fn is_non_constructible_type(
     ty_handle: naga::Handle<naga::Type>,
     types: &naga::UniqueArena<naga::Type>,
@@ -234,9 +192,6 @@ mod tests {
         (changed, module)
     }
 
-    /// A library's functions are called from outside the module with the
-    /// arity they declare; the name map covers renames, nothing covers an
-    /// arity change.
     #[test]
     fn a_library_module_keeps_every_signature() {
         let (changed, module) = run_pass(
@@ -342,8 +297,7 @@ fn helper() -> f32 {
 
     #[test]
     fn removes_first_param_remaps_second() {
-        // A wrong `FunctionArgument(1)` -> `FunctionArgument(0)` shift fails
-        // validation.
+        // A wrong `FunctionArgument(1)` -> `FunctionArgument(0)` shift fails validation.
         let src = r#"
 fn helper(unused: f32, used: f32) -> f32 {
     return used;
@@ -420,7 +374,6 @@ fn helper(unused: ptr<function, f32>, v: f32) -> f32 {
 
     #[test]
     fn preserves_unused_override_sized_array_param() {
-        // `ArraySize::Pending` carries `ARGUMENT` but not `CONSTRUCTIBLE`.
         let src = r#"
 override N: u32 = 4u;
 var<workgroup> wg: array<f32, N>;

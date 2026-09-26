@@ -1,5 +1,4 @@
-//! Thin wrappers around naga's WGSL front-end and validator that render
-//! naga errors into [`Error`] diagnostics.
+//! naga's WGSL front end and validator, their errors rendered as [`Error`]s.
 
 use std::fmt::Write;
 
@@ -9,8 +8,7 @@ use naga::valid::{
     GlobalVariableError, OverrideError, ValidationError,
 };
 
-/// The location is naga's, relative to `source` as parsed; [`crate::run`]
-/// maps it back to the caller's text.
+/// The location counts in `source` as parsed; [`crate::run`] maps it back to the caller's text.
 pub fn parse_wgsl(source: &str) -> Result<naga::Module, Error> {
     naga::front::wgsl::parse_str(source).map_err(|e| {
         Error::Parse(ParseDiagnostic {
@@ -33,6 +31,21 @@ pub fn parse_wgsl_with_path(source: &str, path: &str) -> Result<naga::Module, Er
 /// `Capabilities::all()` on purpose: this checks IR-level soundness after
 /// every pass, not backend compatibility, which is the caller's concern.
 pub fn validate_module(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Error> {
+    validate_input(module).map_err(|rejection| match rejection {
+        Rejection::Naga(message) | Rejection::StaticSlot(message) => Error::Validation(message),
+    })
+}
+
+/// Why [`validate_input`] refuses a module: naga's validator, or the static-slot check over the
+/// IR naga built, where a `let` is gone (`let z = x + 0u; y / (z - x)` is valid WGSL nothing
+/// downstream can keep runtime).
+pub(crate) enum Rejection {
+    Naga(String),
+    StaticSlot(String),
+}
+
+/// [`validate_module`] with its two refusals apart.
+pub(crate) fn validate_input(module: &naga::Module) -> Result<naga::valid::ModuleInfo, Rejection> {
     // Pointer parameters naga rejects but WGSL admits validate through a
     // handle-preserving stand-in, whose info indexes `module` itself.
     let stand_in = crate::passes::specialize_ptr_params::validation_stand_in(module);
@@ -44,45 +57,47 @@ pub fn validate_module(module: &naga::Module) -> Result<naga::valid::ModuleInfo,
         )
     }
     thread_local! {
-        /// Reused across the per-pass validations to keep container
-        /// capacity; `validate` resets all per-module state except the
-        /// ray-pipeline pins.
+        /// Reused across the per-pass validations for its container capacity.
         static VALIDATOR: std::cell::RefCell<naga::valid::Validator> =
             std::cell::RefCell::new(fresh_validator());
     }
-    VALIDATOR.with(|validator| {
-        let result = validator.borrow_mut().validate(module);
-        match result {
-            Ok(info) => match crate::passes::const_fold::module_static_error_slot(module) {
-                Some(detail) => Err(Error::Validation(detail)),
-                None => Ok(info),
-            },
-            // naga's `reset` misses the ray-pipeline pins (`trace_rays_*`):
-            // a payload-type handle pinned by an earlier module can
-            // false-reject a valid one whose handles shifted.  A failure is
-            // re-checked on a fresh validator, which then replaces the cached
-            // one so ray-heavy sessions pay the double validation once.  A
-            // stale pin only adds a constraint, so false accepts are
-            // impossible and a fresh reject is genuine.
+    let info = VALIDATOR.with(|validator| {
+        // A trap mid-validation (the wasm build's stack overflow) unwinds no frame and leaves the
+        // cell borrowed for the instance's life: later runs take a fresh validator, not a panic.
+        let result = match validator.try_borrow_mut() {
+            Ok(mut cached) => cached.validate(module),
+            Err(_) => fresh_validator().validate(module),
+        };
+        let info = match result {
+            Ok(info) => info,
+            // naga's `reset` keeps the ray-pipeline state (`trace_rays_*`), so a payload type an
+            // earlier module set can false-reject a valid module.  Stale state only adds
+            // constraints, so an accept stands and a reject is re-checked on a fresh validator,
+            // which then replaces the cached one.
             Err(_) => {
                 let mut fresh = fresh_validator();
                 let info = fresh
                     .validate(module)
-                    .map_err(|e| Error::Validation(render_validation_error(&e, None)))?;
-                *validator.borrow_mut() = fresh;
-                Ok(info)
+                    .map_err(|e| Rejection::Naga(render_validation_error(&e, None)))?;
+                if let Ok(mut cached) = validator.try_borrow_mut() {
+                    *cached = fresh;
+                }
+                info
             }
-        }
-    })
+        };
+        Ok(info)
+    })?;
+    // After either arm, or a pass's manufactured slot escapes the rollback it must trigger.
+    match crate::passes::const_fold::module_static_error_slot(module, &info) {
+        Some(detail) => Err(Rejection::StaticSlot(detail)),
+        None => Ok(info),
+    }
 }
 
-/// naga's `Display` is the outermost frame alone; the actionable detail
-/// sits in the `source` chain, joined here on one line.  The chain is
-/// walked by type: a generic walk over `dyn Error` would link, through the
-/// vtables, the derived `Debug` of naga's whole error tree, which nothing
-/// prints.  A future naga variant whose `source` this walk does not name
-/// loses that frame from the message, nothing more.  With `source`, each
-/// labelled span follows on its own ` --> wgsl:LINE:COLUMN LABEL` line.
+/// naga's error with its `source` chain on one line (its `Display` is the outermost frame alone),
+/// then with `source` one ` --> wgsl:LINE:COLUMN LABEL` line per labelled span.  Walked by type:
+/// a `dyn Error` walk would link, through the vtables, the derived `Debug` of naga's whole error
+/// tree; a naga variant this walk does not name only loses its frame.
 fn render_validation_error(e: &naga::WithSpan<ValidationError>, source: Option<&str>) -> String {
     let mut msg = String::new();
     validation_frames(&mut msg, e.as_inner());
@@ -179,8 +194,7 @@ fn const_expression_frames(msg: &mut String, e: &ConstExpressionError) {
     }
 }
 
-/// Positions failures in `source`, so only valid while the module's spans
-/// still match it, i.e. before any IR pass.
+/// Positions failures in `source`, so only before an IR pass moves the spans.
 pub fn validate_module_with_source(
     module: &naga::Module,
     source: &str,
@@ -193,13 +207,12 @@ pub fn validate_module_with_source(
     )
     .validate(module)
     .map_err(|e| Error::Validation(render_validation_error(&e, Some(source))))?;
-    match crate::passes::const_fold::module_static_error_slot(module) {
+    match crate::passes::const_fold::module_static_error_slot(module, &info) {
         Some(detail) => Err(Error::Validation(detail)),
         None => Ok(info),
     }
 }
 
-/// The module `source` parses to, validated against its text.
 pub fn parse_and_validate_wgsl_text(source: &str) -> Result<naga::Module, Error> {
     let module = parse_wgsl(source)?;
     validate_module_with_source(&module, source)?;
@@ -228,7 +241,6 @@ mod tests {
         let bad = "fn bad { }";
         let err = parse_wgsl(bad).unwrap_err();
         let msg = err.to_string();
-        // The `wgsl:LINE` label and the quoted source line are stable format.
         assert!(
             msg.contains("wgsl:1"),
             "parse error should contain source location: {msg}"
@@ -261,9 +273,7 @@ mod tests {
         );
     }
 
-    /// The typed walk shows every frame a `dyn Error` walk would, on the
-    /// deepest shapes in naga's tree; the generic walk lives only here, so
-    /// the release binary never links the tree's `Debug`.
+    /// On the deepest shapes of naga's error tree; the `dyn Error` walk stays test-only.
     #[test]
     fn validation_chain_matches_the_error_source_chain() {
         use naga::proc::{LayoutError, LayoutErrorInner, ResolveError};
@@ -383,9 +393,6 @@ mod tests {
 
     #[test]
     fn validate_module_error_is_descriptive() {
-        // naga's front-end checks most semantics inline, so a module that
-        // parses yet fails validation needs IR-level construction; the
-        // negative path is covered by pipeline tests.
         let valid = "@vertex fn main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0,0.0,0.0,1.0); }";
         assert!(validate_wgsl_text(valid).is_ok());
     }

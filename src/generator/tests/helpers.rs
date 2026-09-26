@@ -1,7 +1,5 @@
-//! Shared fixtures: each helper runs `parse -> validate -> generate` under one
-//! [`GenerateOptions`] preset; [`compact_with_passes`] runs the full IR pipeline.
-//! Validation goes through `crate::io::validate_module`, so pointer parameters
-//! naga alone rejects are fixtures too.
+//! Each helper runs `parse -> validate -> generate` under one [`GenerateOptions`] preset;
+//! [`compact_with_passes`] runs the full pipeline.
 
 use super::super::{GenerateOptions, generate};
 pub use crate::config::{Config, FloatPrecision, PrecisionMode, Profile};
@@ -87,9 +85,8 @@ pub fn compact_mangled_preserved(src: &str, preserve: &[&str]) -> String {
 
 #[track_caller]
 pub fn assert_valid_wgsl(out: &str) {
-    // Shipped output omits the naga-only `enable wgpu_binding_array;` (tint
-    // rejects it; `run` strips it), so re-inject it for the naga re-parse as the
-    // pipeline self-check does.
+    // `run` strips the naga-only `enable wgpu_binding_array;` tint rejects; the re-parse needs it
+    // back, as in the pipeline self-check.
     let injected;
     let to_parse = if out.contains("binding_array") && !out.contains("enable wgpu_binding_array;") {
         injected = format!("enable wgpu_binding_array;\n{out}");

@@ -1,6 +1,4 @@
-//! Dead-declaration pruning for constants, structs, and globals.  naga's
-//! inliner may fold a live constant into a literal, so liveness assertions
-//! accept either spelling.
+//! naga's inliner may fold a live constant into a literal, so liveness asserts accept either.
 
 use super::helpers::*;
 

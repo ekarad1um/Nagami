@@ -1,6 +1,5 @@
-//! Rewrites of a function's arena and blocks that every pass would otherwise
-//! carry its own copy of: the take-rewrite-push block rebuild, `Emit`-range
-//! surgery around dropped handles, replacement maps and their application,
+//! Rewrites every pass would otherwise copy: the take-rewrite-push block rebuild, `Emit`-range
+//! surgery around dropped handles, replacement maps and their application, parameter removal
 //! and the emission-order arena rebuild.
 
 use crate::handle_set::HandleMap;
@@ -12,12 +11,9 @@ use crate::passes::expr_util::expression_needs_emit;
 
 // MARK: Block rewriting
 
-/// Rebuild `block` statement by statement: each `(statement, span)` is
-/// taken out and handed to `f` with the block under construction, and `f`
-/// pushes whatever stands in its place - nothing to drop it, several to
-/// expand it, the statement itself to keep it.  Nested blocks are `f`'s to
-/// descend into ([`rewrite_block`] does it bottom-up); this is the flat form
-/// for a rewrite whose descent has its own order.
+/// Rebuild `block`: `f` takes each `(statement, span)` and pushes what stands in its place onto
+/// the block under construction (nothing drops it, several expand it). Nested blocks are `f`'s
+/// to descend into; [`rewrite_block`] descends bottom-up.
 pub(crate) fn rewrite_statements(
     block: &mut naga::Block,
     f: &mut dyn FnMut(naga::Statement, naga::Span, &mut naga::Block),
@@ -30,11 +26,9 @@ pub(crate) fn rewrite_statements(
     *block = rebuilt;
 }
 
-/// [`rewrite_statements`] over `block` and every block nested in it,
-/// bottom-up: `f` sees each statement after its own nested blocks have been
-/// rewritten, so a match on an arm's shape (the short-circuit re-sugar
-/// matching an `if` whose arms were just re-sugared) reads the final one,
-/// and the `Scope` handed along is the statement's own.
+/// [`rewrite_statements`] over `block` and every nested block, bottom-up: `f` sees a statement
+/// after its nested blocks were rewritten, so a match on an arm's shape reads the final one, and
+/// gets the statement's own `Scope`.
 pub(crate) fn rewrite_block(
     block: &mut naga::Block,
     scope: Scope,
@@ -51,9 +45,7 @@ pub(crate) fn rewrite_block(
 
 // MARK: Emit-range surgery
 
-/// Push `surviving` as `Emit` statements, one per contiguous run.  Shared by
-/// every pass that drops handles out of a range, so the run-splitting exists
-/// once.
+/// Push `surviving` as `Emit` statements, one per contiguous run.
 pub(crate) fn push_emit_runs(
     block: &mut naga::Block,
     surviving: &[naga::Handle<naga::Expression>],
@@ -82,19 +74,14 @@ pub(crate) fn push_emit_runs(
     );
 }
 
-/// Drop every handle `removed` accepts from every `Emit` range in `block`
-/// (nested control flow included), rebuilding contiguous sub-ranges around
-/// the survivors and discarding `Emit` statements left empty.  One
-/// implementation for every pass that rewrites handles in place (folded
-/// literals, hoisted constants, forwarded loads), so a new control-flow
-/// statement is handled once.
+/// Drop every handle `removed` accepts from every `Emit` range in `block`, nested blocks
+/// included, splitting ranges around the survivors and dropping emptied `Emit`s.
 pub(crate) fn rebuild_emit_ranges_after_removal(
     block: &mut naga::Block,
     removed: &dyn Fn(naga::Handle<naga::Expression>) -> bool,
 ) {
     rewrite_block(block, Scope::default(), &mut |statement, span, out, _| {
         if let naga::Statement::Emit(range) = &statement {
-            // An emit that lost every handle disappears.
             let surviving: Vec<_> = range.clone().filter(|&h| !removed(h)).collect();
             push_emit_runs(out, &surviving, span);
         } else {
@@ -105,20 +92,12 @@ pub(crate) fn rebuild_emit_ranges_after_removal(
 
 // MARK: Replacement maps
 
-/// The expression that will stand where `handle` does once `map` is
-/// applied: the end of its chain, or `handle` itself when it is not a key.
-/// Passes accumulate `A -> B` entries and can produce `A -> B -> C` (a load
-/// forwarded to a load that was itself forwarded; a spliced call whose
-/// argument was an earlier splice's result), and every gate that judges a
-/// value "as the arena will read" has to look through the chain.  Every
-/// builder keeps its map acyclic; as defence in depth the walk is bounded by
-/// the map size (an acyclic chain over `N` entries has at most `N` hops) and
-/// a longer one debug-asserts and stops where it is, so a debug build fails
-/// loudly and a release build degrades to a partial resolution instead of
-/// hanging.
-///
-/// Never inlined: a dozen call sites, most of them closures, would each
-/// carry a copy of the loop.
+/// The expression that will stand where `handle` does once `map` is applied: the end of its
+/// chain (`A -> B -> C` from a load forwarded to a forwarded load, or a splice whose argument was
+/// an earlier splice's result), or `handle` itself when it is not a key. Every builder keeps its
+/// map acyclic; as defence in depth the walk stops after `map.len()` hops, the longest acyclic
+/// chain, debug-asserting instead of hanging. Never inlined: most call sites are closures that
+/// would each carry the loop.
 #[inline(never)]
 pub(crate) fn follow(
     map: &HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
@@ -141,10 +120,9 @@ pub(crate) fn follow(
     handle
 }
 
-/// Point every key of `replacements` at its terminal target
-/// ([`follow`]), so one [`try_map_expression_handles_in_place`] walk, which
-/// resolves a single level, applies the whole chain; callers MUST flatten
-/// before applying a map or dangling references survive.
+/// Point every key of `replacements` at its [`follow`] target, so one single-level
+/// [`try_map_expression_handles_in_place`] walk applies whole chains; a map applied unflattened
+/// leaves dangling references.
 pub(crate) fn flatten_replacement_chains(
     replacements: &mut HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
 ) {
@@ -155,21 +133,17 @@ pub(crate) fn flatten_replacement_chains(
     }
 }
 
-/// One replacement map applied to a whole function: every reference to a
-/// key, in the arena and in the statements, is pointed at the end of its
-/// chain ([`follow`]).  The two switches are the two things the three
-/// forwarding passes do differently, named so the difference is a line and
-/// not a fourth walk.
+/// One replacement map applied to a whole function: every reference to a key, in the arena and
+/// the statements, points at the end of its [`follow`] chain. The switches are what the
+/// forwarding passes do differently.
 pub(crate) struct Rewrite<'m> {
     pub(crate) map: &'m HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
-    /// Rewrite an arena use only where its target precedes it: naga forbids
-    /// a forward reference, and a forward whose target trails the use is
-    /// left to read the original.  Off for a map whose targets always
-    /// precede (a splice's values are cloned ahead of the call).
+    /// Rewrite an arena use only where its target precedes it: naga forbids a forward reference,
+    /// so a use whose target trails it keeps reading the original. Off where the targets precede
+    /// anyway or an arena rebuild follows (a splice appends its values behind their users).
     pub(crate) backward_only: bool,
-    /// The keys stop being expressions of their own: their `Emit` slots and
-    /// names go.  Off where an arena rebuild follows and drops them anyway,
-    /// or where the dead-expression cleanup is left to a later sweep.
+    /// Drop the keys' `Emit` slots and names; off where an arena rebuild drops them anyway or the
+    /// dead-expression cleanup is left to a later sweep.
     pub(crate) retire_replaced: bool,
 }
 
@@ -196,31 +170,51 @@ impl Rewrite<'_> {
     }
 }
 
+// MARK: Parameter removal
+
+/// Drops `func`'s parameters at `removed` (ascending positions): each surviving read shifts
+/// down past them, each removed one becomes what `replace` gives for its position and
+/// declaration. Returns the replaced reads, in arena order.
+pub(crate) fn remove_parameters(
+    func: &mut naga::Function,
+    removed: &[usize],
+    mut replace: impl FnMut(usize, &naga::FunctionArgument) -> naga::Expression,
+) -> Vec<naga::Handle<naga::Expression>> {
+    let mut replaced = Vec::new();
+    for (h, expr) in func.expressions.iter_mut() {
+        if let naga::Expression::FunctionArgument(index) = expr {
+            let old = *index as usize;
+            if removed.contains(&old) {
+                *expr = replace(old, &func.arguments[old]);
+                replaced.push(h);
+            } else {
+                *index -= removed.iter().filter(|&&p| p < old).count() as u32;
+            }
+        }
+    }
+    for &p in removed.iter().rev() {
+        func.arguments.remove(p);
+    }
+    replaced
+}
+
 // MARK: Arena rebuild
 
-/// Rebuild `function.expressions` in emission order: only expressions
-/// reachable from the body survive - and the named pins (`crate::pins`)
-/// no statement reaches, which naga's compactor roots too - each appended
-/// after its operands and after everything emitted before it, with the
-/// body, the locals' inits, and the named expressions remapped (names of
-/// dropped expressions go too).  Callers rely on the ORDER as much as on
-/// the garbage collection: a pass that appends a synthesized expression
-/// puts it at the END of the arena, behind consumers that already exist,
-/// and a later pass forwarding it into one of them would create a forward
-/// reference naga rejects.
+/// Rebuild `function.expressions` in emission order, each expression after its operands and
+/// everything emitted before it: only what the body reaches survives, plus the named pins
+/// (`crate::pins`) naga's compactor roots too, and the body, the locals' inits and the names are
+/// remapped. Callers need the order as much as the collection: a synthesized expression appended
+/// behind its consumers would make a later forward into one of them a forward reference.
 pub fn rebuild_function_expressions(function: &mut naga::Function) {
     let old_expressions = std::mem::take(&mut function.expressions);
     let mut new_expressions = naga::Arena::new();
     let mut handle_map = HandleMap::default();
 
-    // A declarative init (`var c = BG;`) sits in no `Emit` range, so the
-    // body walk never reaches it; cloned after the body it would land
-    // BEHIND every consumer of the local, and a later store-to-load forward
-    // of the init value would read as a forward reference and be declined.
-    // An emitted init (`var x = OV * 3.0;`) is cloned by the body walk at
-    // its own `Emit`, ahead of the local's loads; cloning it here would
-    // leave the init on an un-emitted duplicate, which a forward then hands
-    // to a statement and naga rejects as out of scope.
+    // A declarative init (`var c = BG;`) sits in no `Emit`, so it is cloned first: after the
+    // body it would trail every consumer of the local and a store-to-load forward of it would be
+    // declined. An emitted init (`var x = OV * 3.0;`) is cloned at its own `Emit` by the body
+    // walk; cloning it here would leave the init on an un-emitted duplicate naga rejects once a
+    // forward hands it to a statement.
     let mut emitted_inits = Vec::new();
     for (lh, local) in function.local_variables.iter_mut() {
         if let Some(init) = &mut local.init {
@@ -259,10 +253,8 @@ pub fn rebuild_function_expressions(function: &mut naga::Function) {
     function.named_expressions = named
         .into_iter()
         .filter_map(|(h, name)| {
-            // A pin has no consumer, so its place is free: after the
-            // body's expressions, in no `Emit` range.  Only a pin's shape
-            // is rooted: a name on anything else (a spliced call's result,
-            // in a module whose input names still stand) goes with it.
+            // A pin has no consumer, so it goes after the body's expressions, in no `Emit`. Only
+            // a pin's shape is rooted: any other dropped name (a spliced call's result) goes.
             if handle_map.get(h).is_none() && crate::pins::shape(&old_expressions, h).is_some() {
                 clone_expression_handle(h, &old_expressions, &mut new_expressions, &mut handle_map);
             }
@@ -273,13 +265,9 @@ pub fn rebuild_function_expressions(function: &mut naga::Function) {
     function.expressions = new_expressions;
 }
 
-/// [`rebuild_function_expressions`] for one block: every expression the
-/// block references is cloned from `old_expressions` into `new_expressions`
-/// through `handle_map`, in emission order.  A map pre-seeded with an entry
-/// for a declarative expression substitutes the entry for that expression,
-/// which is how a spliced callee's parameter reads become the caller's
-/// arguments; `Emit` ranges must not be pre-seeded (an emitted expression is
-/// cloned exactly once, at its own `Emit`).
+/// [`rebuild_function_expressions`] for one block, through `handle_map`. A pre-seeded entry
+/// substitutes for a declarative expression (how a spliced callee's parameter reads become the
+/// caller's arguments); an emitted one must not be pre-seeded, being cloned once at its `Emit`.
 pub(crate) fn rebuild_block_expressions(
     block: &mut naga::Block,
     old_expressions: &naga::Arena<naga::Expression>,
@@ -313,10 +301,8 @@ pub(crate) fn rebuild_block_expressions(
             return;
         }
 
-        // A loop's `break_if` is emitted inside `body` / `continuing`, so
-        // those are rebuilt first and the `break_if` clone memo-hits the copy
-        // its owning Emit produced; the generic remap would clone it first,
-        // appending an un-emitted duplicate that sits in no Emit range.
+        // A `break_if` is emitted inside `body` / `continuing`, so those are rebuilt first and its
+        // clone memo-hits the emitted copy; the generic remap would append an un-emitted duplicate.
         if matches!(statement, naga::Statement::Loop { .. }) {
             if let naga::Statement::Loop {
                 body,
@@ -352,9 +338,8 @@ pub(crate) fn rebuild_block_expressions(
     });
 }
 
-/// Clone `handle` with its cone from `old_expressions` into
-/// `new_expressions`, memoised in `handle_map` so a shared sub-DAG stays
-/// shared and a pre-seeded entry stands in for its expression.
+/// Clone `handle`'s cone into `new_expressions`, memoised in `handle_map` so a shared sub-DAG
+/// stays shared and a pre-seeded entry stands in for its expression.
 pub(crate) fn clone_expression_handle(
     handle: naga::Handle<naga::Expression>,
     old_expressions: &naga::Arena<naga::Expression>,
@@ -540,8 +525,7 @@ mod tests {
         assert_eq!(m[h[1]], h[3]);
     }
 
-    /// Every caller builds an acyclic map; a cyclic one must still
-    /// terminate (debug builds may assert, release builds return).
+    /// A debug build asserts, a release build returns; `catch_unwind` accepts both.
     #[test]
     fn flatten_replacement_chains_terminates_on_cycles() {
         for cycle in [2usize, 3] {
@@ -556,9 +540,8 @@ mod tests {
         }
     }
 
-    /// `var t: f32; t = 2.0; let a = t; out[0] = a + 1.0;` with the load of
-    /// `t` forwarded to the literal it stores, plus a forward whose target
-    /// trails its use.
+    /// `var t: f32; t = 2.0; let a = t; out[0] = a + 1.0;` with the load of `t` forwarded to the
+    /// literal it stores.
     fn forwarding_fixture() -> (
         naga::Module,
         HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
@@ -685,11 +668,6 @@ mod tests {
 
     #[test]
     fn rebuild_keeps_one_copy_of_an_emitted_initializer() {
-        // `x`'s init is emitted by the body, `c`'s is a declarative reference
-        // no `Emit` covers: `x` must keep the emitted copy (an un-emitted
-        // second one is what a later init forward hands to statements naga
-        // rejects) and `c`'s must precede the local's loads so that forward
-        // is not declined.
         let src = r#"
 const BG: f32 = 2.0;
 override OV: f32 = 3.0;

@@ -1,28 +1,18 @@
-//! Repeated-constant hoisting: a vector or matrix constant built at several
-//! sites (`vec4f(0, 2, 0, 0)` in three functions), or the zero of such a
-//! type (`vec4f()`, which the emitter never `let`-binds: a `ZeroValue` has
-//! no `Emit` to bind at), becomes one shared module `const`, so the rename
-//! pass can give the now-frequent constant a short name by its usual
-//! frequency model.
+//! Repeated-constant hoisting: a vector or matrix constant built at several sites
+//! (`vec4f(0, 2, 0, 0)` in three functions), or the zero of such a type (`vec4f()`, which the
+//! emitter never `let`-binds: a `ZeroValue` has no `Emit`), becomes one shared module `const`
+//! that rename can give a short name.
 //!
-//! Done in the IR rather than as a post-rename text substitution so the
-//! result is idempotent: the constant takes part in renaming exactly as it
-//! would on any re-minification.  Safe by construction: the relocated
-//! constructor is bit-identical, so sharing it changes no value (per-pass
-//! re-validation only rejects malformed IR, not wrong values).
+//! In the IR rather than a post-rename text substitution, so the constant is renamed exactly as
+//! on a re-minification (idempotence). The relocated constructor is bit-identical, so sharing it
+//! changes no value (validation would not catch a wrong one).
 //!
-//! Priced by the generator itself.  A per-site model (`Pricer`: each
-//! site's rendered text, whether the emitter would `let`-bind it, the `let`
-//! name it would take and the name rename will give the constant) shortlists
-//! the groups that can pay; each is then confirmed by emitting the renamed
-//! module with the hoist applied and comparing lengths.  The per-site model
-//! alone over-hoists: a new module-scope name pushes the lightest holder of
-//! a single letter - often a type alias with fifty uses - to two letters,
-//! and the vector's lanes stop paying for a literal's extraction; modelling
-//! those means re-running the alias planner and the literal census on the
-//! hypothetical module, which is what rendering it does.  Global
-//! expressions are never scanned (the hoisted initializer lives there), so
-//! the pass reaches a fixed point after one application.
+//! A per-site model (`Pricer`: each site's text, whether the emitter `let`-binds it, the names
+//! involved) shortlists the groups that can pay, and a render of the renamed module with the
+//! hoist confirms each: a new module-scope name can push a type alias off a single letter, and
+//! the lanes stop paying for a literal's extraction, which only the alias planner and the
+//! literal census see. Global expressions are never scanned (the hoisted initializer lives
+//! there), so one application reaches a fixed point.
 
 use rustc_hash::FxHashMap;
 
@@ -32,14 +22,11 @@ use crate::handle_set::{HandleMap, HandleSet};
 use crate::passes::expr_util::{KeyToken, lit_key};
 use crate::pipeline::{Pass, PassContext};
 
-/// Append the value key of the constant cone under `h`: constructors by
-/// type and arity, lanes by literal bits or zero type, a constant by its
-/// initializer's key.  `false` on any other node - an `Override` is not a
-/// value, and a runtime lane makes the cone a runtime value.  Keyed by
-/// value, not spelling, so a re-minification finds the constant the first
-/// pass declared instead of minting a twin: the emitter inlines a scalar
-/// constant as its literal, and prints a vector of one repeated literal as
-/// the splat of it, which re-parse as a `Literal` lane and a `Splat`.
+/// Append the value key of the constant cone under `h`: constructors by type and arity, lanes by
+/// literal bits or zero type, a constant by its initializer's key; `false` on any other node (an
+/// `Override`, a runtime lane). By value, not spelling, so a re-minification finds the constant
+/// the first pass declared: the emitter prints a scalar constant as its literal and a vector of
+/// one repeated literal as its splat, which re-parse as a `Literal` lane and a `Splat`.
 fn const_cone_key(
     h: naga::Handle<naga::Expression>,
     arena: &naga::Arena<naga::Expression>,
@@ -93,11 +80,9 @@ fn const_cone_key(
     true
 }
 
-/// Whether a constant cone rooted at a constructor of `ty` may become a
-/// module `const`: vectors of `f32` / `i32` / `u32` and `f32` matrices.  A
-/// standalone `const` of `vec4<f64>` is tint-rejected ("unresolved type
-/// 'f64'"), `f16` needs its enable, and a bool or 64-bit vector is too
-/// rare to earn a rule.
+/// Vectors of `f32` / `i32` / `u32` and `f32` matrices: tint rejects a `const` of `vec4<f64>`
+/// ("unresolved type 'f64'"), `f16` needs its enable, and a bool or 64-bit vector is too rare to
+/// earn a rule.
 fn hoistable_type(ty: naga::Handle<naga::Type>, types: &naga::UniqueArena<naga::Type>) -> bool {
     use naga::ScalarKind::{Float, Sint, Uint};
     match types[ty].inner {
@@ -118,48 +103,34 @@ enum FuncRef {
     EntryPoint(usize),
 }
 
-/// One hoistable constructor; the rewrite overwrites `handle`'s slot in
-/// place, and `key` groups the sites that build the same value.  `zero`
-/// is the type of a `ZeroValue` site, whose bare spelling the shortlist
-/// prices.
+/// One hoistable constructor, rewritten in place at `handle`; `key` groups the sites building
+/// one value, and `zero` is a `ZeroValue` site's type, whose bare spelling the shortlist prices.
 struct Candidate {
     loc: FuncRef,
     handle: naga::Handle<naga::Expression>,
     key: Vec<KeyToken>,
     zero: Option<naga::Handle<naga::Type>>,
-    /// Live consumers: how often the site renders unless the emitter
-    /// binds it.
+    /// Live consumers: how often the site renders unless the emitter binds it.
     uses: u32,
 }
 
-/// What one site costs today and what its `const` reference would: the
-/// bytes it spells today - `let`-bound by the emitter, the `let` and its
-/// name at every use, else its text at every use - its text as a
-/// declaration initializer (type spelled), and its renderings.  A
-/// `ZeroValue` site that is `B()` under a type alias may be what pays for
-/// the alias, so its today is priced with the type spelled in full: an
-/// upper bound that admits the group to the render, which knows whether
-/// the alias survives the hoist.  A constructor's bare use is its use.
+/// One site's price: `today` its text now (the `let` and its name at every use when the emitter
+/// binds it, else its text at every use), `decl_len` its text as a declaration initializer (type
+/// spelled), `uses` its renderings. A `ZeroValue` site spelled `B()` under a type alias may be
+/// what pays for the alias, so its `today` spells the type in full: an upper bound that admits
+/// the group to the render, which knows whether the alias survives.
 struct SitePrice {
     today: usize,
     decl_len: usize,
     uses: usize,
 }
 
-/// The constructors of `func` worth grouping: emitted (in an `Emit` range)
-/// AND consumed - a constructor left dead in the arena (the initializer of
-/// a DCE'd `var`) or emitted but consumed by nothing (`const_fold`
-/// materialises a vector at `arr[1]` and then folds the `.z` that read it,
-/// leaving it in its range until `compact` culls it) would hoist a `const`
-/// no statement references, growing the output - a hoistable constant cone,
-/// and not a lane of an emitted vector or matrix constructor: the emitter
-/// renders a nested constructor through such a parent (a matrix flattens
-/// its columns to scalars), so the parent is the candidate and its lanes
-/// are priced as part of it.  An array or struct constructor spells its
-/// lanes as they are, so those stay candidates.  A `ZeroValue` of a
-/// hoistable type is a candidate on the same terms less the range: it is
-/// pre-emit, so consumers are its only liveness, and the counts come from
-/// live consumers alone.
+/// The constructors of `func` worth grouping: a hoistable constant cone, emitted AND consumed (a
+/// dead one, or one whose reader a fold removed, would hoist a `const` nothing references), and
+/// not a lane of an emitted vector or matrix constructor, which the emitter renders through the
+/// parent (a matrix flattens its columns), so the parent is priced with its lanes; an array or
+/// struct spells its lanes as they are, so those stay candidates. A `ZeroValue` qualifies on
+/// the same terms except the `Emit` range: it is pre-emit, so live consumers are its liveness.
 fn collect(loc: FuncRef, func: &naga::Function, module: &naga::Module, out: &mut Vec<Candidate>) {
     let types = &module.types;
     let arena = &func.expressions;
@@ -203,11 +174,9 @@ fn collect(loc: FuncRef, func: &naga::Function, module: &naga::Module, out: &mut
     }
 }
 
-/// The named constants whose initializer is a hoistable constant cone, by
-/// value: a site building that value references the constant instead of
-/// minting a twin - the source's own `const`, or one the previous
-/// minification hoisted, whose value a second pass builds afresh where it
-/// folds arithmetic over that constant.
+/// Named constants whose initializer is a hoistable constant cone, keyed by value, so a site
+/// building that value references the source's own `const`, or a previous minification's
+/// hoist, instead of minting a twin.
 fn anchors(module: &naga::Module) -> Vec<(Vec<KeyToken>, naga::Handle<naga::Constant>)> {
     let mut out = Vec::new();
     for (ch, c) in module.constants.iter() {
@@ -226,7 +195,7 @@ fn anchors(module: &naga::Module) -> Vec<(Vec<KeyToken>, naga::Handle<naga::Cons
 /// building it.
 type Group = (Option<naga::Handle<naga::Constant>>, Vec<usize>);
 
-/// Repeated-constant hoisting; the module doc has the model.
+/// Repeated-constant hoisting (see the module doc).
 pub struct ConstHoistPass;
 
 impl Pass for ConstHoistPass {
@@ -248,14 +217,11 @@ impl Pass for ConstHoistPass {
             );
         }
 
-        // A group is the sites of one value, plus the constant that already
-        // declares it, if any; without one it takes two renderings to share
-        // a declaration - two sites, or one site the emitter spells at every
-        // use (a `ZeroValue` is never `let`-bound; a constructor with that
-        // many uses is, and the model declines it without a render).  Groups
-        // are numbered in order of first site, so const creation, hence the
-        // names rename assigns, does not depend on hash order (which differs
-        // between the native and the wasm build).
+        // Without an anchor, a group needs two renderings to share a
+        // declaration: two sites, or one the emitter spells at every use (a
+        // `ZeroValue`, never `let`-bound). Groups number by first site, so
+        // the constants created, and their names, never depend on hash
+        // order, which differs between the native and the wasm build.
         let anchors = anchors(module);
         let mut by_key: FxHashMap<&[KeyToken], usize> = Default::default();
         let mut groups: Vec<Group> = Vec::new();
@@ -289,9 +255,8 @@ impl Pass for ConstHoistPass {
             }
         }
 
-        // The pricer renders each site as the generator will, over the
-        // names rename will assign; one visit per function, whose
-        // candidates `collect` left contiguous.
+        // Priced over the names rename will assign; one visit per function,
+        // whose candidates `collect` left contiguous.
         let mut preserve = std::collections::HashSet::new();
         preserve.extend(ctx.config.preserve_symbols.iter().cloned());
         let info = ctx.info(module)?;
@@ -339,10 +304,8 @@ impl Pass for ConstHoistPass {
             start = end;
         }
 
-        // Shortlist by the model (an upper bound on today for zero sites, see
-        // `SitePrice`); confirm by the output.  Decisions are sequential: an
-        // accepted hoist is in the module the next trial renders, so its
-        // name-pool and extraction effects are in the base.
+        // Shortlist by the model, confirm by the output. Sequential: an
+        // accepted hoist is in the base the next trial renders.
         let mut base_len = None;
         let mut changed = false;
         for (anchor, members) in groups {
@@ -353,9 +316,8 @@ impl Pass for ConstHoistPass {
             else {
                 continue;
             };
-            // The constant's weight is its declaration plus every rendering
-            // of its name; the `let`s the sites paid for disappear with them.
-            // An anchored group pays no declaration.
+            // The constant weighs its declaration (none when anchored) and
+            // every rendering of its name; the sites' `let`s disappear.
             let uses: usize = site_prices.iter().map(|p| p.uses).sum();
             let name_len = pricer.name_len_at_weight(1 + uses);
             let today: usize = site_prices.iter().map(|p| p.today).sum();
@@ -380,15 +342,16 @@ impl Pass for ConstHoistPass {
                     None => return Ok(changed),
                 },
             };
-            // What the tail ships with the hoist: the orphaned lanes culled
-            // (the alias planner counts every constructor in the arena), the
-            // names.  A trial naga rejects or the emitter declines is no win.
             let mut trial = module.clone();
-            hoist_group(&mut trial, &sites, anchor, &preserve);
+            hoist_group(&mut trial, &sites, anchor, &preserve, ctx.name_log);
             if let Some(len) = super::shipped_len(trial, ctx)
                 && len < base
             {
-                hoist_group(module, &sites, anchor, &preserve);
+                if let Some(minted) = hoist_group(module, &sites, anchor, &preserve, ctx.name_log)
+                    && let Some(log) = ctx.name_log
+                {
+                    log.borrow_mut().mint(&minted);
+                }
                 base_len = Some(len);
                 changed = true;
             }
@@ -398,22 +361,27 @@ impl Pass for ConstHoistPass {
     }
 }
 
-/// Point every site at one shared `const` (`anchor`, or a new constant
-/// initialised with the first site's cone cloned into `global_expressions`)
-/// and rebuild the sites' `Emit` ranges: a `Constant` is not emittable, and
-/// the orphaned lanes become dead for the next compaction (a `ZeroValue`
-/// site was in no range and leaves no lanes).  The expressions keep their
-/// arena slots, so topological order is preserved and the same call on a
-/// copy of the module yields the same module.
+/// Point every site at one shared `const` (`anchor`, or a new one initialised with the first
+/// site's cone) and rebuild the sites' `Emit` ranges: a `Constant` is not emittable, and the
+/// orphaned lanes are left for compaction. Sites keep their arena slots, so topological order
+/// holds and the same call on a copy yields the same module. Returns the name of a constant it
+/// declares, for the caller to log once the hoist stands.
 fn hoist_group(
     module: &mut naga::Module,
     sites: &[(FuncRef, naga::Handle<naga::Expression>)],
     anchor: Option<naga::Handle<naga::Constant>>,
     preserve: &std::collections::HashSet<String>,
-) {
-    let const_handle = anchor.unwrap_or_else(|| declare_hoisted(module, sites[0], preserve));
+    log: Option<&std::cell::RefCell<crate::name_map::NameLog>>,
+) -> Option<String> {
+    let (const_handle, minted) = match anchor {
+        Some(anchor) => (anchor, None),
+        None => {
+            let h = declare_hoisted(module, sites[0], preserve, log);
+            (h, module.constants[h].name.clone())
+        }
+    };
 
-    // The sites replaced per body, free functions first, then entry points.
+    // Per body: free functions first, then entry points.
     let functions = module.functions.len();
     let mut hoisted: Vec<HandleSet<naga::Expression>> =
         vec![HandleSet::default(); functions + module.entry_points.len()];
@@ -437,12 +405,14 @@ fn hoist_group(
             });
         }
     }
+    minted
 }
 
 fn declare_hoisted(
     module: &mut naga::Module,
     site: (FuncRef, naga::Handle<naga::Expression>),
     preserve: &std::collections::HashSet<String>,
+    log: Option<&std::cell::RefCell<crate::name_map::NameLog>>,
 ) -> naga::Handle<naga::Constant> {
     let (rep_loc, rep_handle) = site;
     let rep_func = match rep_loc {
@@ -454,7 +424,6 @@ fn declare_hoisted(
     else {
         unreachable!("every candidate is a constructor or a zero value");
     };
-    // A const-expression lives in `global_expressions`.
     let mut cloned = HandleMap::default();
     let init = crate::ir::rewrite::clone_expression_handle(
         rep_handle,
@@ -463,20 +432,20 @@ fn declare_hoisted(
         &mut cloned,
     );
 
-    // The placeholder name rename replaces must avoid preserve-listed
-    // (preamble) names: rename keeps those verbatim, and a match makes the
-    // generator suppress the hoisted declaration as preamble-owned,
-    // silently rebinding every use to the preamble's value; preamble consts
-    // count in `constants.len()`, so the raw `_hoist{n}` scheme can hit one.
-    // Other module names are belt-and-suspenders (rename mangles any
-    // non-preserved placeholder).
+    // The placeholder must avoid preserve-listed (preamble) names: rename
+    // keeps those verbatim, and the generator would suppress the hoisted
+    // declaration as preamble-owned, rebinding every use to the preamble's
+    // value (preamble consts count in `constants.len()`, so `_hoist{n}` can
+    // hit one). A renamed declaration's original is avoided too, or the name
+    // map keys two constants by it; other module names are a precaution.
     let mut suffix = module.constants.len();
     let hoist_name = loop {
         let cand = format!("_hoist{}", suffix);
+        let mut declared = false;
+        crate::name_gen::for_each_module_name(module, true, &mut |name| declared |= name == cand);
         if !preserve.contains(&cand)
-            && !crate::name_gen::module_scope_names(module)
-                .chain(crate::name_gen::type_names(module))
-                .any(|n| n == cand)
+            && !declared
+            && !log.is_some_and(|log| log.borrow().is_original(&cand))
         {
             break cand;
         }

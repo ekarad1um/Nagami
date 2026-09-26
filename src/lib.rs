@@ -1,10 +1,7 @@
-//! Crate root: [`run_module`] optimises a pre-parsed [`naga::Module`] and
-//! returns a [`Report`]; [`run`] is source-to-source: preprocess, parse,
-//! optimise, emit via the custom generator with a fallback ladder down to
-//! naga's own emitter and the lexically compacted input.
+//! WGSL minifier: [`run`] rewrites source text; [`run_module`] optimises a parsed
+//! [`naga::Module`] in place and returns its [`Report`].
 
-/// The IR crate [`run_module`] takes; re-exported so a consumer builds its
-/// module with the version this crate validates against.
+/// Re-exported so a [`run_module`] caller builds its module against the same naga.
 pub use naga;
 
 pub(crate) mod analysis;
@@ -47,10 +44,8 @@ fn emit_wgsl_with_naga_safe(
         .map_err(|e| Error::Emit(e.to_string()))
 }
 
-/// naga's WGSL back-end has no arm for an override-sized array
-/// (`ArraySize::Pending`, e.g. `array<i32, O*2>`) and hits `unreachable!()`,
-/// an abort under `panic = "abort"`; nagami's generator emits these itself,
-/// so callers skip the naga baseline/fallback emit for such modules.
+/// naga's WGSL writer drops an override-sized array's element type (`array<i32, O>` prints
+/// `array<O>`), text no front end accepts.
 pub(crate) fn module_has_override_sized_array(module: &naga::Module) -> bool {
     module.types.iter().any(|(_, ty)| {
         matches!(
@@ -66,17 +61,14 @@ pub(crate) fn module_has_override_sized_array(module: &naga::Module) -> bool {
     })
 }
 
-/// naga's `write_possibly_const_expression` (override and global-variable
-/// initializers) handles only `Literal`, `Constant`, `ZeroValue`, `Compose`,
-/// `Splat` and `Override`; anything else - the `Binary` in
-/// `override height = 2 * depth;` (fully-const initializers are folded to
-/// a `Literal` by the front-end) - hits `unreachable!()` and aborts under
-/// `panic = "abort"`, so callers skip the naga baseline/fallback emit.
+/// naga's `write_possibly_const_expression` (override and global-variable initializers) handles
+/// only `Literal`, `Constant`, `ZeroValue`, `Compose`, `Splat` and `Override`; anything else hits
+/// `unreachable!()`: the `Binary` of `override height = 2 * depth;` or of an anonymous override
+/// sizing `array<i32, O*2>` (the front end folds a fully-const one to a `Literal`).
 pub(crate) fn module_has_non_const_global_initializer(module: &naga::Module) -> bool {
     use naga::Expression as E;
 
-    // Mirrors naga's writer recursion exactly; `visited` is a memo for shared
-    // sub-trees (init arenas are acyclic).
+    // Mirrors naga's writer recursion; `visited` memoizes shared sub-trees (the arena is acyclic).
     let mut visited = vec![false; module.global_expressions.len()];
     let mut stack: Vec<naga::Handle<naga::Expression>> = module
         .overrides
@@ -91,8 +83,7 @@ pub(crate) fn module_has_non_const_global_initializer(module: &naga::Module) -> 
         }
         match &module.global_expressions[handle] {
             E::Literal(_) | E::ZeroValue(_) | E::Override(_) => {}
-            // naga writes a named constant by name but recurses into an
-            // anonymous constant's init, where a `Binary` would still abort.
+            // naga writes a named constant by name but recurses into an anonymous one's init.
             E::Constant(c) => {
                 let konst = &module.constants[*c];
                 if konst.name.is_none() {
@@ -107,13 +98,10 @@ pub(crate) fn module_has_non_const_global_initializer(module: &naga::Module) -> 
     false
 }
 
-/// naga's WGSL back-end has no arm for `Statement::RayQuery` or the
-/// `RayQueryGetIntersection` / `RayQueryVertexPositions` expressions
-/// (`unreachable!()`, an abort under `panic = "abort"`).  In a validated
-/// module each requires a `ray_query`-typed local, so the type arena covers
-/// them all without walking statements; a dead-but-declared type
-/// over-triggers, costing only the naga baseline byte count.
-/// Ray-tracing-pipeline modules without ray queries are fine.
+/// naga's WGSL writer has no arm for `Statement::RayQuery` or the `RayQueryGetIntersection` /
+/// `RayQueryVertexPositions` expressions (`unreachable!()`).  Each needs a `ray_query`-typed local
+/// in a valid module, so the type arena covers them without a statement walk; an unused type
+/// over-triggers, which only forgoes naga's text.  Ray-tracing pipeline stages print fine.
 pub(crate) fn module_has_ray_query(module: &naga::Module) -> bool {
     module
         .types
@@ -121,29 +109,23 @@ pub(crate) fn module_has_ray_query(module: &naga::Module) -> bool {
         .any(|(_, ty)| matches!(ty.inner, naga::TypeInner::RayQuery { .. }))
 }
 
-/// The one gate for every naga WGSL back-end emit: modules it would abort
-/// on (`panic = "abort"`) rather than reject.  Residual hole, unreachable
-/// from [`run`]: exotic subgroup collectives hit `unimplemented!()` in the
-/// writer, but naga's front-end cannot parse `enable subgroups;`, so only a
-/// hand-built module fed to [`run_module`] could reach them.
+/// The gate on every naga WGSL writer call: modules the writer misprints or panics on instead of
+/// returning an error, and a panic is an abort under `panic = "abort"`.  Residual hole: its
+/// `unimplemented!()` for the subgroup collectives WGSL cannot spell (an exclusive-scan `max`),
+/// which only a module built outside the WGSL front end and passed to [`run_module`] can hold.
 pub(crate) fn module_needs_naga_baseline_skip(module: &naga::Module) -> bool {
     module_has_override_sized_array(module)
         || module_has_non_const_global_initializer(module)
         || module_has_ray_query(module)
 }
 
-/// Normalise `source` so naga's front-end accepts it: lone-CR endings to
-/// LF, the `enable` directives naga requires for a feature the text uses
-/// but does not declare (`f16`, `wgpu_binding_array`) injected, and the one
-/// `requires` entry naga refuses blanked (naga implements every `wgpu_*`
-/// extension, so none is stripped).  Output is re-derived from the IR, so
-/// callers of [`run`] never observe these rewrites; borrows the input when
-/// nothing needs rewriting.
+/// `source` as naga's front end accepts it: lone CRs to LF, the `enable`s naga requires for a
+/// used but undeclared feature (`f16`, `wgpu_binding_array`) prepended, and the `requires` entry
+/// naga refuses blanked.  The output is re-derived from the IR, so no rewrite reaches the caller.
 fn preprocess_source_for_naga(source: &str) -> Cow<'_, str> {
     let normalized = normalize_line_endings(source);
 
-    // Older toolchains made these directives optional, or the source targets
-    // another compiler; the has-directive guards avoid a duplicate.
+    // Older toolchains made these directives optional, or the source targets another compiler.
     let cleaned = strip_wgsl_comments(&normalized);
     let mut prefix = String::new();
     if cleaned_references_f16_token(&cleaned) && !cleaned_has_enable_directive(&cleaned, "f16") {
@@ -154,12 +136,17 @@ fn preprocess_source_for_naga(source: &str) -> Cow<'_, str> {
     {
         prefix.push_str("enable wgpu_binding_array;\n");
     }
-    // naga parses pointer parameters in every address space yet rejects the
-    // directive announcing them (wgpu #5158), stopping the very shaders
-    // pointer specialization exists for at the parser.  The directive is
-    // advisory, so blanking changes nothing the IR sees; same length with
-    // line breaks kept because naga's diagnostics quote these offsets.
-    let blanks = requires_entry_spans(&cleaned, "unrestricted_pointer_parameters");
+    // naga rejects a `requires` entry it does not implement: `unrestricted_pointer_parameters`,
+    // whose pointer parameters it parses anyway (wgpu #5158), or one it does not know yet
+    // (`uniform_buffer_standard_layout`).  A language extension only makes more programs valid, so
+    // blanking one changes no IR naga builds; same length, line breaks kept, so naga's diagnostic
+    // offsets hold.
+    let blanks = requires_entry_spans(&cleaned, &|entry| {
+        !matches!(
+            naga::front::wgsl::LanguageExtension::from_ident(entry),
+            Some(naga::front::wgsl::LanguageExtension::Implemented(_))
+        )
+    });
     if prefix.is_empty() && blanks.is_empty() {
         return normalized;
     }
@@ -177,12 +164,10 @@ fn preprocess_source_for_naga(source: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Map a parse label from the text naga parsed back to `source`.  The parsed
-/// text is `normalized_source` (`source` behind the injected directive lines,
-/// same length otherwise) with, when a preamble is active, the preamble
-/// spliced between the source's directives and its body starting at
-/// `body_start` (`0`: no preamble, the texts coincide).  A label inside the
-/// injected or preamble text has no position in `source`.
+/// Map a parse label from the text naga parsed back to `source`.  That text is
+/// `normalized_source` (`source` behind the injected directive lines, same length otherwise) with
+/// a preamble spliced between its directives and its body, which starts at `body_start` (`0`: no
+/// preamble).  A label in injected or preamble text has no position in `source`.
 fn relocate_parse_label(
     mut err: Error,
     body_start: usize,
@@ -205,10 +190,8 @@ fn relocate_parse_label(
         None
     };
     let injected = normalized_source.len() - source.len();
-    // Resolved on the normalized text (same length as `source`, lone CRs
-    // already LF): `Span::location` counts only `\n`.  A label past the end
-    // sits on the newline the preamble splice appended after a body without
-    // one, so it clamps to the end rather than dropping.
+    // Resolved on the normalized text, lone CRs already LF: `Span::location` counts only `\n`.  A
+    // label past the end sits on the newline the splice appended to a body without one: clamped.
     let normalized = &normalized_source[injected..];
     diag.location = in_normalized
         .and_then(|o| o.checked_sub(injected))
@@ -220,27 +203,17 @@ fn relocate_parse_label(
     err
 }
 
-/// naga's front-end appends `Return { value: None }` after a `loop` tail
-/// (it never proves a loop non-falling-through), which the validator
-/// rejects as `InvalidReturnType` in a non-void function.  Removing it only
-/// where the tail provably diverges is semantics-preserving, and the
-/// generator re-synthesises the return on the same predicate, so the
-/// round-trip is unchanged.
-///
-/// `naga::proc::ensure_block_returns` descends into the LAST statement's
-/// nested blocks - a `Block`, both arms of an `If`, every non-fall-through
-/// `Switch` case - and appends there, so a diverging loop inside a branch
-/// carries the dead return inside the arm, never at the function tail.
-/// Mirrored exactly: stripping only the tail left those modules failing
-/// validation on their own INPUT and bailing out to lexical compaction.
+/// naga's front end (`naga::proc::ensure_block_returns`) appends `Return { value: None }` after a
+/// `loop` tail, never proving a loop diverges, and descends into the last statement's `Block`,
+/// both `If` arms and every non-fall-through `Switch` case to do so; in a non-void function the
+/// validator rejects it (`InvalidReturnType`).  Removed along the same descent where the new tail
+/// provably diverges; the generator re-synthesises the return on the same predicate.
 fn strip_front_end_appended_returns(module: &mut naga::Module) {
-    /// The blocks `ensure_block_returns` would have appended to, in its own
-    /// order: the tail first, then whatever the new tail nests.
+    /// In `ensure_block_returns`'s order: the tail, then what the new tail nests.
     fn strip_block(block: &mut naga::Block) {
         if matches!(block.last(), Some(naga::Statement::Return { value: None })) {
-            // Nothing before it means no diverging construct to justify the
-            // removal; a bare `return;` is invalid WGSL in a non-void
-            // function, so what is left is always naga's.
+            // `return;` is invalid in a non-void function, so this one is naga's; alone in the
+            // block, nothing before it diverges.
             if block.len() < 2 {
                 return;
             }
@@ -251,8 +224,7 @@ fn strip_front_end_appended_returns(module: &mut naga::Module) {
             let len = block.len();
             block.cull(len - 1..);
             strip_nested(block);
-            // Restore the return when the new tail does not provably diverge:
-            // a genuine fall-through stays invalid and takes the bailout.
+            // A genuine fall-through stays invalid and takes the bailout.
             if !crate::passes::dead_branch::block_definitely_terminates(block) {
                 block.push(naga::Statement::Return { value: None }, last_span);
             }
@@ -281,45 +253,32 @@ fn strip_front_end_appended_returns(module: &mut naga::Module) {
 
     fn strip(func: &mut naga::Function) {
         if func.result.is_none() {
-            return; // void function: a bare `return;` tail is legitimate
+            return;
         }
         strip_block(&mut func.body);
     }
     ir::visit::for_each_function_mut(&mut module.functions, &mut module.entry_points, &mut strip);
 }
 
-/// naga-only `enable wgpu_*;` directives naga needs to parse a feature and
-/// tint/Dawn reject as unknown, paired with the tokens whose presence in the
-/// shipped text means the feature survived minification.  Dropping one buys
-/// a tint-consumable body; dropping one the body still needs ships text
-/// NEITHER compiler accepts, so each is kept when the output uses it and the
-/// input asked for it.
-///
-/// `wgpu_binding_array`: tint's own `binding_array` is narrow (two template
-/// arguments, sampled-texture element), so a wgpu bindless shader - samplers,
-/// buffers or a runtime size - is tint-invalid whatever we do, and only naga
-/// can consume it.  A source that never declared the extension is targeting
-/// tint and keeps the stripped form.  `wgpu_int16`: tint has no `i16`/`u16`,
-/// so stripping is right only in the spurious case (a dead `frexp(f16)` whose
-/// i16 exponent lingers in the type arena, the body free of 16-bit tokens);
-/// the generator has no i16/u16 spelling, so genuine use reaches the text
-/// only through the naga fallback, which is wgpu-facing by necessity.
-/// `(directive, tokens whose presence means the output still needs it, whether
-/// keeping it also requires the input to have declared it)`.
+/// Directives naga needs to parse a feature and tint/Dawn reject as unknown, as `(directive,
+/// tokens that mean the output still uses the feature, whether keeping it also needs the input to
+/// have declared it)`: dropping one the body still needs ships text neither compiler accepts.
+/// `wgpu_binding_array`: tint's own `binding_array` (two template arguments, sampled-texture
+/// element) takes the stripped body of a source that never declared the extension, and a wgpu
+/// bindless shader is tint-invalid anyway.  `wgpu_int16`: tint has no `i16`/`u16` either, so it
+/// stays wherever the text names them and goes where it is spurious (a dead `frexp(f16)`'s i16
+/// exponent left in the type arena).
 const NAGA_ONLY_ENABLES: [(&str, &[&str], bool); 2] = [
     ("enable wgpu_binding_array;", &["binding_array"], true),
     ("enable wgpu_int16;", &["i16", "u16"], false),
 ];
 
-/// Drop the naga-only directives `text` no longer needs.  `input` is the
-/// user's source: an extension it never declared is not reinstated, so a
-/// tint-targeted shader keeps the stripped body.  Each directive is emitted
-/// at most once; one following newline goes with it.
+/// `text` without the [`NAGA_ONLY_ENABLES`] it no longer needs, each printed at most once and
+/// dropped with its following newline.
 fn strip_naga_only_enables(mut text: String, input: &str) -> String {
     if !NAGA_ONLY_ENABLES.iter().any(|(d, _, _)| text.contains(d)) {
         return text;
     }
-    // Both verdicts before the first edit, so the scan borrows `text` once.
     let keep = {
         let cleaned = strip_wgsl_comments(&text);
         let declared = strip_wgsl_comments(input);
@@ -352,34 +311,131 @@ fn strip_naga_only_enables(mut text: String, input: &str) -> String {
     text
 }
 
-/// A bailout ships the input body only lexically compacted, leading
-/// directives included; with a preamble active the consumer's
-/// [preamble, body] concatenation would place them after declarations -
-/// invalid WGSL shipped with exit 0.  The generator path strips body
-/// directives (the preamble owns them); a bailout has no parser to, so it
-/// hard-errors like the f16 preamble guard.
-fn preamble_bailout_guard(effective_preamble: Option<&str>, source: &str) -> Result<(), Error> {
-    if effective_preamble.is_some() && !split_directives(source).0.trim().is_empty() {
-        return Err(Error::Emit(
-            "input cannot be minified (naga bailout) and carries leading directives; \
-             the shipped [preamble, body] order would misplace them - move the \
-             directives into the preamble or minify without --preamble"
-                .to_string(),
-        ));
+/// Whether `preamble` declares anything past its directives: only then does it own every directive
+/// of the [preamble, body] document (WGSL forbids a directive after a declaration); after a
+/// directive-only preamble's, the body's own directives ship.
+fn preamble_declares(preamble: &str) -> bool {
+    !strip_wgsl_comments(split_directives(preamble).1)
+        .trim_matches(text::is_wgsl_blankspace)
+        .is_empty()
+}
+
+/// `directives` minus what `owned` declares (blankspace and comments aside): an `enable` or
+/// `requires` keeps the names `owned` lacks (`enable f16, clip_distances;` owns `enable f16;`),
+/// any other directive ships unless `owned` holds it whole. What a body ships after a
+/// directive-only preamble's.
+fn directives_not_in(directives: &str, owned: &str) -> String {
+    let blank = text::is_wgsl_blankspace;
+    /// An `enable` / `requires` directive's keyword and name list.
+    fn listed(directive: &str) -> Option<(&'static str, &str)> {
+        ["enable", "requires"].into_iter().find_map(|kw| {
+            let list = directive.strip_prefix(kw)?;
+            list.starts_with(text::is_wgsl_blankspace)
+                .then_some((kw, list))
+        })
+    }
+    fn names(list: &str) -> impl Iterator<Item = &str> {
+        list.split(',')
+            .map(|n| n.trim_matches(text::is_wgsl_blankspace))
+            .filter(|n| !n.is_empty())
+    }
+    let same = |a: &str, b: &str| {
+        a.chars()
+            .filter(|&c| !blank(c))
+            .eq(b.chars().filter(|&c| !blank(c)))
+    };
+    let owned = strip_wgsl_comments(owned);
+    let owned: Vec<&str> = owned.split(';').map(|d| d.trim_matches(blank)).collect();
+    let owns = |kw: &str, name: &str| {
+        owned
+            .iter()
+            .any(|d| listed(d).is_some_and(|(k, list)| k == kw && names(list).any(|n| n == name)))
+    };
+    let mut kept = String::new();
+    for directive in strip_wgsl_comments(directives).split_inclusive(';') {
+        let trimmed = directive.trim_end_matches(';').trim_matches(blank);
+        if trimmed.is_empty() || owned.iter().any(|d| same(d, trimmed)) {
+            continue;
+        }
+        let Some((kw, list)) = listed(trimmed) else {
+            kept.push_str(directive.trim_matches(blank));
+            kept.push('\n');
+            continue;
+        };
+        let mut sep = format!("{kw} ");
+        for name in names(list).filter(|n| !owns(kw, n)) {
+            kept.push_str(&sep);
+            kept.push_str(name);
+            sep = ",".into();
+        }
+        if sep == "," {
+            kept.push_str(";\n");
+        }
+    }
+    kept
+}
+
+/// An extension `text`'s body needs but `enables` (the preamble's directives, plus the body's own
+/// where they ship) lacks: `f16` for any half-precision token, `wgpu_binding_array` for a binding
+/// array where `source` declared the extension (tint takes it otherwise).  Such a body makes an
+/// invalid [preamble, body] document nagami cannot repair.
+fn missing_preamble_enable(enables: &str, text: &str, source: &str) -> Option<&'static str> {
+    let body = strip_wgsl_comments(split_directives(text).1);
+    let preamble = strip_wgsl_comments(enables);
+    let needs = [
+        (cleaned_references_f16_token(&body), "f16"),
+        (
+            cleaned_references_whole_token(&body, "binding_array")
+                && cleaned_has_enable_directive(&strip_wgsl_comments(source), "wgpu_binding_array"),
+            "wgpu_binding_array",
+        ),
+    ];
+    needs
+        .into_iter()
+        .find(|&(needed, ext)| needed && !cleaned_has_enable_directive(&preamble, ext))
+        .map(|(_, ext)| ext)
+}
+
+/// Errs where the compacted input cannot ship under the preamble, `why` saying why it would: its
+/// leading directives would follow a declaring preamble's declarations ([`preamble_declares`]),
+/// invalid WGSL shipped with exit 0, or its body needs an extension neither the preamble nor its
+/// own directives enable ([`missing_preamble_enable`]).
+fn preamble_bailout_guard(
+    effective_preamble: Option<&str>,
+    source: &str,
+    why: &str,
+) -> Result<(), Error> {
+    let Some(preamble) = effective_preamble else {
+        return Ok(());
+    };
+    let body_directives = split_directives(source).0;
+    let enables = if preamble_declares(preamble) {
+        if !body_directives.trim().is_empty() {
+            return Err(Error::Emit(format!(
+                "{why}; the input cannot ship in its place: its directives would follow the \
+                 preamble's declarations"
+            )));
+        }
+        Cow::Borrowed(preamble)
+    } else {
+        Cow::Owned(join_with_newline(&[preamble, body_directives]))
+    };
+    if let Some(ext) = missing_preamble_enable(&enables, source, source) {
+        return Err(Error::Emit(format!(
+            "{why}; the input cannot ship in its place: the preamble lacks `enable {ext};`"
+        )));
     }
     Ok(())
 }
 
-/// Ship the input compacted; `reason` is the ORIGINAL naga error (a
-/// partially repaired module's second error would not describe the input).
-/// No pass report: callers key on [`Report::bailout`].
+/// Ship the input compacted, `reason` in [`Report::bailout`]; no pass report.
 fn bailout_output(
     reason: String,
     source: &str,
     effective_preamble: Option<&str>,
     mut report: Report,
 ) -> Result<Output, Error> {
-    preamble_bailout_guard(effective_preamble, source)?;
+    preamble_bailout_guard(effective_preamble, source, &reason)?;
     let compacted = compact_wgsl_text(source);
     report.bailout = Some(reason);
     report.output_bytes = compacted.len();
@@ -390,10 +446,8 @@ fn bailout_output(
     })
 }
 
-/// Compacts the pretty-printed fallback (a naga re-parse guards against a
-/// compactor bug; the pretty-but-valid text ships on failure) and drops the
-/// naga-only enables like the generator path.  `naga_output` is already
-/// validated by the caller.
+/// naga's validated text compacted (kept pretty if the compacted text fails a re-validation, a
+/// compactor bug), minus the naga-only enables it no longer needs.
 fn finalize_naga_fallback_text(naga_output: String, input: &str) -> String {
     let compacted = compact_wgsl_text(&naga_output);
     let text = if io::validate_wgsl_text(&compacted).is_ok() {
@@ -404,11 +458,9 @@ fn finalize_naga_fallback_text(naga_output: String, input: &str) -> String {
     strip_naga_only_enables(text, input)
 }
 
-/// Prefix for the preamble self-check: naga needs these to parse the
-/// feature, the shipped body omits them and a user preamble legitimately
-/// lacks them, so without injection the check would reject a tint-valid
-/// body.  Genuine tint-required enables (f16, ...) are deliberately not
-/// injected.
+/// The naga-only enables `emit_source` carries, for the self-check of a body under a declaring
+/// preamble: the body ships without them and a tint-targeted preamble lacks them.  An enable tint
+/// requires (`f16`) is not injected, so a preamble missing one fails the check.
 fn naga_only_enable_prefix(emit_source: &str) -> String {
     let mut prefix = String::new();
     for (directive, _, _) in NAGA_ONLY_ENABLES {
@@ -422,27 +474,23 @@ fn naga_only_enable_prefix(emit_source: &str) -> String {
 
 // MARK: Public entry points
 
-/// Result of a full minification run; `#[non_exhaustive]` so fields can be
-/// added without a major bump (destructure with `..`, construct via [`run`]).
+/// What [`run`] ships; `#[non_exhaustive]`, so a destructure needs `..`.
 #[non_exhaustive]
 pub struct Output {
     /// Minified WGSL.
     pub source: String,
     /// Aggregate report with input/output sizes and per-pass details.
     pub report: Report,
-    /// [`name_map::NameMap`]; `None` when the shipped text carries no rename
-    /// (bailouts, the verbatim guard).  The naga-emitter fallback gets a map
-    /// spelled as that emitter prints.
+    /// Original -> final names; `None` when the input ships (compacted or verbatim) in place of
+    /// text printed from the IR.
     pub name_map: Option<name_map::NameMap>,
 }
 
-/// Apply the IR passes to a parsed module in place; text is emitted only
-/// for the report's before/after sizes.  Fails with [`Error::Validation`]
-/// on invalid input (the module then carries the pins planted ahead of
-/// the validation, `pins::plant`, and nothing else), an unrecoverable pass
-/// failure or a host interface the passes changed
-/// (`interface::Interface`), [`Error::Emit`] when naga's backend cannot
-/// render the final IR.
+/// Run the IR passes on `module` in place; text is rendered only for the report's sizes.  Fails
+/// with [`Error::Validation`] on invalid input (the module then differs only by the named `phony`
+/// expressions pinning its static accesses), on a pass failure the pipeline does not roll back,
+/// or when the passes changed the host interface; with [`Error::Emit`] when no writer renders the
+/// result; with [`Error::Io`] when a trace dump fails.
 pub fn run_module(module: &mut naga::Module, config: &Config) -> Result<Report, Error> {
     pins::plant(module);
     let info = io::validate_module(module)?;
@@ -467,9 +515,7 @@ pub fn run_module(module: &mut naga::Module, config: &Config) -> Result<Report, 
     Ok(report)
 }
 
-/// Byte accounting for [`run_module`]: naga's back-end, or nagami's
-/// generator for the modules naga would abort on, so the public entry point
-/// never crashes on validator-accepted input.
+/// [`run_module`]'s byte accounting: naga's text, or the generator's where naga's writer is gated.
 fn emit_module_for_report(
     module: &naga::Module,
     info: &naga::valid::ModuleInfo,
@@ -483,24 +529,20 @@ fn emit_module_for_report(
     }
 }
 
-/// A preamble's declaration names (module scope plus types), which the
-/// generator hides from the output, and its struct member names.  Both are
-/// preserved from renaming; only the first can stand for "owned by the
-/// preamble", since a member name lives in its struct's own namespace and
-/// says nothing about a same-named module-scope declaration.
+/// A preamble's declaration names (module scope plus types), which the generator hides, and its
+/// struct member names, all kept from renaming; only the first mean "owned by the preamble", a
+/// member living in its struct's own namespace.
 fn collect_module_names(module: &naga::Module) -> (HashSet<String>, Vec<String>) {
-    let declarations = name_gen::module_scope_names(module)
-        .chain(name_gen::type_names(module))
-        .map(str::to_owned)
-        .collect();
-    let members = name_gen::struct_member_names(module)
-        .map(str::to_owned)
-        .collect();
+    let mut declarations = HashSet::new();
+    name_gen::for_each_module_name(module, true, &mut |name| {
+        declarations.insert(name.to_owned());
+    });
+    let mut members = Vec::new();
+    name_gen::for_each_struct_member_name(module, &mut |name| members.push(name.to_owned()));
     (declarations, members)
 }
 
-/// The names [`Config::preserve_interface`] keeps, split into declarations
-/// and struct members as [`collect_module_names`] splits a preamble's.
+/// The names [`Config::preserve_interface`] keeps: (declarations, struct members).
 pub(crate) fn interface_names(module: &naga::Module) -> (Vec<String>, Vec<String>) {
     let mut symbols: Vec<String> = module
         .global_variables
@@ -524,81 +566,58 @@ pub(crate) fn interface_names(module: &naga::Module) -> (Vec<String>, Vec<String
     (symbols, members)
 }
 
-/// One emission attempt after the fallback ladder; [`run`] may still veto
-/// it with the never-grow guard.
+/// The fallback ladder's pick, which [`run`]'s never-grow guard may still veto.
 struct EmitOutcome {
     source: String,
-    /// Output differs from the input.
     changed: bool,
-    /// The naga fallback or the compacted input shipped instead of the
-    /// generator's text.  Its negation is the report's validation verdict,
-    /// not "text validation passed": the known-limitation carve-out ships
-    /// generator output despite a failed validation.
+    /// naga's text or the compacted input shipped instead of the generator's; negated, the
+    /// report's validation verdict.
     rolled_back: bool,
     /// Generator wall-clock cost; zero when it produced no text.
     duration_us: u64,
-    /// Untextable-IR rung only; forwarded into [`Report::bailout`].
+    /// The compacted-input rung's reason ([`compacted_input`]), for [`Report::bailout`].
     untextable_reason: Option<String>,
-    /// naga's emitter printed the (renamed) module; the reason, forwarded
-    /// into [`Report::fallback`].  The name map is built from that emitter's
-    /// spelling.
+    /// Why naga's writer printed the module, if it did; the name map then follows its spelling.
     naga_fallback: Option<String>,
 }
 
-/// Last rung: generator output and naga fallback both fail the text
-/// self-check, i.e. the optimized IR has no valid WGSL spelling (a
-/// pass-manufactured `5f/0f`, whose value inf is const-eval-rejected) or
-/// the passes changed the host interface.  Ships the input compacted, like
-/// the parse/validation bailouts, so a batch run gets correct output
-/// instead of a hard error.
-fn untextable_ir_bailout(source: &str, reason: String) -> EmitOutcome {
+/// The first line of `e`'s message, and the next when the first ends in `:` (a host-interface
+/// diff's first line), without the category prefix `Display` adds, so a reason stays one line;
+/// `--trace` prints the whole diagnostic.
+fn first_line(e: &Error) -> String {
+    let mut lines = e.message().lines();
+    let first = lines.next().unwrap_or_default();
+    match (first.strip_suffix(':'), lines.next()) {
+        (Some(head), Some(next)) => format!("{head}: {}", next.trim()),
+        _ => first.to_owned(),
+    }
+}
+
+/// The last rung, reported as a bailout: the compacted input, once neither the generator's text
+/// nor naga's can ship (the IR has no valid spelling, as a pass-manufactured `5f/0f` whose inf
+/// const-eval rejects; the passes changed the host interface; naga's text cannot stand in).
+fn compacted_input(
+    source: &str,
+    effective_preamble: Option<&str>,
+    reason: String,
+) -> Result<EmitOutcome, Error> {
+    preamble_bailout_guard(effective_preamble, source, &reason)?;
     let compacted = compact_wgsl_text(source);
-    EmitOutcome {
+    Ok(EmitOutcome {
         changed: compacted != source,
         source: compacted,
         rolled_back: true,
         duration_us: 0,
         untextable_reason: Some(reason),
         naga_fallback: None,
-    }
+    })
 }
 
-/// Ship `naga_output` instead of the generator's text.  naga's wgsl-out can
-/// emit tokens its own front-end rejects (an `f32(<f64 literal>)` cast, an
-/// f16 literal whose `enable f16;` it drops), so it passes `self_check`
-/// first; a doubly-failing IR has no WGSL spelling for any consumer and is
-/// not necessarily a pass bug, hence the loud degrade to the compacted
-/// input.  `context` names the rung that got here, for that warning.
-fn ship_naga_fallback(
-    naga_output: String,
-    source: &str,
-    duration_us: u64,
-    context: &str,
-    self_check: &dyn Fn(&str) -> Result<(), Error>,
-) -> EmitOutcome {
-    if let Err(ve) = self_check(&naga_output) {
-        eprintln!(
-            "warning: {context}; the minified IR has no shippable text ({ve}); \
-             shipping the input lexically compacted"
-        );
-        return untextable_ir_bailout(source, ve.to_string());
-    }
-    let fallback = finalize_naga_fallback_text(naga_output, source);
-    EmitOutcome {
-        changed: fallback != source,
-        source: fallback,
-        rolled_back: true,
-        duration_us,
-        untextable_reason: None,
-        naga_fallback: Some(context.to_string()),
-    }
-}
-
-/// The fallback ladder: naga's output (`naga_baseline`, rendered when a
-/// rung needs it) when the generator errs or emits text that fails
-/// `self_check` (re-parse, validation, the host interface), the compacted
-/// input when that fails it too.  `fallback_blocked` names why naga's text
-/// cannot stand in; then the error propagates.
+/// The fallback ladder: the generator's text if it passes `self_check`; else naga's
+/// (`naga_baseline`, rendered only then) where `fallback_blocked` names no reason and it passes
+/// `self_check` too, as naga's writer can print what its front end rejects (an
+/// `f32(<f64 literal>)` cast, an f16 literal without the `enable f16;` it drops); else the
+/// compacted input, its reason naming every failure behind it.
 #[allow(clippy::too_many_arguments)]
 fn resolve_generator_output(
     gen_result: Result<generator::Emission, Error>,
@@ -610,158 +629,163 @@ fn resolve_generator_output(
     fallback_blocked: &dyn Fn() -> Option<String>,
     self_check: &dyn Fn(&str) -> Result<(), Error>,
 ) -> Result<EmitOutcome, Error> {
-    let has_preamble = effective_preamble.is_some();
-    match gen_result {
-        Ok(emitted) => {
-            // The preamble owns every directive, so a body whose feature it
-            // never declares ships an invalid [preamble, body] document nagami
-            // cannot repair (WGSL forbids directives after declarations).
-            // Named before the self-check below, whose failure on the same
-            // omission would only quote naga's "extension is not enabled".
-            if let Some(preamble) = effective_preamble {
-                let body = strip_wgsl_comments(split_directives(&emitted.source).1);
-                let preamble = strip_wgsl_comments(preamble);
-                // A binding array is only naga-facing when the source opted
-                // into the extension; otherwise tint consumes it directly
-                // and no directive is due.
-                let needs = [
-                    (cleaned_references_f16_token(&body), "f16"),
-                    (
-                        cleaned_references_whole_token(&body, "binding_array")
-                            && cleaned_has_enable_directive(
-                                &strip_wgsl_comments(source),
-                                "wgpu_binding_array",
-                            ),
-                        "wgpu_binding_array",
-                    ),
-                ];
-                for (needed, ext) in needs {
-                    if needed && !cleaned_has_enable_directive(&preamble, ext) {
-                        return Err(Error::Emit(format!(
-                            "shader body requires `enable {ext};` but the preamble \
-                             does not declare it; add `enable {ext};` to the preamble"
-                        )));
-                    }
-                }
-            }
-            // Directives must precede all declarations, so with a preamble the
-            // body carries none (the preamble owns them); validate the order
-            // the consumer ships, [preamble, body], so a directive the preamble
-            // omits errors here, not on the GPU.
-            let validation_result = if let Some(normalized_preamble) = normalized_preamble {
-                // The naga-only enables are injected for this check only; a
-                // genuine enable the preamble omits still fails here (or at
-                // the f16 guard).
-                let emit_body = split_directives(&emitted.source).1;
-                let (pre_directives, pre_body) = split_directives(normalized_preamble);
-                let naga_only = naga_only_enable_prefix(&emitted.source);
-                let combined =
-                    join_with_newline(&[naga_only.as_str(), pre_directives, pre_body, emit_body]);
-                self_check(&combined)
-            } else {
-                self_check(&emitted.source)
-            };
-            if validation_result.is_ok() {
-                let final_source = if has_preamble {
-                    // The preamble owns all directives, naga-only ones
-                    // included.  A module-level `diagnostic(...)` only the
-                    // body declared would vanish with them - unseen by the
-                    // self-check, whose validator has no uniformity analysis
-                    // - so each emitted one must be among the preamble's own
-                    // directives, blankspace aside (a `@diagnostic` attribute
-                    // on a preamble function is not one).
-                    let (directives, body) = split_directives(&emitted.source);
-                    let squeeze = |s: &str| s.split(text::is_wgsl_blankspace).collect::<String>();
-                    let preamble = strip_wgsl_comments(effective_preamble.unwrap_or(""));
-                    let owned: Vec<String> = split_directives(&preamble)
-                        .0
-                        .split(';')
-                        .map(squeeze)
-                        .collect();
-                    for directive in directives.split(';').map(squeeze) {
-                        if directive.starts_with("diagnostic") && !owned.contains(&directive) {
-                            return Err(Error::Emit(format!(
-                                "shader body declares `{directive};` but the preamble does \
-                                 not; move the directive into the preamble"
-                            )));
-                        }
-                    }
-                    body.to_owned()
-                } else {
-                    strip_naga_only_enables(emitted.source, source)
-                };
-                let changed = final_source != source;
-                Ok(EmitOutcome {
-                    source: final_source,
-                    changed,
-                    rolled_back: false,
-                    duration_us: emitted.duration_us,
-                    untextable_reason: None,
-                    naga_fallback: None,
-                })
-            } else if let Some(why) = fallback_blocked() {
-                let underlying = match validation_result {
-                    Err(e) => e.to_string(),
-                    Ok(()) => "(no underlying error)".to_string(),
-                };
-                Err(Error::Emit(format!(
-                    "generator output failed the text self-check; cannot fall back safely: \
-                     {why}: {underlying}",
-                )))
-            } else {
-                let underlying = match &validation_result {
-                    Err(e) => e.to_string(),
-                    Ok(()) => "(no underlying error)".to_string(),
-                };
-                match naga_baseline() {
-                    Ok(Some(naga_output)) => {
-                        // The CLI warns from `Report::fallback`; the
-                        // diagnostic itself stays trace-gated.
-                        if trace_enabled && validation_result.is_err() {
-                            eprintln!("warning: generator WGSL validation error: {underlying}");
-                        }
-                        Ok(ship_naga_fallback(
-                            naga_output,
-                            source,
-                            emitted.duration_us,
-                            "generator output failed the text self-check",
-                            self_check,
-                        ))
-                    }
-                    // No baseline (naga's writer-abort set) means no
-                    // fallback emitter.
-                    Ok(None) => Err(Error::Emit(format!(
-                        "generator output failed the text self-check and no naga \
-                         fallback is available (naga's writer would abort on this \
-                         module): {underlying}"
-                    ))),
-                    Err(writer) => Err(Error::Emit(format!(
-                        "generator output failed the text self-check and naga's writer \
-                         failed too ({writer}): {underlying}"
-                    ))),
-                }
-            }
+    let preamble_owns_directives = effective_preamble.is_some_and(preamble_declares);
+    let naga_rung = |failure: String, duration_us: u64| {
+        if let Some(why) = fallback_blocked() {
+            return compacted_input(
+                source,
+                effective_preamble,
+                format!("{failure}; naga's text cannot stand in: {why}"),
+            );
         }
-        Err(e) => match naga_baseline() {
-            Ok(Some(naga_output)) => {
-                if let Some(why) = fallback_blocked() {
-                    return Err(Error::Emit(format!("{e}; cannot fall back safely: {why}")));
-                }
-                Ok(ship_naga_fallback(
-                    naga_output,
+        let naga_output = match naga_baseline() {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                return compacted_input(
                     source,
-                    /*duration_us=*/ 0,
-                    &format!("generator emit failed ({e})"),
-                    self_check,
-                ))
+                    effective_preamble,
+                    format!("{failure}; naga's writer cannot print this module"),
+                );
             }
-            // No fallback (writer-abort set): the generator's error is the
-            // only diagnosis.
-            Ok(None) => Err(e),
-            Err(writer) => Err(Error::Emit(format!(
-                "{e}; naga's writer failed too: {writer}"
-            ))),
-        },
+            Err(writer) => {
+                return compacted_input(
+                    source,
+                    effective_preamble,
+                    format!("{failure}; naga's writer failed: {}", first_line(&writer)),
+                );
+            }
+        };
+        // Both texts failing is not necessarily a pass bug: bail out naming both.
+        if let Err(ve) = self_check(&naga_output) {
+            if trace_enabled {
+                eprintln!("warning: naga's text fails the self-check: {ve}");
+            }
+            return compacted_input(
+                source,
+                effective_preamble,
+                format!("{failure}; naga's text fails it too: {}", first_line(&ve)),
+            );
+        }
+        let fallback = finalize_naga_fallback_text(naga_output, source);
+        Ok(EmitOutcome {
+            changed: fallback != source,
+            source: fallback,
+            rolled_back: true,
+            duration_us,
+            untextable_reason: None,
+            naga_fallback: Some(failure),
+        })
+    };
+    let emitted = match gen_result {
+        Ok(emitted) => emitted,
+        Err(e) => return naga_rung(format!("generator: {}", first_line(&e)), 0),
+    };
+    let (emit_directives, emit_body) = split_directives(&emitted.source);
+    // The generator prints the spliced module's directives, the preamble's among them.
+    let body_directives = match effective_preamble {
+        Some(preamble) if !preamble_owns_directives => {
+            directives_not_in(emit_directives, split_directives(preamble).0)
+        }
+        _ => String::new(),
+    };
+    // Ahead of the self-check, which would only quote naga's "extension is not enabled".
+    if let Some(preamble) = effective_preamble {
+        let enables = if preamble_owns_directives {
+            Cow::Borrowed(preamble)
+        } else {
+            Cow::Owned(join_with_newline(&[preamble, &body_directives]))
+        };
+        if let Some(ext) = missing_preamble_enable(&enables, &emitted.source, source) {
+            return Err(Error::Emit(format!(
+                "the preamble lacks `enable {ext};`, which the body needs"
+            )));
+        }
+    }
+    // In the order the consumer ships, [preamble, body], so a directive the preamble omits errors
+    // here, not on the GPU.
+    let validation_result = if let Some(normalized_preamble) = normalized_preamble {
+        let (pre_directives, pre_body) = split_directives(normalized_preamble);
+        // Without a declaring preamble the naga-only enables are already in `body_directives`.
+        let naga_only = if preamble_owns_directives {
+            naga_only_enable_prefix(&emitted.source)
+        } else {
+            String::new()
+        };
+        let combined = join_with_newline(&[
+            naga_only.as_str(),
+            pre_directives,
+            &body_directives,
+            pre_body,
+            emit_body,
+        ]);
+        self_check(&combined)
+    } else {
+        self_check(&emitted.source)
+    };
+    if let Err(e) = validation_result {
+        if trace_enabled {
+            eprintln!("warning: generator output fails the self-check: {e}");
+        }
+        return naga_rung(
+            format!("generator output fails the self-check: {}", first_line(&e)),
+            emitted.duration_us,
+        );
+    }
+    let final_source = if preamble_owns_directives {
+        // The body's directives go, a `diagnostic(...)` only it declared included, which the
+        // self-check judged: the diagnostic filters of [preamble, body] are host interface.
+        emit_body.to_owned()
+    } else if effective_preamble.is_some() {
+        strip_naga_only_enables(body_directives + emit_body, source)
+    } else {
+        strip_naga_only_enables(emitted.source, source)
+    };
+    let changed = final_source != source;
+    Ok(EmitOutcome {
+        source: final_source,
+        changed,
+        rolled_back: false,
+        duration_us: emitted.duration_us,
+        untextable_reason: None,
+        naga_fallback: None,
+    })
+}
+
+/// [`Report::dropped_constants`]: the module-scope `const`s of `body` the parsed `module` lacks,
+/// all of a library's, else the preserve-listed ones.
+fn dropped_abstract_constants(body: &str, module: &naga::Module, config: &Config) -> Vec<String> {
+    let library = passes::expr_util::is_library_module(module);
+    if !library && config.preserve_symbols.is_empty() {
+        return Vec::new();
+    }
+    let kept: HashSet<&str> = module
+        .constants
+        .iter()
+        .filter_map(|(_, c)| c.name.as_deref())
+        .collect();
+    text::module_const_names(body)
+        .into_iter()
+        .filter(|name| !kept.contains(name.as_str()))
+        .filter(|name| library || config.preserve_symbols.contains(name))
+        .collect()
+}
+
+/// The naga rung's [`Report::fallback`] once the never-grow guard has decided: where the input
+/// shipped verbatim instead, the generator failure it hides is a bailout (so the CLI warns and
+/// `--strict-fallback` refuses).
+fn settle_fallback(
+    naga_fallback: Option<String>,
+    shipped_input_verbatim: bool,
+    report: &mut Report,
+) -> Option<String> {
+    match naga_fallback {
+        Some(reason) if shipped_input_verbatim => {
+            report
+                .bailout
+                .get_or_insert_with(|| format!("{reason}; naga's text was larger than the input"));
+            None
+        }
+        kept => kept,
     }
 }
 
@@ -771,14 +795,11 @@ struct SplicedSource<'s> {
     preamble_names: HashSet<String>,
     preamble_members: Vec<String>,
     full_source: Cow<'s, str>,
-    /// Byte offset of the body inside `full_source`; [`relocate_parse_label`]
-    /// maps a parse position back through it.
+    /// Byte offset of the body in `full_source`, for [`relocate_parse_label`].
     body_start: usize,
 }
 
-/// Splice `normalized_preamble` ahead of `normalized_source`, both sides'
-/// leading directives hoisted ahead of it per [`split_directives`], or pass
-/// the source through when there is none.
+/// `normalized_source` behind `normalized_preamble`, both texts' leading directives hoisted first.
 fn splice_preamble<'s>(
     normalized_source: &Cow<'s, str>,
     normalized_preamble: Option<&str>,
@@ -813,24 +834,20 @@ fn splice_preamble<'s>(
     })
 }
 
-/// Minify `source` end-to-end: parse (with [`Config::preamble`] prepended),
-/// optimise, and emit via the custom generator, falling back to naga's
-/// emitter when the generator fails or its output does not round-trip -
-/// unless naga's text cannot stand in (a preamble is active, or it would
-/// respell a host-visible name), when the error propagates instead.  Input
-/// naga parses but rejects, and IR with no WGSL text form, ship the input
-/// lexically compacted with [`Report::bailout`] set; both are typed outcomes
-/// of a naga call, never a match on its message.  Fails with
-/// [`Error::Parse`], [`Error::Validation`] or [`Error::Emit`] from the
-/// underlying stages.
+/// Minify `source`: parse it behind [`Config::preamble`], run the IR passes, and print the module
+/// with nagami's generator, falling back to naga's writer ([`Report::fallback`]) and then to the
+/// lexically compacted input ([`Report::bailout`]), which also ships for input naga parses but
+/// rejects.
+/// Text printed from the IR ships only after a re-parse, validation and a host-interface check,
+/// and output larger than a valid input ships the input verbatim (except under beautify or a
+/// preamble).  Fails with [`Error::Parse`]; [`Error::Emit`] where the [preamble, body] document
+/// would be invalid or naga's writer fails under tracing; [`Error::Validation`] on a pass failure
+/// the pipeline does not roll back; [`Error::Io`] when a trace dump fails.
 pub fn run(source: &str, config: &Config) -> Result<Output, Error> {
     let normalized_source = preprocess_source_for_naga(source);
 
-    // Empty or whitespace-only preambles collapse to the no-preamble path,
-    // one predicate downstream.  The preamble gets the body's preprocessing
-    // (`f16` in it would otherwise fail at parse time where the same text
-    // in the body succeeds); the normalised text is reused by the
-    // post-emission self-check.
+    // A blank preamble is none.  The preamble gets the body's preprocessing (`f16` in it would
+    // otherwise fail to parse where the same text in the body succeeds).
     let effective_preamble = config.preamble.as_deref().filter(|s| !s.trim().is_empty());
     let normalized_preamble: Option<Cow<'_, str>> =
         effective_preamble.map(preprocess_source_for_naga);
@@ -853,9 +870,10 @@ pub fn run(source: &str, config: &Config) -> Result<Output, Error> {
         }
     };
     let mut report = Report::new(source.len());
+    // Before any pass drops or renames a constant.
+    let dropped_constants = dropped_abstract_constants(&normalized_source, &module, config);
 
-    // Preamble names must survive rename and mangle: user-source accesses
-    // resolve against the consumer's declarations.
+    // The body's accesses resolve against the consumer's copy of the preamble.
     let mut effective_config = config.clone();
     effective_config
         .preserve_symbols
@@ -868,13 +886,14 @@ pub fn run(source: &str, config: &Config) -> Result<Output, Error> {
     }
     let preserve_members: Vec<String> = preserve_members.into_iter().collect();
 
-    // A function ending in a diverging loop is valid WGSL tint/Dawn accept;
-    // naga's appended dead return would fail validation.
     strip_front_end_appended_returns(&mut module);
 
-    // naga rejects pointer parameters outside function / private space that
-    // WGSL admits (wgpu #5158): whole-variable call sites are specialized
-    // away first (naga-valid, smaller output), the rest validates through
+    // Before the specialization, which drops a pointer argument the callee may never read and
+    // with it the caller's only mention of the global.
+    pins::plant(&mut module);
+
+    // naga rejects pointer parameters outside function / private space that WGSL admits
+    // (wgpu #5158): whole-variable call sites are specialized away, the rest validates through
     // the stand-in.
     let specialized = passes::specialize_ptr_params::specialize_ptr_params(
         &mut module,
@@ -885,27 +904,24 @@ pub fn run(source: &str, config: &Config) -> Result<Output, Error> {
             .collect::<HashSet<_>>(),
     );
 
-    // Every static access the input has, carried through the passes.
-    pins::plant(&mut module);
-
-    // naga parses some shaders it then rejects at validation (a
-    // const-expression division by zero tint/Dawn accept leniently); such
-    // input ships compacted rather than breaking a batch run, and validating
-    // before the passes makes a post-pass validation failure provably a pass
-    // bug.
-    let info = match io::validate_module(&module) {
+    // naga rejects some shaders tint/Dawn accept (a const-expression division by zero): such input
+    // ships compacted rather than failing a batch, and a post-pass validation failure is then
+    // provably a pass bug.
+    let info = match io::validate_input(&module) {
         Ok(info) => info,
-        Err(validation_err) => {
-            return bailout_output(
-                format!("naga rejects the input: {validation_err}"),
-                source,
-                effective_preamble,
-                report,
-            );
+        Err(rejection) => {
+            let reason = match rejection {
+                io::Rejection::Naga(error) => format!("naga rejects the input: {error}"),
+                // The input is valid WGSL (a `let` is no const-expression) that naga's IR, its
+                // `let`s gone, cannot spell runtime.
+                io::Rejection::StaticSlot(detail) => {
+                    format!("nagami cannot keep the input's `let`s runtime: {detail}")
+                }
+            };
+            return bailout_output(reason, source, effective_preamble, report);
         }
     };
-    // The postcondition every shipped text meets: the module it re-parses
-    // to has the input's host interface.
+    // Every shipped text re-parses to a module with the input's host interface.
     let interface =
         interface::Interface::of(&module, interface::Options::from_config(&effective_config));
     if specialized {
@@ -932,9 +948,8 @@ pub fn run(source: &str, config: &Config) -> Result<Output, Error> {
         &mut report,
         preamble_names.clone(),
     )?;
-    // naga's rendering of the optimized module, the fallback text and the
-    // full-fidelity report's byte count; on demand, since the plain path
-    // ships the generator's text and the writer costs a share of every run.
+    // naga's text for the fallback rung and the traced byte count; rendered on demand, as the
+    // plain path ships the generator's text.
     let naga_baseline = || -> Result<Option<String>, Error> {
         if module_needs_naga_baseline_skip(&module) {
             Ok(None)
@@ -963,27 +978,43 @@ pub fn run(source: &str, config: &Config) -> Result<Output, Error> {
     };
 
     let has_preamble = effective_preamble.is_some();
-    // naga's text cannot stand in with a preamble (it embeds the preamble's
-    // declarations, which the consumer re-prepends) or when it would respell
-    // a host-visible name.  Evaluated only on a generator failure.
+    // Evaluated only on a generator failure.
     let fallback_blocked = || -> Option<String> {
         if has_preamble {
-            return Some("a preamble is active (the fallback would embed its declarations)".into());
+            return Some("it would embed the preamble's declarations".into());
         }
         name_map::naga_respelled_interface_name(
             &module,
             &effective_config.preserve_symbols,
             &preserve_members,
         )
-        .map(|(ir, printed)| format!("naga's emitter would print `{ir}` as `{printed}`"))
+        .map(|(ir, printed)| format!("it would print `{ir}` as `{printed}`"))
     };
 
-    // Taken before `resolve_generator_output` consumes the result.
     let gen_name_tables = gen_result
         .as_ref()
         .ok()
         .map(|emission| (emission.structs.clone(), emission.live_const_names.clone()));
-    let self_check = |text: &str| interface.check_text(text);
+    // Re-parse, validation and the host interface, then tint's statement-nesting and parser
+    // recursion limits, which naga lacks and inlining or short-circuit lowering can exceed.
+    let self_check = |text: &str| {
+        interface.check_text(text)?;
+        let depth = text::statement_depth(text);
+        if depth > text::TINT_MAX_STATEMENT_DEPTH {
+            return Err(Error::Validation(format!(
+                "statement nesting depth {depth} exceeds tint's limit of {}",
+                text::TINT_MAX_STATEMENT_DEPTH
+            )));
+        }
+        let depth = text::parse_depth(text);
+        if depth > text::TINT_MAX_PARSE_DEPTH {
+            return Err(Error::Validation(format!(
+                "parser nesting depth {depth} exceeds tint's limit of {}",
+                text::TINT_MAX_PARSE_DEPTH
+            )));
+        }
+        Ok(())
+    };
 
     let EmitOutcome {
         source: final_source,
@@ -1003,26 +1034,20 @@ pub fn run(source: &str, config: &Config) -> Result<Output, Error> {
         &self_check,
     )?;
 
-    // Same signal as the parse/validation bailouts.
-    if let Some(reason) = untextable_reason {
-        report.bailout = Some(format!(
-            "the optimized IR has no shippable WGSL text form, the input shipped compacted: \
-             {reason}"
-        ));
+    if untextable_reason.is_some() {
+        report.bailout = untextable_reason;
     }
 
-    // Never ship output larger than the input (an already-minimal file can
-    // grow on scaffolding or a loop-exit keep), except under beautify, which
-    // grows on purpose, and with a preamble, where the input's leading
-    // directives are not a valid substitute in [preamble, body] order.
-    // Shipped verbatim, not compacted, so the input must stand on its own:
-    // it never went through the emit self-checks, and a shader whose missing
-    // `enable` the parse injected grows by exactly that directive - reverting
-    // to the input would re-ship text no compiler accepts.
+    // Never grow (an already-minimal file can, on scaffolding or a kept loop exit), except under
+    // beautify or a preamble, whose [preamble, body] order the input's directives may break.  The
+    // input ships verbatim, so it must validate on its own, tint's depth limits included: one whose
+    // missing `enable` the parse injected grows by exactly that directive.
     let (final_source, changed, shipped_input_verbatim) = if !config.beautify
         && !has_preamble
         && final_source.len() > source.len()
         && io::validate_wgsl_text(source).is_ok()
+        && text::statement_depth(source) <= text::TINT_MAX_STATEMENT_DEPTH
+        && text::parse_depth(source) <= text::TINT_MAX_PARSE_DEPTH
     {
         (source.to_string(), false, true)
     } else {
@@ -1030,8 +1055,7 @@ pub fn run(source: &str, config: &Config) -> Result<Output, Error> {
     };
     let final_bytes = final_source.len();
 
-    // The verbatim input carries neither the fallback's text nor any rename.
-    let naga_fallback = naga_fallback.filter(|_| !shipped_input_verbatim);
+    let naga_fallback = settle_fallback(naga_fallback, shipped_input_verbatim, &mut report);
     report.fallback = naga_fallback.clone();
     let name_map = if naga_fallback.is_some() {
         Some(name_map::NameMap::assemble_naga_spelled(&module, &name_log))
@@ -1047,6 +1071,10 @@ pub fn run(source: &str, config: &Config) -> Result<Output, Error> {
     } else {
         None
     };
+    // Only text printed from the IR drops constants; the input keeps every declaration.
+    if name_map.is_some() {
+        report.dropped_constants = dropped_constants;
+    }
 
     report.pass_reports.push(PassReport {
         pass_name: "generator_emit".to_string(),

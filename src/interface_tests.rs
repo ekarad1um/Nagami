@@ -1,5 +1,3 @@
-//! `#[path]` child of `interface.rs`.
-
 use super::*;
 use crate::config::{Config, PrecisionMode};
 use crate::io;
@@ -14,12 +12,8 @@ fn interface_of(src: &str, options: &Options) -> Interface {
     Interface::of(&parsed(src), options.clone())
 }
 
-/// The default reading: structure only, float values compared.
 fn structural() -> Options {
-    Options {
-        float_values: true,
-        ..Options::default()
-    }
+    Options::default()
 }
 
 fn mismatch(before: &str, after: &str, options: &Options) -> Option<String> {
@@ -83,10 +77,7 @@ const RICH: &str = "
     }
 ";
 
-/// The same interface spelled the way the emitter would: renamed
-/// declarations, short type spellings, default attributes omitted, the
-/// unused binding and the private global gone, the helper spliced, the
-/// zero default a literal, the array size in place.
+/// `RICH` as the emitter would print it: renamed, respelled, pruned and spliced.
 const RICH_MINIFIED: &str = "
     diagnostic(off, derivative_uniformity);
     struct a { A: vec3<f32>, @align(16) B: f32 }
@@ -138,8 +129,6 @@ const PHONY: &str = "@group(0) @binding(0) var<uniform> u: vec4f;
 const NO_PHONY: &str = "@group(0) @binding(1) var<storage, read_write> o: vec4f;
     @compute @workgroup_size(1) fn main() { o = vec4f(1.0); }";
 
-/// A binding accessed only from a phony assignment (or any dead code) is
-/// accessed: losing the access is a change like any other.
 #[test]
 fn a_lost_static_access_is_a_change() {
     assert_differs(
@@ -150,7 +139,6 @@ fn a_lost_static_access_is_a_change() {
     );
 }
 
-/// An entry point named `uses` reads like any other.
 #[test]
 fn an_entry_point_named_uses_is_read_like_any_other() {
     let base = "@group(0) @binding(0) var<uniform> u: vec4f;
@@ -175,9 +163,6 @@ fn an_entry_point_named_uses_is_read_like_any_other() {
     );
 }
 
-/// A library function's call graph is part of every entry point a host
-/// composes it into, so its accesses are read too - through its callees,
-/// and by structure.
 #[test]
 fn a_library_function_keeps_its_call_graph_accesses() {
     let library = "@group(0) @binding(0) var t: texture_2d<f32>;
@@ -199,9 +184,6 @@ fn a_library_function_keeps_its_call_graph_accesses() {
     assert_same(library, &renamed, &structural());
 }
 
-/// The pins the driver plants are the accesses the check reads: planted,
-/// they add no line; cleared of every other name, the module still lists
-/// each.
 #[test]
 fn pins_are_the_accesses_and_add_none() {
     let mut module = parsed(
@@ -236,7 +218,6 @@ fn pins_are_the_accesses_and_add_none() {
     }
     crate::pins::retain(globals, &mut module.entry_points[0].function);
     assert!(module.entry_points[0].function.named_expressions.len() == 2);
-    // Planting again adds nothing.
     let count = module.entry_points[0].function.expressions.len();
     crate::pins::plant(&mut module);
     assert_eq!(module.entry_points[0].function.expressions.len(), count);
@@ -265,8 +246,6 @@ fn a_binding_the_input_never_used_is_not_interface() {
     );
 }
 
-/// naga's analysis attributes no access to a global passed by pointer;
-/// WGSL's static access does, and the spliced form agrees.
 #[test]
 fn a_global_passed_by_pointer_is_a_static_access() {
     let through_pointer = "struct S { a: i32 }
@@ -321,7 +300,6 @@ fn an_override_is_its_id_or_name_and_its_default() {
     let base = "override a: f32 = 1.0; @id(7) override b: u32 = 6u; override c: f32;
         @group(0) @binding(0) var<storage, read_write> o: f32;
         @compute @workgroup_size(1) fn main() { o = a + f32(b) + c; }";
-    // An `@id` override's name is not the host's key; an id-less one's is.
     let renamed_id = base
         .replace("override b", "override z")
         .replace("f32(b)", "f32(z)");
@@ -361,8 +339,6 @@ fn an_override_is_its_id_or_name_and_its_default() {
     assert_same(&zero_spelled, &zero_literal, &structural());
 }
 
-/// naga's own override for an override-expression array size has no key
-/// a host could set: neither its presence nor its spelling counts.
 #[test]
 fn an_anonymous_override_is_not_a_key() {
     let sized = "override n: u32; var<workgroup> w: array<f32, n * 2u>;
@@ -472,21 +448,16 @@ fn names_count_only_when_asked() {
 }
 
 #[test]
-fn float_values_are_read_only_under_full_precision() {
+fn a_rounded_override_default_differs_under_any_precision() {
     let base = "override a: f32 = 0.123456; @compute @workgroup_size(1) fn main() { _ = a; }";
     let rounded = base.replace("0.123456", "0.12");
-    assert_differs(base, &rounded, &structural(), &["- override a:f32=lit0:"]);
-    let lossy = Options {
-        float_values: false,
-        ..structural()
-    };
-    assert_same(base, &rounded, &lossy);
-    let config = Config {
+    let lossy = Config {
         float_precision: crate::config::FloatPrecision::all(PrecisionMode::DecimalPlaces(2)),
         ..Config::default()
     };
-    assert!(!Options::from_config(&config).float_values);
-    assert!(Options::from_config(&Config::default()).float_values);
+    for options in [structural(), Options::from_config(&lossy)] {
+        assert_differs(base, &rounded, &options, &["- override a:f32=lit0:"]);
+    }
 }
 
 #[test]
@@ -524,11 +495,6 @@ fn a_library_exports_every_declaration_by_structure() {
     );
 }
 
-/// Under names, a library reads exactly the names `preserve_interface`
-/// keeps: the bound global, its struct and members.  Its functions and a
-/// struct no binding reaches are renamed like any (the name map covers
-/// them); read as interface, every library minified under the option
-/// shipped its input compacted.
 #[test]
 fn a_library_under_names_reads_only_the_names_the_option_keeps() {
     let base = "struct S { a: f32, b: f32 } struct P { x: f32 }
@@ -588,7 +554,6 @@ fn a_preserve_listed_function_keeps_its_signature() {
         @compute @workgroup_size(1) fn main() { _ = helper(1.0, 2.0); }";
     let arity = "fn helper(x: f32) -> f32 { return x; }
         @compute @workgroup_size(1) fn main() { _ = helper(1.0); }";
-    // Unlisted, a helper's signature is the minifier's to change.
     assert_same(base, arity, &structural());
     let listed = Options {
         symbols: vec!["helper".to_string()],
@@ -628,8 +593,6 @@ fn check_text_names_the_text_as_the_subject() {
     assert!(err.kind() == "validation", "{msg}");
 }
 
-/// The shipped text of a run meets the postcondition without a fallback:
-/// the ladder would otherwise degrade to naga's text or the compacted input.
 #[test]
 fn a_run_ships_the_generator_text_for_the_rich_shader() {
     for config in [
@@ -665,4 +628,40 @@ fn a_run_ships_the_generator_text_for_the_rich_shader() {
             output.source
         );
     }
+}
+
+#[test]
+fn a_vector_in_an_override_default_is_its_lanes() {
+    let decl = |init: &str| {
+        format!(
+            "override k: f32;\noverride o: f32 = {init};\n\
+             @compute @workgroup_size(1) fn main() {{ _ = o; }}"
+        )
+    };
+    for (before, after) in [
+        (
+            "dot(vec2f(0.0, 0.0), vec2f(k, 1.0))",
+            "dot(vec2f(), vec2f(k, 1.0))",
+        ),
+        (
+            "dot(vec2f(k, k), vec2f(k, 1.0))",
+            "dot(vec2f(k), vec2f(k, 1.0))",
+        ),
+        (
+            "dot(vec2f(1.0, 1.0), vec2f(k, 1.0))",
+            "dot(vec2f(1.0), vec2f(k, 1.0))",
+        ),
+        (
+            "dot(vec4f(vec2f(k, 1.0), 2.0, 3.0), vec4f(k, 1.0, 1.0, 1.0))",
+            "dot(vec4f(k, 1.0, 2.0, 3.0), vec4f(k, 1.0, 1.0, 1.0))",
+        ),
+    ] {
+        assert_same(&decl(before), &decl(after), &structural());
+    }
+    assert_differs(
+        &decl("dot(vec2f(k, k), vec2f(k, 1.0))"),
+        &decl("dot(vec2f(k, 1.0), vec2f(k, 1.0))"),
+        &structural(),
+        &["override o"],
+    );
 }

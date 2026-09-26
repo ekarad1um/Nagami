@@ -1,15 +1,11 @@
-//! Lexical WGSL text helpers: comment stripping, directive splitting,
-//! whole-token scans, and the parser-free compaction the bailout paths ship.
-//! Byte-level and grammar-agnostic; nothing here touches naga.
+//! Lexical WGSL scans (comments, directives, whole tokens, tint's depth limits) and the
+//! parser-free compaction the bailout paths ship; nothing here touches naga.
 
 use std::borrow::Cow;
 use std::ops::Range;
 
-/// Rewrite lone `\r` to `\n`; leave `\r\n` intact (`str::lines`
-/// handles it).  Borrows the input when no lone `\r` exists.
-//
-// UTF-8 safety: `0x0D` never occurs inside a multi-byte sequence, so
-// byte-level `\r` matches are char boundaries and the slicing is valid.
+/// Lone `\r` to `\n`, `\r\n` kept.  Byte-level: `0x0D` never occurs inside a multi-byte UTF-8
+/// sequence, so every match is a char boundary.
 pub(crate) fn normalize_line_endings(source: &str) -> Cow<'_, str> {
     let bytes = source.as_bytes();
     let lone_cr_at = |i: usize| bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n');
@@ -37,8 +33,82 @@ fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// `true` when a WGSL line break starts at byte `i`: LF / VT / FF / CR plus
-/// NEL (U+0085), LS (U+2028), and PS (U+2029) in their UTF-8 forms.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Token<'a> {
+    /// `_`, ASCII alphanumerics and any non-blankspace non-ASCII char: WGSL identifiers are XID,
+    /// and outside comments no other token holds a non-ASCII char.
+    Word(&'a str),
+    /// Any other char, which is ASCII, one per token; blankspace only separates.
+    Punct(u8),
+}
+
+/// The one lexer of the scans over comment-stripped text, so they agree on where a word ends.
+struct Tokens<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> Tokens<'a> {
+    fn new(cleaned: &'a str) -> Self {
+        Self {
+            text: cleaned,
+            pos: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for Tokens<'a> {
+    type Item = Token<'a>;
+
+    /// Decodes only non-ASCII chars; inlined, as the self-check scans every text.
+    #[inline(always)]
+    fn next(&mut self) -> Option<Token<'a>> {
+        let bytes = self.text.as_bytes();
+        let mut pos = self.pos;
+        let token = loop {
+            let Some(&b) = bytes.get(pos) else {
+                self.pos = pos;
+                return None;
+            };
+            let start = pos;
+            if is_ident_char(b) {
+                pos += 1;
+            } else if b.is_ascii() {
+                pos += 1;
+                if matches!(b, b' ' | b'\t'..=b'\r') {
+                    continue;
+                }
+                break Token::Punct(b);
+            } else {
+                let c = self.text[pos..].chars().next()?;
+                pos += c.len_utf8();
+                if is_wgsl_blankspace(c) {
+                    continue;
+                }
+            }
+            while let Some(&b) = bytes.get(pos) {
+                if is_ident_char(b) {
+                    pos += 1;
+                } else if b.is_ascii() {
+                    break;
+                } else {
+                    let Some(c) = self.text[pos..].chars().next() else {
+                        break;
+                    };
+                    if is_wgsl_blankspace(c) {
+                        break;
+                    }
+                    pos += c.len_utf8();
+                }
+            }
+            break Token::Word(&self.text[start..pos]);
+        };
+        self.pos = pos;
+        Some(token)
+    }
+}
+
+/// WGSL line breaks: LF, VT, FF, CR, and NEL (U+0085), LS (U+2028), PS (U+2029) in UTF-8.
 fn wgsl_line_break_at(bytes: &[u8], i: usize) -> bool {
     match bytes[i] {
         0x0A..=0x0D => true,
@@ -50,8 +120,7 @@ fn wgsl_line_break_at(bytes: &[u8], i: usize) -> bool {
     }
 }
 
-/// Blanks comments to spaces, preserving byte offsets and line breaks so
-/// positional diagnostics stay accurate; borrows comment-free input.
+/// Comments blanked to spaces, byte offsets and `\n`s kept for positional diagnostics.
 pub(crate) fn strip_wgsl_comments(source: &str) -> Cow<'_, str> {
     if !source.contains("//") && !source.contains("/*") {
         return Cow::Borrowed(source);
@@ -70,17 +139,14 @@ pub(crate) fn strip_wgsl_comments(source: &str) -> Cow<'_, str> {
             break;
         }
         if bytes.get(i + 1) == Some(&b'/') {
-            // WGSL ends a line comment at any line-break code point, not just
-            // `\n`; ending it at `\n` alone would blank a live statement after
-            // a lone `\r`, and the bailout paths ship this text.
+            // Any WGSL line break ends it: stopping at `\n` alone would blank live code after a
+            // lone `\r`.
             while i < bytes.len() && !wgsl_line_break_at(bytes, i) {
                 out.push(b' ');
                 i += 1;
             }
         } else if bytes.get(i + 1) == Some(&b'*') {
-            // WGSL block comments nest; a non-nesting scrub would close at the
-            // inner `*/` and expose outer-comment `f16`/`enable` text to token
-            // scans.
+            // Block comments nest: closing at the inner `*/` would expose commented text.
             out.extend_from_slice(b"  ");
             i += 2;
             let mut depth: u32 = 1;
@@ -99,8 +165,7 @@ pub(crate) fn strip_wgsl_comments(source: &str) -> Cow<'_, str> {
                 }
             }
             if depth > 0 {
-                // Unterminated block comment; consume the remainder so
-                // the scrubbed output still matches the input byte count.
+                // Unterminated: blank the rest, keeping the byte count.
                 while i < bytes.len() {
                     out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
                     i += 1;
@@ -111,13 +176,11 @@ pub(crate) fn strip_wgsl_comments(source: &str) -> Cow<'_, str> {
             i += 1;
         }
     }
-    // Every replacement emits ASCII space or newline, so the resulting
-    // bytes stay valid UTF-8.
+    // Comment bytes turn ASCII and the rest is copied in runs cut at ASCII `/`s: valid UTF-8.
     Cow::Owned(String::from_utf8(out).expect("comment stripping preserves UTF-8"))
 }
 
-/// Every one of these requires `enable f16;` yet only `f16` itself contains
-/// the substring `f16`.
+/// Each needs `enable f16;`, though only `f16` contains the substring.
 fn is_f16_type_token(tok: &[u8]) -> bool {
     matches!(
         tok,
@@ -137,78 +200,53 @@ fn is_f16_type_token(tok: &[u8]) -> bool {
     )
 }
 
-/// [`cleaned_references_f16_token`] with the comment stripping production
-/// does once up front, kept here so that handling stays under test.
 #[cfg(test)]
 pub(crate) fn references_f16_token(source: &str) -> bool {
     cleaned_references_f16_token(&strip_wgsl_comments(source))
 }
 
-/// `true` when comment-stripped `cleaned` needs `enable f16;`: the `f16`
-/// keyword, a half-precision alias (`vec2h`..`mat4x4h`) or an `h`-suffixed
-/// literal (`1.0h`, `0x1p2h`), matched token-wise so `myf16var` and `mesh`
-/// never trigger.  A spurious positive is harmless - naga tolerates a
-/// redundant `enable f16;` and the emitter drops it when the final module uses
-/// no f16 - so detection errs broad.
+/// Whether comment-stripped `cleaned` needs `enable f16;`: `f16`, a half-precision alias
+/// (`vec2h` .. `mat4x4h`) or an `h`-suffixed literal (`1.0h`, `0x1p2h`), matched on whole words
+/// (`myf16var` and `mesh` never trigger).  A false positive is harmless before naga's parse (the
+/// emitter drops an unused `enable f16;`) but a hard error at a preamble's guard.
 pub(crate) fn cleaned_references_f16_token(cleaned: &str) -> bool {
-    let bytes = cleaned.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        let b = bytes[i];
-        if is_ident_char(b) && !b.is_ascii_digit() {
-            let start = i;
-            while i < len && is_ident_char(bytes[i]) {
-                i += 1;
-            }
-            if is_f16_type_token(&bytes[start..i]) {
-                return true;
-            }
-        } else if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit())
-        {
-            // Whole numeric literal (mantissa, hex digits, signed exponent,
-            // type suffix): letters inside belong to the literal, so only the
-            // final byte can be the `h` suffix.
-            let start = i;
-            i += 1;
-            while i < len {
-                let c = bytes[i];
-                // A `+`/`-` continues the literal only as an exponent sign
-                // (right after `e`/`E`/`p`/`P`); otherwise it ends the token.
-                let part_of_literal = c.is_ascii_alphanumeric()
-                    || c == b'.'
-                    || ((c == b'+' || c == b'-') && matches!(bytes[i - 1] | 0x20, b'e' | b'p'));
-                if !part_of_literal {
-                    break;
+    // A numeric literal splits at `.` and an exponent sign, so its last word
+    // carries the suffix: a digit-led word, or one right after the `.` of a
+    // digit-led word (`1.h`, `1.e4h`).  No identifier starts with a digit.
+    let mut number_before = false;
+    let mut dot_after_number = false;
+    for token in Tokens::new(cleaned) {
+        match token {
+            Token::Word(word) => {
+                let bytes = word.as_bytes();
+                if is_f16_type_token(bytes)
+                    || (word.ends_with('h') && (bytes[0].is_ascii_digit() || dot_after_number))
+                {
+                    return true;
                 }
-                i += 1;
+                number_before = bytes[0].is_ascii_digit();
+                dot_after_number = false;
             }
-            if bytes[i - 1] == b'h' && i - start >= 2 {
-                return true;
+            Token::Punct(c) => {
+                dot_after_number = c == b'.' && number_before;
+                number_before = false;
             }
-        } else {
-            i += 1;
         }
     }
     false
 }
 
-/// [`cleaned_has_enable_directive`] for `f16`, comments included.
 #[cfg(test)]
 pub(crate) fn has_enable_f16_directive(source: &str) -> bool {
     has_enable_directive(source, "f16")
 }
 
-/// [`cleaned_has_enable_directive`] with comment stripping.
 #[cfg(test)]
 fn has_enable_directive(source: &str, ext: &str) -> bool {
     cleaned_has_enable_directive(&strip_wgsl_comments(source), ext)
 }
 
-/// WGSL blankspace: the ASCII set plus NEL / LS / PS / LRM / RLM.  Rust's
-/// `is_ascii_whitespace` omits VT, which WGSL accepts wherever a space goes,
-/// so a keyword boundary tested with it rejects `enable<VT>f16;` that tint
-/// takes.
+/// WGSL blankspace, VT included, which `is_ascii_whitespace` omits (`enable<VT>f16;` is valid).
 pub(crate) fn is_wgsl_blankspace(c: char) -> bool {
     matches!(c, '\u{20}' | '\u{09}'..='\u{0D}')
         || matches!(
@@ -217,45 +255,50 @@ pub(crate) fn is_wgsl_blankspace(c: char) -> bool {
         )
 }
 
-/// `true` when comment-stripped `cleaned` declares `enable <ext>;`, also as
-/// one entry of a comma-separated list and however the directives are split
-/// across lines.  A false negative becomes a hard error on valid input at the
-/// preamble guard, so every directive is scanned, not just the first on a
-/// line.
+/// Whether comment-stripped `cleaned` enables `ext`, alone or in a list, in any directive however
+/// laid out: a false negative is a hard error on valid input at a preamble's guard.
 pub(crate) fn cleaned_has_enable_directive(cleaned: &str, ext: &str) -> bool {
-    // One `;`-terminated segment per directive, however many share a line.
     for segment in cleaned.split(';') {
-        let Some(list) = segment.trim_start().strip_prefix("enable") else {
+        let Some(list) = segment
+            .trim_start_matches(is_wgsl_blankspace)
+            .strip_prefix("enable")
+        else {
             continue;
         };
-        // Whitespace after `enable` separates the keyword from identifiers
-        // like `enablef16`; line breaks count (`enable\nf16;` is valid WGSL),
-        // or the f16 preamble guard rejects a preamble that does enable f16.
+        // Blankspace, line breaks included, ends the keyword (`enablef16` is an identifier).
         if !list.starts_with(is_wgsl_blankspace) {
             continue;
         }
-        if list.split(',').any(|e| e.trim() == ext) {
+        if list
+            .split(',')
+            .any(|e| e.trim_matches(is_wgsl_blankspace) == ext)
+        {
             return true;
         }
     }
     false
 }
 
-/// Byte spans to blank so `ext` disappears from every `requires` directive in
-/// comment-stripped `cleaned`: the whole directive when `ext` is all it lists,
-/// otherwise each `ext` entry through to the next entry (a last one from the
-/// previous entry to the `;`).  Only the leading directive block is scanned -
-/// a `requires` after a declaration is already invalid and stays naga's to
-/// report.
-pub(crate) fn requires_entry_spans(cleaned: &str, ext: &str) -> Vec<Range<usize>> {
+/// Byte spans to blank so every entry `blank` names leaves each `requires` of comment-stripped
+/// `cleaned`'s leading directive block (one after a declaration is naga's to reject): the whole
+/// directive when it lists nothing else, else each such entry up to the next entry (a last one
+/// from the previous entry to the `;`).
+pub(crate) fn requires_entry_spans(
+    cleaned: &str,
+    blank: &dyn Fn(&str) -> bool,
+) -> Vec<Range<usize>> {
+    if !cleaned.contains("requires") {
+        return Vec::new();
+    }
     let directives = split_directives(cleaned).0;
     let mut spans = Vec::new();
     let mut start = 0;
     for (semi, _) in directives.match_indices(';') {
         let segment = &directives[start..semi];
-        let keyword = start + (segment.len() - segment.trim_start().len());
+        let trimmed = segment.trim_start_matches(is_wgsl_blankspace);
+        let keyword = start + (segment.len() - trimmed.len());
         start = semi + 1;
-        let Some(list) = segment.trim_start().strip_prefix("requires") else {
+        let Some(list) = trimmed.strip_prefix("requires") else {
             continue;
         };
         if !list.starts_with(is_wgsl_blankspace) {
@@ -265,21 +308,21 @@ pub(crate) fn requires_entry_spans(cleaned: &str, ext: &str) -> Vec<Range<usize>
         let mut entries: Vec<(usize, usize)> = Vec::new();
         let mut pos = semi - list.len();
         for raw in list.split(',') {
-            let s = pos + (raw.len() - raw.trim_start().len());
-            let e = s + raw.trim().len();
+            let s = pos + (raw.len() - raw.trim_start_matches(is_wgsl_blankspace).len());
+            let e = s + raw.trim_matches(is_wgsl_blankspace).len();
             if s < e {
                 entries.push((s, e));
             }
             pos += raw.len() + 1;
         }
-        let is_ext = |&(s, e): &(usize, usize)| &directives[s..e] == ext;
-        if !entries.is_empty() && entries.iter().all(is_ext) {
+        let blanked = |&(s, e): &(usize, usize)| blank(&directives[s..e]);
+        if !entries.is_empty() && entries.iter().all(blanked) {
             spans.push(keyword..semi + 1);
             continue;
         }
-        // Some entry is not `ext` (else the whole directive was blanked), so
-        // a last `ext` entry always has a predecessor.
-        for (k, entry) in entries.iter().enumerate().filter(|(_, e)| is_ext(e)) {
+        // Some entry stays (else the whole directive was blanked), so a
+        // last blanked entry always has a predecessor.
+        for (k, entry) in entries.iter().enumerate().filter(|(_, e)| blanked(e)) {
             spans.push(match entries.get(k + 1) {
                 Some(&(next, _)) => entry.0..next,
                 None => entries[k - 1].1..semi,
@@ -289,23 +332,11 @@ pub(crate) fn requires_entry_spans(cleaned: &str, ext: &str) -> Vec<Range<usize>
     spans
 }
 
-/// Lexically compact WGSL text that never goes through the generator (the
-/// bailout paths and the naga-emitter fallback): strip comments, then
-/// collapse every whitespace run, keeping a single space only where joining
-/// would merge tokens.  Grammar-agnostic and token-safe without a parser:
-/// * a space survives between two identifier-ish chars (XID approximated by
-///   ASCII alphanumeric, `_` and EVERY non-ASCII char - exotic XID members
-///   like U+2118 fail `is_alphanumeric`, and the over-approximation only
-///   keeps a redundant space), covering `enable f16`, `else if`, `let x`;
-/// * a space survives where maximal munch would fuse two tokens of valid
-///   WGSL into one: `- -x` and `+ +` (`--`/`++` are reserved), `& &x` /
-///   `| |` (`&&`/`||`), and `x / *p` (a `/*` comment); `> >` joins
-///   deliberately, WGSL's template-list disambiguation reads nested `>>`;
-/// * everything else joins.
-///
-/// Idempotent: re-running splits at exactly the kept spaces and re-keeps
-/// them.  Whole non-whitespace chunks are copied verbatim, so multi-byte
-/// characters pass through untouched.
+/// Comments stripped and whitespace runs collapsed, for text that bypasses the generator (the
+/// bailouts, naga's fallback).  A space stays only between two identifier chars (every non-ASCII
+/// char counts: some XID members, U+2118, fail `is_alphanumeric`, and a spare space is harmless)
+/// or where maximal munch would fuse two tokens: `- -x`, `+ +`, `& &x`, `| |`, `x / *p`; `> >`
+/// joins, as template-list disambiguation reads nested `>>`.  Idempotent.
 pub(crate) fn compact_wgsl_text(source: &str) -> String {
     let stripped = strip_wgsl_comments(source);
     let ident_ish = |c: char| c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii();
@@ -326,33 +357,18 @@ pub(crate) fn compact_wgsl_text(source: &str) -> String {
     out
 }
 
-/// Whole-token match on comment-stripped text, so `my_binding_array` never
-/// triggers for `binding_array`.
+/// Whether `token` is a whole word of comment-stripped `cleaned` (`my_binding_array` is not
+/// `binding_array`).
 pub(crate) fn cleaned_references_whole_token(cleaned: &str, token: &str) -> bool {
-    let bytes = cleaned.as_bytes();
-    let mut i = 0;
-    while let Some(off) = cleaned[i..].find(token) {
-        let start = i + off;
-        let end = start + token.len();
-        let before_ok = start == 0 || !is_ident_char(bytes[start - 1]);
-        let after_ok = end >= bytes.len() || !is_ident_char(bytes[end]);
-        if before_ok && after_ok {
-            return true;
-        }
-        i = start + 1;
-    }
-    false
+    cleaned.contains(token) && Tokens::new(cleaned).any(|t| t == Token::Word(token))
 }
 
-/// Index just past the `//` or nesting `/* */` comment starting at `i`
-/// (`len` when unterminated), else `None`.  Shared by the leading-trivia
-/// skip and the `;`-terminator scan so a `;` inside a comment never
-/// terminates a directive.
+/// Index just past the `//` or nesting `/* */` comment at `i` (`len` when unterminated), else
+/// `None`.
 fn skip_comment(bytes: &[u8], i: usize, len: usize) -> Option<usize> {
     if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-        // Any WGSL line break ends the comment, not just `\n`: otherwise a
-        // directive after a `\r`/VT-terminated comment is swallowed and ships
-        // past a preamble's declarations (invalid output, exit 0).
+        // Any WGSL line break ends it, or a directive after a `\r`-ended comment would be
+        // swallowed and ship past a preamble's declarations.
         let mut j = i + 2;
         while j < len && !wgsl_line_break_at(bytes, j) {
             j += 1;
@@ -378,24 +394,17 @@ fn skip_comment(bytes: &[u8], i: usize, len: usize) -> Option<usize> {
     None
 }
 
-/// Split `source` into its leading directive block and the remaining body.
-/// WGSL requires every `enable` / `requires` / `diagnostic` directive
-/// before any declaration, so a caller prepending a preamble splices the
-/// source's directives ahead of the preamble's declarations.
+/// `source`'s leading `enable` / `requires` / `diagnostic` block, and the body after it.
 pub(crate) fn split_directives(source: &str) -> (&str, &str) {
     let bytes = source.as_bytes();
     let len = bytes.len();
-    // `boundary` advances only past a fully `;`-terminated directive (plus
-    // trailing blank lines).  Scanning by `;` rather than by line keeps this
-    // correct on compact generator output, where the whole module is one
-    // physical line (`enable f16;@fragment ...`) that a line scan would
-    // classify as one directive, dropping the body.
+    // `boundary` moves only past a `;`-terminated directive: by `;`, not by line, as compact
+    // output is one line (`enable f16;@fragment ...`).
     let mut boundary = 0usize;
     let mut pos = 0usize;
     loop {
-        // Trivia is skipped without committing the boundary, so trivia before
-        // a non-directive is not hoisted.  Blankspace is stepped by char, so
-        // `scan` stays on a char boundary through WGSL's non-ASCII members.
+        // Trivia is skipped without committing `boundary` (trivia before a declaration stays in
+        // the body), by char through WGSL's non-ASCII blankspace.
         let mut scan = pos;
         loop {
             while let Some(c) = source[scan..].chars().next()
@@ -414,15 +423,18 @@ pub(crate) fn split_directives(source: &str) -> (&str, &str) {
             boundary = len;
             break;
         }
-        // A keyword must end on a word boundary so `requires_foo` / `enablef16`
-        // are not hoisted; `diagnostic(` is the canonical form.
+        // The keyword ends at blankspace or a comment (`enable/**/f16;`), `diagnostic` also at
+        // `(`; `enablef16` is an identifier.
         let rest = &source[scan..];
+        let ends = |a: &str| {
+            a.starts_with(is_wgsl_blankspace) || a.starts_with("//") || a.starts_with("/*")
+        };
         let is_directive = if let Some(a) = rest.strip_prefix("enable") {
-            a.starts_with(is_wgsl_blankspace)
+            ends(a)
         } else if let Some(a) = rest.strip_prefix("requires") {
-            a.starts_with(is_wgsl_blankspace)
+            ends(a)
         } else if let Some(a) = rest.strip_prefix("diagnostic") {
-            a.starts_with(|c| c == '(' || is_wgsl_blankspace(c))
+            a.starts_with('(') || ends(a)
         } else {
             false
         };
@@ -443,8 +455,7 @@ pub(crate) fn split_directives(source: &str) -> (&str, &str) {
             boundary = len;
             break;
         }
-        // One trailing line break plus following blank lines belong to the
-        // directive block.
+        // One trailing line break and the blank lines after it join the block.
         let mut k = j + 1;
         while k < len && (bytes[k] == b' ' || bytes[k] == b'\t') {
             k += 1;
@@ -477,8 +488,272 @@ pub(crate) fn split_directives(source: &str) -> (&str, &str) {
     (&source[..boundary], &source[boundary..])
 }
 
-/// Concatenate `fragments`, each non-empty one `\n`-terminated: directive
-/// blocks and preamble bodies may or may not carry a trailing newline.
+/// tint's statement nesting limit, which also bounds `else if` chains (`resolver.cc`
+/// `kMaxStatementDepth`); naga has none.
+pub(crate) const TINT_MAX_STATEMENT_DEPTH: usize = 127;
+
+/// The deepest statement scope of `source`'s function bodies as tint's resolver counts it: a body
+/// block is 1, a statement or block one more than its holder.  An `else` resolves inside its
+/// `if`'s scope (an `else if` link costs one level, `else{if..}` two); a `continuing` block sits
+/// at its loop body's statement level, a `case` one inside its `switch`, and `break if` is one
+/// statement opening no body.  Lexical: in a function body every brace is a block (WGSL
+/// expressions and statement headers hold none).
+pub(crate) fn statement_depth(source: &str) -> usize {
+    enum Frame {
+        /// A block whose statements sit at `inner`; `if_depth` for the body
+        /// of an `if` at that depth, which an `else` may follow.
+        Block {
+            inner: usize,
+            if_depth: Option<usize>,
+        },
+        Switch {
+            case_depth: usize,
+        },
+        /// A module-scope brace (a `struct`), not counted.
+        Skip,
+    }
+    /// What the next `{` opens: a block at this depth, or the body of an `if` / `switch` at it.
+    enum Pending {
+        Block(usize),
+        IfBody(usize),
+        Switch(usize),
+    }
+    let cleaned = strip_wgsl_comments(source);
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut pending: Option<Pending> = None;
+    // Depths of the `if` whose body just closed and of the `else` read after it.
+    let mut after_if: Option<usize> = None;
+    let mut after_else: Option<usize> = None;
+    let mut after_break = false;
+    let mut max = 0;
+    for token in Tokens::new(&cleaned) {
+        let (word, punct) = match token {
+            Token::Word(word) => (Some(word), None),
+            Token::Punct(c) => (None, Some(c)),
+        };
+        let breaking = std::mem::replace(&mut after_break, word == Some("break"));
+        if let Some(depth) = after_if.take()
+            && word == Some("else")
+        {
+            after_else = Some(depth + 1);
+            continue;
+        }
+        let chained = after_else.take();
+        match (word, punct, stack.last()) {
+            (Some("fn"), _, None) => pending = Some(Pending::Block(1)),
+            (_, Some(b'{'), top) => {
+                let frame = match (pending.take(), chained, top) {
+                    (Some(Pending::IfBody(d)), _, _) => Frame::Block {
+                        inner: d + 2,
+                        if_depth: Some(d),
+                    },
+                    (Some(Pending::Block(d)), _, _) | (None, Some(d), _) => Frame::Block {
+                        inner: d + 1,
+                        if_depth: None,
+                    },
+                    (Some(Pending::Switch(d)), _, _) => Frame::Switch { case_depth: d + 1 },
+                    (None, None, Some(Frame::Block { inner, .. })) => Frame::Block {
+                        inner: inner + 1,
+                        if_depth: None,
+                    },
+                    (None, None, _) => Frame::Skip,
+                };
+                if let Frame::Block { inner, .. } = frame {
+                    max = max.max(inner - 1);
+                }
+                stack.push(frame);
+            }
+            (_, Some(b'}'), _) => {
+                if let Some(Frame::Block {
+                    if_depth: Some(d), ..
+                }) = stack.pop()
+                {
+                    after_if = Some(d);
+                }
+            }
+            (_, _, Some(Frame::Block { inner, .. })) if pending.is_none() => {
+                let s = *inner;
+                max = max.max(s);
+                match word {
+                    Some("if") if !breaking => {
+                        let d = chained.unwrap_or(s);
+                        max = max.max(d);
+                        pending = Some(Pending::IfBody(d));
+                    }
+                    Some("loop" | "for" | "while") => pending = Some(Pending::Block(s + 1)),
+                    Some("continuing") => pending = Some(Pending::Block(s)),
+                    Some("switch") => pending = Some(Pending::Switch(s)),
+                    _ => {}
+                }
+            }
+            (Some("case" | "default"), _, Some(&Frame::Switch { case_depth }))
+                if pending.is_none() =>
+            {
+                max = max.max(case_depth);
+                pending = Some(Pending::Block(case_depth + 1));
+            }
+            _ => {}
+        }
+    }
+    max
+}
+
+/// tint's parser recursion limit (`parser.cc` `kMaxParseDepth`); naga has none.
+pub(crate) const TINT_MAX_PARSE_DEPTH: usize = 128;
+
+/// Whether a `<` after `word` opens a template list: the predeclared generic types, `bitcast`
+/// and `var`.  Exact names, as a user's may share a prefix (`texture_scale`).
+fn takes_template(word: &str) -> bool {
+    let b = word.as_bytes();
+    matches!(
+        word,
+        "array"
+            | "atomic"
+            | "binding_array"
+            | "bitcast"
+            | "ptr"
+            | "var"
+            | "vec2"
+            | "vec3"
+            | "vec4"
+            | "texture_1d"
+            | "texture_2d"
+            | "texture_2d_array"
+            | "texture_3d"
+            | "texture_cube"
+            | "texture_cube_array"
+            | "texture_multisampled_2d"
+            | "texture_storage_1d"
+            | "texture_storage_2d"
+            | "texture_storage_2d_array"
+            | "texture_storage_3d"
+    ) || (b.len() == 6
+        && word.starts_with("mat")
+        && b[4] == b'x'
+        && matches!(b[3], b'2'..=b'4')
+        && matches!(b[5], b'2'..=b'4'))
+}
+
+/// The deepest parser recursion tint reaches on `source`, in frames: one for the statement or
+/// declaration being read (tint's `sync`), one per open `{` `(` `[` or template list, one per
+/// prefix operator until its operand ends, none for a binary operator (tint loops).  Braces and
+/// expressions share this budget, which [`statement_depth`] and the generator's expression cap
+/// each bound alone.  `-` `!` `~` `*` `&` is prefix unless an operand ends right before it, an `&`
+/// after a binary one completes `&&`, and `{` ends every operand (`if !c {`).  Over by one where
+/// the deepest expression sits in a block statement's header, which tint reads outside the
+/// statement's frame; never under.  A template list still open at `)` `]` `}` `;` was a
+/// comparison after a name read as a type (`t.texture_size < n`): one frame for that statement.
+pub(crate) fn parse_depth(source: &str) -> usize {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Frame {
+        Bracket,
+        Template,
+        /// A prefix operator whose operand is still being read.
+        Unary,
+    }
+    /// Any token but a bracket, a `.`, a name or a template list's `<` ends
+    /// the operand of the prefix operators open on top.
+    fn end_unary(stack: &mut Vec<Frame>) {
+        while stack.last() == Some(&Frame::Unary) {
+            stack.pop();
+        }
+    }
+    /// A closing bracket or a `;` closes what a misread `<` left open too.
+    fn end_templates(stack: &mut Vec<Frame>) {
+        end_unary(stack);
+        while stack.last() == Some(&Frame::Template) {
+            stack.pop();
+        }
+    }
+    let cleaned = strip_wgsl_comments(source);
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut max = 0;
+    let mut after_operand = false;
+    let mut after_binary_amp = false;
+    let mut prev_word: Option<&str> = None;
+    for token in Tokens::new(&cleaned) {
+        let c = match token {
+            Token::Word(word) => {
+                after_operand = !matches!(word, "return" | "if" | "while" | "switch" | "case");
+                after_binary_amp = false;
+                prev_word = Some(word);
+                continue;
+            }
+            Token::Punct(c) => c,
+        };
+        let word = prev_word.take();
+        let operand_before = std::mem::replace(&mut after_operand, false);
+        let amp_pair = std::mem::replace(&mut after_binary_amp, false) && c == b'&';
+        let opened = match c {
+            b'-' | b'!' | b'~' | b'*' | b'&' if !operand_before && !amp_pair => Frame::Unary,
+            b'(' | b'[' => Frame::Bracket,
+            // WGSL's template discovery never spans a `{`: a `<` after a type-named member
+            // (`u.vec2 < x {`) opened no list.
+            b'{' => {
+                end_templates(&mut stack);
+                Frame::Bracket
+            }
+            b'<' if word.is_some_and(takes_template) => Frame::Template,
+            b'>' if stack.last() == Some(&Frame::Template) => {
+                stack.pop();
+                after_operand = true;
+                continue;
+            }
+            b')' | b']' | b'}' => {
+                end_templates(&mut stack);
+                if stack.last() == Some(&Frame::Bracket) {
+                    stack.pop();
+                }
+                after_operand = c != b'}';
+                continue;
+            }
+            b'.' => continue,
+            b';' => {
+                end_templates(&mut stack);
+                continue;
+            }
+            _ => {
+                end_unary(&mut stack);
+                after_binary_amp = c == b'&' && !amp_pair;
+                continue;
+            }
+        };
+        stack.push(opened);
+        max = max.max(1 + stack.len());
+    }
+    max
+}
+
+/// The names of `source`'s module-scope `const`s, in order; lexical, as a module-scope brace opens
+/// only a function or struct body.
+pub(crate) fn module_const_names(source: &str) -> Vec<String> {
+    let cleaned = strip_wgsl_comments(source);
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut after_const = false;
+    for token in Tokens::new(&cleaned) {
+        match token {
+            Token::Word(word) => {
+                if std::mem::take(&mut after_const) {
+                    names.push(word.to_owned());
+                } else {
+                    after_const = depth == 0 && word == "const";
+                }
+            }
+            Token::Punct(c) => {
+                after_const = false;
+                match c {
+                    b'{' => depth += 1,
+                    b'}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+    }
+    names
+}
+
+/// `fragments` concatenated, each non-empty one `\n`-terminated.
 pub(crate) fn join_with_newline(fragments: &[&str]) -> String {
     let cap: usize = fragments.iter().map(|f| f.len()).sum::<usize>() + fragments.len();
     let mut out = String::with_capacity(cap);

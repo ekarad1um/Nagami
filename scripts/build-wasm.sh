@@ -5,7 +5,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PKG="$ROOT/pkg"
 
-RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$(rustc --print sysroot)=rustc -C link-arg=-zstack-size=16777216" CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$(rustc --print sysroot)=rustc -C link-arg=-zstack-size=16777216" CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
   wasm-pack build "$ROOT" --release --target web -- --no-default-features --features wasm
 
 node -e "

@@ -1,202 +1,103 @@
-//! Expression emitters.  `emit_expr_into` short-circuits a let-bound
-//! expression to its name; `emit_expr_uncached_into` renders every
-//! [`naga::Expression`] variant and hosts the size rewrites (splat elision,
-//! swizzle collapse, extracted-literal substitution, parenthesis
-//! minimisation) that beat naga's writer.  Every emitter appends to the one
-//! sink it is handed, the operands in turn, so a rendering costs no string
-//! per node; the `String`-returning forms exist for a text that is priced or
-//! kept apart from the output.
+//! Expression emitters. `emit_expr_uncached_into` renders every [`naga::Expression`] variant and
+//! hosts the size rewrites (splat elision, swizzle collapse, extracted-literal substitution,
+//! parenthesis minimisation). Each emitter appends to the sink it is handed, so a render allocates
+//! no string per node; the `String` forms serve text that is priced or kept apart from the output.
 
 use crate::error::Error;
-use crate::passes::expr_util::literal_bit_eq;
+use crate::passes::expr_util::{Zero, literal_bit_eq, zero_of};
 
 use super::core::{FunctionCtx, Generator};
+use super::literal_site::{
+    LiteralSite, Positions, compose_lane_keeps_suffix, hint_retypes, inline_literal,
+    literal_bare_form_changes_type, literal_bare_form_pins_scalar, literal_pair_types_left,
+    literal_vector_lane, unnamed_constant_literal,
+};
 use super::syntax::{
     expression_kind, literal_extract_key, literal_to_wgsl, literal_to_wgsl_bare, math_name,
     scalar_zero, type_inner_kind, type_inner_name, type_resolution_name,
 };
 
-/// `true` when the bare (suffix-less) spelling of `literal` would re-parse as
-/// a different concrete type.  Every top-level `Literal` in valid naga IR sits
-/// in a pinning position (Binary partner of known type, argument/return/store
-/// slot, constructor) where the abstract value coerces to the local type, and
-/// abstract literals default to i32/f32: `I32`/`U32`/`F32`/`Bool` coerce back
-/// to the original and drop the suffix byte, while `F16`/`F64`/`I64`/`U64` do
-/// not (bare `0.5` defaults f32 and refuses f16/f64 contexts, bare `42`
-/// defaults i32 and conflicts with an i64/u64 target).
-///
-/// A NON-pinning position breaks the `U32` case: a bare switch selector
-/// re-parses as i32 while its case labels carry `u`, so every new top-level
-/// literal position must force the typed form or hint the scalar through
-/// `Generator::emit_expr_with_scalar_hint_into`.  A literal PAIR pins nothing
-/// either - bare `-1*0` is AbstractInt, not the `f32` the operands were - so
-/// an operand that only becomes a literal mid-pipeline must keep whatever
-/// left it runtime; see [`i32_binary_widens`] for the arithmetic half.
-/// `true` when both operands are `i32` literals whose concrete (wrapping)
-/// result differs from the exact one an AbstractInt evaluation would give -
-/// exactly the cases the checked operation rejects.  `u32` literals keep
-/// their suffix already, and shifts type as their left operand.
-fn i32_binary_widens(op: naga::BinaryOperator, left: naga::Literal, right: naga::Literal) -> bool {
-    use naga::BinaryOperator as B;
-    let (naga::Literal::I32(l), naga::Literal::I32(r)) = (left, right) else {
-        return false;
-    };
-    match op {
-        B::Add => l.checked_add(r).is_none(),
-        B::Subtract => l.checked_sub(r).is_none(),
-        B::Multiply => l.checked_mul(r).is_none(),
-        B::Divide => l.checked_div(r).is_none(),
-        B::Modulo => l.checked_rem(r).is_none(),
-        _ => false,
+/// [`Positions`] over a render: the names bound so far and the emitter's abstract-text rule.
+pub(super) struct Rendered<'g, 'a, 'm, 'c> {
+    generator: &'g Generator<'a>,
+    ctx: &'c FunctionCtx<'a, 'm>,
+}
+
+impl Positions for Rendered<'_, '_, '_, '_> {
+    fn module(&self) -> &naga::Module {
+        self.generator.module
+    }
+    fn arena(&self) -> &naga::Arena<naga::Expression> {
+        self.ctx.exprs
+    }
+    fn precision(&self) -> &crate::config::FloatPrecision {
+        &self.generator.options.float_precision
+    }
+    fn inner(&self, h: naga::Handle<naga::Expression>) -> &naga::TypeInner {
+        self.ctx.ty(h).inner_with(&self.generator.module.types)
+    }
+    fn bound(&self, h: naga::Handle<naga::Expression>) -> bool {
+        self.ctx.expr_names.contains_key(h)
+    }
+    fn may_print_abstract(&self, h: naga::Handle<naga::Expression>) -> bool {
+        self.generator.may_print_abstract(h, self.ctx)
     }
 }
 
-/// `true` when both operands are float literals whose bare spellings are
-/// integer-shaped (`-1`, `0`), so the pair re-parses as AbstractInt: `-1*0` is
-/// the integer 0, not the float `-0.0` the operands held.  The float analogue
-/// of [`i32_binary_widens`] - a pair pins nothing, and here it loses the type
-/// family, not just the width.  A float-shaped partner (`1.5`, `1e3`) already
-/// pins AbstractFloat, so only an all-integer-shaped pair qualifies.
-fn float_pair_reinfers_int(
-    left: naga::Literal,
-    right: naga::Literal,
-    precision: &crate::config::FloatPrecision,
-) -> bool {
-    let int_shaped = |l: naga::Literal| {
-        matches!(l, naga::Literal::F32(_) | naga::Literal::AbstractFloat(_)) && {
-            let bare = literal_to_wgsl_bare(l, precision);
-            !bare.is_empty() && bare.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-        }
-    };
-    int_shaped(left) && int_shaped(right)
-}
-
-pub(super) fn literal_needs_typed_form_outside_constructor(literal: naga::Literal) -> bool {
+/// A builtin WGSL declares over concrete types only (bit counts and fields, packing,
+/// `quantizeToF16`): its result never types abstract.
+fn concrete_only_builtin(fun: naga::MathFunction) -> bool {
+    use naga::MathFunction as M;
     matches!(
-        literal,
-        naga::Literal::F16(_)
-            | naga::Literal::F64(_)
-            | naga::Literal::I64(_)
-            | naga::Literal::U64(_)
+        fun,
+        M::CountTrailingZeros
+            | M::CountLeadingZeros
+            | M::CountOneBits
+            | M::ReverseBits
+            | M::ExtractBits
+            | M::InsertBits
+            | M::FirstTrailingBit
+            | M::FirstLeadingBit
+            | M::Pack4x8snorm
+            | M::Pack4x8unorm
+            | M::Pack2x16snorm
+            | M::Pack2x16unorm
+            | M::Pack2x16float
+            | M::Pack4xI8
+            | M::Pack4xU8
+            | M::Pack4xI8Clamp
+            | M::Pack4xU8Clamp
+            | M::Unpack4x8snorm
+            | M::Unpack4x8unorm
+            | M::Unpack2x16snorm
+            | M::Unpack2x16unorm
+            | M::Unpack2x16float
+            | M::Unpack4xI8
+            | M::Unpack4xU8
+            | M::Dot4I8Packed
+            | M::Dot4U8Packed
+            | M::QuantizeToF16
     )
 }
 
-/// Bare form re-infers a different type in a position nothing pins (shift
-/// left operand, `extractBits` value): only `I32` / `F32` / `Bool` match
-/// the abstract defaults. Stricter than
-/// [`literal_needs_typed_form_outside_constructor`], whose positions still
-/// coerce u32. `literal_extract` subtracts exactly the occurrences this
-/// forces typed.
-pub(super) fn literal_bare_form_changes_type(literal: naga::Literal) -> bool {
-    !matches!(
-        literal,
-        naga::Literal::I32(_) | naga::Literal::F32(_) | naga::Literal::Bool(_)
-    )
-}
-
-/// A bitcast operand always keeps its suffix (bits); a conversion's only when
-/// the bare token would convert differently: u32 above i32::MAX into i32 or
-/// negative i32 into u32 (range errors where the typed form wraps); an f32
-/// into an integer when negative into u32 (`u32(-3)` errors, `u32(-3f)`
-/// saturates) or at or above 2^24, where the bare token is an ABSTRACT float
-/// whatever its shape - `i32(3e9)` converts by f64 rules to 2147483647 where
-/// `i32(3e9f)` saturates to 2147483520, and the shortest digits of a larger
-/// f32 are exact only as an f32 (`2147483520f` prints `2147483500`); a width
-/// with no abstract spelling; an f16 target (`f16(.1)` double-rounds).
-/// `literal_extract` mirrors this, and a `Compose` or `Splat` operand pins
-/// its constructor type under the same rule ([`compose_lane_keeps_suffix`]).
-pub(super) fn as_operand_keeps_suffix(
-    literal: naga::Literal,
-    kind: naga::ScalarKind,
-    convert: Option<u8>,
-) -> bool {
+/// The zero literal of `scalar`, for the widths WGSL spells.
+fn scalar_zero_literal(scalar: naga::Scalar) -> Option<naga::Literal> {
+    use naga::Literal as L;
     use naga::ScalarKind as K;
-    let differs = match literal {
-        naga::Literal::U32(v) => kind == K::Sint && v > i32::MAX as u32,
-        naga::Literal::I32(v) => kind == K::Uint && v < 0,
-        naga::Literal::F32(v) => {
-            matches!(kind, K::Sint | K::Uint)
-                && ((kind == K::Uint && v < 0.0) || v.abs() >= 16777216.0)
-        }
-        naga::Literal::Bool(_) => false,
-        _ => true,
-    };
-    convert.is_none() || differs || convert == Some(2)
+    Some(match (scalar.kind, scalar.width) {
+        (K::Bool, _) => L::Bool(false),
+        (K::Sint, 4) => L::I32(0),
+        (K::Sint, 8) => L::I64(0),
+        (K::Uint, 4) => L::U32(0),
+        (K::Uint, 8) => L::U64(0),
+        (K::Float, 2) => L::F16(half::f16::ZERO),
+        (K::Float, 4) => L::F32(0.0),
+        (K::Float, 8) => L::F64(0.0),
+        _ => return None,
+    })
 }
 
-/// Whether a `Compose` / `Splat` operand of a conversion must spell its
-/// constructor type: every lane is a literal, so the elided `vecN(..)` is
-/// abstract throughout, and one of them converts differently as such
-/// ([`as_operand_keeps_suffix`]) - `vec2i(vec2(3e9,1))`,
-/// `vec4u(vec4(37,-7,-7,-7))`.  A typed lane pins the constructor's own
-/// element type, which the other lanes then take before the conversion.
-fn compose_lane_keeps_suffix(
-    arena: &naga::Arena<naga::Expression>,
-    h: naga::Handle<naga::Expression>,
-    kind: naga::ScalarKind,
-    convert: Option<u8>,
-) -> bool {
-    match &arena[h] {
-        naga::Expression::Literal(lit) => as_operand_keeps_suffix(*lit, kind, convert),
-        naga::Expression::Splat { value, .. } => {
-            compose_lane_keeps_suffix(arena, *value, kind, convert)
-        }
-        naga::Expression::Compose { components, .. } => {
-            let all_literal = components.iter().all(|&c| {
-                matches!(
-                    arena[c],
-                    naga::Expression::Literal(_)
-                        | naga::Expression::Splat { .. }
-                        | naga::Expression::Compose { .. }
-                )
-            });
-            all_literal
-                && components
-                    .iter()
-                    .any(|&c| compose_lane_keeps_suffix(arena, c, kind, convert))
-        }
-        _ => false,
-    }
-}
-
-/// `true` when `literal`, in the bare form constructor components use,
-/// re-infers exactly `scalar` and so can pin an elided `vecN(...)`'s element
-/// type.  An integer-form token is AbstractInt (defaults i32) and a float-form
-/// token AbstractFloat (defaults f32): any integer literal pins i32, and a
-/// literal whose bare rendering keeps a float shape (`.5`, `1e3`, `0x1p2`, not
-/// a whole number, which renders as a bare int) pins f32; u32/f16/f64/16-bit
-/// elements are never literal-pinned.  Mixed abstract components keep the
-/// pinned default (`vec4(.5,1,1,1)` is AbstractFloat throughout -> f32).  The
-/// float-shape test inspects the rendering the emitter ships (precision
-/// rounding included), so the decision cannot drift from the emitted token.
-fn literal_bare_form_pins_scalar(
-    literal: naga::Literal,
-    scalar: naga::Scalar,
-    precision: &crate::config::FloatPrecision,
-) -> bool {
-    match scalar {
-        naga::Scalar::I32 => matches!(
-            literal,
-            naga::Literal::I32(_) | naga::Literal::AbstractInt(_)
-        ),
-        naga::Scalar::F32 => {
-            if !matches!(
-                literal,
-                naga::Literal::F32(_) | naga::Literal::AbstractFloat(_)
-            ) {
-                return false;
-            }
-            let bare = literal_to_wgsl_bare(literal, precision);
-            // Integer-shaped text (`1`, `-2`) re-parses as AbstractInt.
-            !bare.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-        }
-        _ => false,
-    }
-}
-
-/// Width-8 numeric literals (`f64`/`u64`/`i64`), the only ones the vector
-/// narrowing fold accepts; `literal_extract`'s pre-pass must mirror this set
-/// or its count diverges from what the emitter prints.
+/// The only literals the const vector narrowing fold takes.
 pub(super) fn literal_is_width8(l: naga::Literal) -> bool {
     matches!(
         l,
@@ -204,59 +105,12 @@ pub(super) fn literal_is_width8(l: naga::Literal) -> bool {
     )
 }
 
-/// Numeric zero, `-0.0` included (F16 compares bit patterns: its `==` needs
-/// `half`).
-fn literal_is_zero(lit: naga::Literal) -> bool {
-    match lit {
-        naga::Literal::F16(v) => v.to_bits() == 0 || v.to_bits() == 0x8000,
-        naga::Literal::F32(v) => v == 0.0,
-        naga::Literal::F64(v) => v == 0.0,
-        naga::Literal::AbstractFloat(v) => v == 0.0,
-        naga::Literal::I16(v) => v == 0,
-        naga::Literal::U16(v) => v == 0,
-        naga::Literal::I32(v) => v == 0,
-        naga::Literal::U32(v) => v == 0,
-        naga::Literal::I64(v) => v == 0,
-        naga::Literal::U64(v) => v == 0,
-        naga::Literal::AbstractInt(v) => v == 0,
-        naga::Literal::Bool(v) => !v,
-    }
-}
-
 impl<'a> Generator<'a> {
-    /// Statically provable zero (literal zero, `ZeroValue`, or a constant
-    /// initialised by one), for emission paths whose WGSL signature can only
-    /// encode zero - `textureSampleCompareLevel` has no level parameter.
-    pub(super) fn expression_is_provable_zero(
-        &self,
-        handle: naga::Handle<naga::Expression>,
-        ctx: &super::core::FunctionCtx<'_, '_>,
-    ) -> bool {
-        match ctx.exprs[handle] {
-            naga::Expression::Literal(lit) => literal_is_zero(lit),
-            naga::Expression::ZeroValue(_) => true,
-            naga::Expression::Constant(c) => {
-                let constant = &self.module.constants[c];
-                match self.module.global_expressions[constant.init] {
-                    naga::Expression::Literal(lit) => literal_is_zero(lit),
-                    naga::Expression::ZeroValue(_) => true,
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    /// `true` when `handle` renders with a top-level bare `<`: an uncached
-    /// `Less`, or an uncached `&&`/`||` whose right spine ends in one (those
-    /// operators do not parenthesise a comparison child: `x&&a<b`).  In a
-    /// comma-delimited argument list a later argument's top-level `>` pairs
-    /// with it in WGSL's template-list scanner (`f(a<b,c>d)` scans as the
-    /// template `a<b,c>` applied to `d`) and strict parsers reject the file,
-    /// so such arguments are parenthesised.  Only bare `<` opens a candidate
-    /// (`<=`/`<<` never do), a cached expression renders as its name, no other
-    /// uncached root renders a top-level `<`, and the LAST argument never needs
-    /// the wrap because the closing `)` discards the candidate.
+    /// Whether `handle` renders a top-level bare `<`: an uncached `Less`, or an uncached `&&`/`||`
+    /// whose right spine ends in one (`x&&a<b`). WGSL's template-list scanner pairs it with a
+    /// later argument's top-level `>` (`f(a<b,c>d)` scans as the template `a<b,c>` applied to `d`)
+    /// and strict parsers reject the file, so every argument but the last, whose `)` discards the
+    /// candidate, is wrapped. `<=`/`<<` open no candidate; no other root renders a top-level `<`.
     fn renders_as_bare_less(
         &self,
         handle: naga::Handle<naga::Expression>,
@@ -290,10 +144,8 @@ impl<'a> Generator<'a> {
         Ok(out)
     }
 
-    /// `name(args)`, prefixing `&` to an argument bound to a pointer
-    /// parameter: globals, locals and access chains are WGSL references,
-    /// while a forwarded pointer-typed function argument is already a
-    /// pointer value.
+    /// `name(args)`, with `&` on a pointer parameter's argument unless that is a forwarded pointer
+    /// parameter: a variable or access chain is a reference, not a pointer value.
     pub(super) fn emit_call_into(
         &self,
         function: naga::Handle<naga::Function>,
@@ -340,11 +192,8 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
-    /// Shortest negation of `cond`: a let-bound condition is `!name`, a
-    /// comparison flips its operator (`<` -> `>=`, `==` -> `!=`) except an
-    /// ordered float comparison, where `!(x<y)` and `x>=y` differ under NaN,
-    /// `!!x` collapses to `x`, and anything else is `!expr`, parenthesized
-    /// only when `expr` is binary.
+    /// Shortest negation of `cond`: a comparison flips its operator except an ordered float one
+    /// (`!(x<y)` and `x>=y` differ under NaN), `!!x` is `x`, anything else `!expr`.
     pub(super) fn emit_negated_condition_into(
         &self,
         cond: naga::Handle<naga::Expression>,
@@ -411,8 +260,7 @@ impl<'a> Generator<'a> {
             _ => {}
         }
 
-        // `!` binds tighter than every binary operator, and nothing else a
-        // condition can be spells one: a call, an index, a name.
+        // Of what a condition can be, only a `Binary` binds looser than `!`.
         out.push('!');
         let wrap = matches!(ctx.exprs[cond], E::Binary { .. });
         if wrap {
@@ -425,8 +273,7 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
-    /// The name of the variable `expr` reads, counted as a rendering (a
-    /// place renders outside `emit_expr_into`).
+    /// The variable's name, counted as a rendering: a place bypasses `emit_expr_into`.
     fn push_variable_name(
         &self,
         expr: naga::Handle<naga::Expression>,
@@ -441,8 +288,7 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// `expr` as an assignable place; a root that is neither a variable nor
-    /// an access chain renders dereferenced (`*expr`).
+    /// `expr` as a place; a root other than a variable or access chain renders `*expr`.
     pub(super) fn emit_lvalue_into(
         &self,
         expr: naga::Handle<naga::Expression>,
@@ -454,9 +300,7 @@ impl<'a> Generator<'a> {
             E::GlobalVariable(_) | E::LocalVariable(_) => self.push_variable_name(expr, ctx, out),
             E::Access { base, index } => {
                 self.emit_lvalue_or_value_into(*base, ctx, out)?;
-                out.push('[');
-                self.emit_expr_into(*index, ctx, out)?;
-                out.push(']');
+                self.push_access_into(*base, *index, ctx, out)?;
             }
             E::AccessIndex { base, index } => {
                 self.emit_lvalue_or_value_into(*base, ctx, out)?;
@@ -470,8 +314,7 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
-    /// Place form for a variable or access chain, value form otherwise, for
-    /// callers that accept either (the base of a store-through access chain).
+    /// An access chain's base: place form for a variable or chain, value form otherwise.
     fn emit_lvalue_or_value_into(
         &self,
         expr: naga::Handle<naga::Expression>,
@@ -482,9 +325,7 @@ impl<'a> Generator<'a> {
         match &ctx.exprs[expr] {
             E::GlobalVariable(_) | E::LocalVariable(_) => self.push_variable_name(expr, ctx, out),
             E::Access { .. } | E::AccessIndex { .. } => self.emit_lvalue_into(expr, ctx, out)?,
-            // A function-argument `ptr<...>` is a pointer value, not a
-            // reference, so as the root of an lvalue chain it needs the
-            // explicit `(*p)`.
+            // A pointer parameter is a value, not a reference: the chain roots at `(*p)`.
             _ if self.pointer_is_ptr_value(expr, ctx) => {
                 out.push_str("(*");
                 self.emit_expr_into(expr, ctx, out)?;
@@ -505,8 +346,7 @@ impl<'a> Generator<'a> {
         Ok(out)
     }
 
-    /// Value text of `expr` appended to `out`; a let/var/argument-bound
-    /// expression renders as its name.
+    /// `expr`'s value text; a bound expression renders as its name.
     pub(super) fn emit_expr_into(
         &self,
         expr: naga::Handle<naga::Expression>,
@@ -521,11 +361,8 @@ impl<'a> Generator<'a> {
         self.emit_expr_uncached_into(expr, ctx, out)
     }
 
-    /// A ray-query builtin's `query` operand: naga admits any
-    /// `ptr<function, ray_query>`, so a `ray_query` LOCAL (a reference) takes
-    /// `&`, while the only other legal producer, a pointer-typed function
-    /// argument (`ray_query` cannot live in composites, so no access chain
-    /// yields one), is already a pointer value.
+    /// A ray-query builtin's `query`: a `ray_query` local takes `&`; the only other producer, a
+    /// pointer parameter, is one already (no composite holds a `ray_query`, so no access chain).
     fn emit_ray_query_arg_into(
         &self,
         query: naga::Handle<naga::Expression>,
@@ -548,9 +385,8 @@ impl<'a> Generator<'a> {
         Ok(out)
     }
 
-    /// A `Compose`/`Splat` component.  An uncached literal renders bare
-    /// because the constructor pins its type; an argument rendering with a
-    /// top-level `<` is parenthesised (template-list guard).
+    /// A `Compose`/`Splat` component: a literal renders bare (the constructor pins its type), a
+    /// top-level `<` takes the template-list wrap.
     pub(super) fn emit_constructor_arg_into(
         &self,
         arg: naga::Handle<naga::Expression>,
@@ -558,13 +394,8 @@ impl<'a> Generator<'a> {
         out: &mut String,
     ) -> Result<(), Error> {
         if !ctx.expr_names.contains_key(arg) {
-            if let naga::Expression::Literal(lit) = &ctx.exprs[arg] {
-                // The key's text is the bare spelling.
-                let key = literal_extract_key(*lit, &self.options.float_precision);
-                match self.extracted_literals.get(&key) {
-                    Some(name) => out.push_str(name),
-                    None => out.push_str(&key.expr_text),
-                }
+            if let naga::Expression::Literal(lit) = ctx.exprs[arg] {
+                self.push_literal_at(lit, LiteralSite::Lane, out);
                 return Ok(());
             }
             // Template-list guard; the `<=` wrap is redundant but harmless.
@@ -583,21 +414,16 @@ impl<'a> Generator<'a> {
                 out.push(')');
                 return Ok(());
             }
-            // An identity-swizzle `Compose` (`vecN(b.0,..,b.N-1)`) collapses to
-            // its bare base.  A constructor argument has nothing appended, so
-            // an operator base needs none of the parens the postfix path adds
-            // (`mat3x3(l*m,..)`, not `mat3x3((l*m),..)`).
+            // An identity-swizzle `Compose` collapses to its base, bare: nothing is appended to an
+            // argument, so an operator base needs no postfix parens (`mat3x3(l*m,..)`).
             if let Some(base) = self.compose_identity_collapse_base(arg, ctx) {
-                // A pointer-value base collapses to `(*p)`, not the bare
-                // pointer.
                 if self.pointer_is_ptr_value(base, ctx) {
                     out.push_str("(*");
                     self.emit_expr_into(base, ctx, out)?;
                     out.push(')');
                     return Ok(());
                 }
-                // A collapsed `Less`/`LessEqual` base takes the template-list
-                // guard; other operator bases stay bare.
+                // Template-list guard.
                 let wrap = !ctx.expr_names.contains_key(base)
                     && matches!(
                         ctx.exprs[base],
@@ -620,10 +446,8 @@ impl<'a> Generator<'a> {
         self.emit_expr_into(arg, ctx, out)
     }
 
-    /// The scalar an uncached `Splat` (or scalar-per-lane splat `Compose`)
-    /// elides to as an arithmetic binary operand, where WGSL's scalar-vector
-    /// overloads make it a shorter equivalent; the caller must keep the other
-    /// operand a vector or the result type changes.
+    /// The scalar an uncached `Splat` or splat `Compose` elides to under a scalar-vector arithmetic
+    /// overload; the caller keeps the other operand a vector or the result type changes.
     pub(super) fn try_splat_scalar(
         &self,
         handle: naga::Handle<naga::Expression>,
@@ -636,9 +460,7 @@ impl<'a> Generator<'a> {
         match &arena[handle] {
             naga::Expression::Splat { value, .. } => Some(*value),
             naga::Expression::Compose { ty, components } => {
-                // `vec4(v2, v2)` also satisfies `compose_is_splat`, but its
-                // component is a VECTOR and would emit a type-mismatched
-                // operand (`v2 * v4`); require one scalar per lane.
+                // One scalar per lane: `vec4(v2,v2)` passes `compose_is_splat` too.
                 let is_splat =
                     matches!(
                         self.module.types[*ty].inner,
@@ -652,10 +474,8 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// [`Self::try_splat_scalar`] with the zero vector included: an uncached
-    /// `ZeroValue` of a vector type is the splat of its scalar's zero and
-    /// elides to the bare `0` (`e+0`), which re-parses as the splat of the
-    /// same zero.
+    /// [`Self::try_splat_scalar`] plus an uncached zero vector, which elides to the bare `0`
+    /// (`e+0`), the splat of the same zero.
     fn splat_elision(
         &self,
         handle: naga::Handle<naga::Expression>,
@@ -670,20 +490,17 @@ impl<'a> Generator<'a> {
         zero_vector.then_some(Elided::Zero)
     }
 
-    /// Base of a postfix `.member` / `[index]` / `.xyzw`: postfix binds
-    /// tighter than any prefix or infix operator, so a Binary/Unary/Select
-    /// base is parenthesised (`(a-b).x`, since `a-b.x` parses as `a-(b.x)`).
+    /// Base of a postfix `.member`/`[index]`/`.xyzw`: a `Binary` or `Unary` base is parenthesised
+    /// (`a-b.x` parses as `a-(b.x)`), and so is a `Select`, whose call syntax would not need it
+    /// (the `paren_uses` census counts the same wrap).
     fn emit_postfix_base_into(
         &self,
         base: naga::Handle<naga::Expression>,
         ctx: &mut FunctionCtx<'a, '_>,
         out: &mut String,
     ) -> Result<(), Error> {
-        // A pointer VALUE (function-argument `ptr<...>`) does not auto-deref:
-        // naga accepts `p.x` on it but tint/Dawn reject it, so it renders
-        // `(*p)`; references (globals, locals, chains rooted in them) do
-        // auto-deref.  Checked before the cached path because an argument
-        // renders by name yet still needs the deref.
+        // A pointer parameter does not auto-deref like a reference: naga accepts `p.x`, tint/Dawn
+        // reject it. Checked before the cached path, since the parameter renders by name.
         if self.pointer_is_ptr_value(base, ctx) {
             out.push_str("(*");
             self.emit_expr_into(base, ctx, out)?;
@@ -710,10 +527,7 @@ impl<'a> Generator<'a> {
         }
         let start = out.len();
         self.emit_expr_into(base, ctx, out)?;
-        // An inlined whole-pointee `Load` of a pointer value renders `*p`, and
-        // a bare `*p.field` parses as `*(p.field)` ("operand of `*` must be a
-        // pointer"), so it is wrapped too; a let-bound one already rendered
-        // as a name.
+        // An inlined `Load` through a pointer parameter renders `*p`, and `*p.f` parses `*(p.f)`.
         if out.as_bytes().get(start) == Some(&b'*') {
             out.insert(start, '(');
             out.push(')');
@@ -733,11 +547,9 @@ impl<'a> Generator<'a> {
         Ok(out)
     }
 
-    /// Every [`naga::Expression`] variant of an expression with no cached
-    /// binding, appended to `out`; each shape rewrite lives in its arm.  An
-    /// arm that reads an operand's text (a leading `-` or `*`) inspects
-    /// what it appended and inserts before it; an arm that weighs two
-    /// spellings renders the challenger apart and swaps it in when shorter.
+    /// `expr` rendered past any binding. An arm that reacts to an operand's text (a leading `-` or
+    /// `*`) inspects what it appended and inserts before it; one weighing two spellings renders the
+    /// challenger apart and swaps it in when shorter.
     pub(super) fn emit_expr_uncached_into(
         &self,
         expr: naga::Handle<naga::Expression>,
@@ -747,25 +559,19 @@ impl<'a> Generator<'a> {
         use naga::Expression as E;
 
         ctx.rendered(expr);
-        match &ctx.exprs[expr] {
-            E::Literal(lit) => self.push_literal(*lit, expr, ctx, out)?,
+        let node = &ctx.exprs[expr];
+        match node {
+            E::Literal(lit) => self.push_literal_at(*lit, LiteralSite::Default, out),
             E::Constant(h) => {
                 let c = &self.module.constants[*h];
                 if c.name.is_some() {
                     out.push_str(&self.constant_names[h.index()]);
-                } else if let naga::Expression::Literal(lit) =
-                    &self.module.global_expressions[c.init]
-                {
-                    // An unnamed literal-init constant renders as its
-                    // literal at every use: same extraction lookup and
-                    // bare-form gate as the Literal arm, one suffix byte
-                    // cheaper than the typed global-expr path.
-                    self.push_literal(*lit, expr, ctx, out)?;
+                } else if let Some(lit) = unnamed_constant_literal(self.module, *h) {
+                    // Not typed as a declaration's root.
+                    self.push_literal_at(lit, LiteralSite::Default, out);
                 } else {
-                    // Rendered under its own context: a constructor it
-                    // spells is not counted for the alias plan, an
-                    // under-count that only ever forgoes a borderline
-                    // alias.
+                    // Under its own context, a constructor it spells escapes the alias plan's
+                    // count: an under-count, which can only forgo an alias.
                     out.push_str(&self.emit_global_expr_in(
                         c.init,
                         false,
@@ -776,12 +582,9 @@ impl<'a> Generator<'a> {
             E::Override(h) => out.push_str(&self.override_names[h.index()]),
             E::ZeroValue(ty) => self.zero_value_into(*ty, ctx, out)?,
             E::Compose { ty, components } => 'compose: {
-                // All-zero vector/matrix -> `vec2f()`, but ONLY when inlined
-                // (ref count 1): naga re-parses `vec2f()` as a non-emittable
-                // `ZeroValue` that can never be re-bound, so a let-bound one
-                // would re-inline at every use - a non-idempotent size blow-up
-                // - whereas the splat `vec2f(0)` re-parses bindable.  Strict
-                // `+0` only (`-0.0` is rejected); never array/struct.
+                // All-zero vector/matrix -> `vec2f()` only when inlined: naga re-parses it as a
+                // `ZeroValue`, which no `Emit` binds, so a bound one would re-inline at every use
+                // on each round trip, where `vec2f(0)` stays bindable. Strict `+0` only.
                 if ctx.ref_counts[expr.index()] <= 1
                     && matches!(
                         self.module.types[*ty].inner,
@@ -801,6 +604,15 @@ impl<'a> Generator<'a> {
                     break 'compose;
                 }
 
+                // A constant naga would mis-read nested (`flat_composes`) spells scalar lanes: no
+                // nested vector, swizzle run or sub-vector splat.
+                let evaluated =
+                    matches!(self.module.types[*ty].inner, naga::TypeInner::Vector { .. })
+                        && ctx.flat_composes[expr.index()] != 0;
+                if evaluated && self.emit_flat_const_compose(expr, *ty, components, ctx, out)? {
+                    break 'compose;
+                }
+
                 let start = out.len();
                 // The spellings below are tried in turn and the shorter kept;
                 // the counts of a dropped one go with it.
@@ -812,11 +624,12 @@ impl<'a> Generator<'a> {
                 } else {
                     self.vector_ctor_name(*ty, components, ctx)?
                 };
-                // `array(...)` beats the full/aliased `array<T,N>` when
-                // shorter; the alias plan is told what the site spells
-                // without one.
-                let array_pins =
-                    !pinned && ctx.elide_array_ctor && self.array_ctor_pins(*ty, components, ctx);
+                // `array(..)` when shorter; the alias plan hears what the site spells without one.
+                let (array_pins, plain_pins) = if !pinned && ctx.elide_array_ctor {
+                    self.array_ctor_pins(*ty, components, ctx)
+                } else {
+                    (false, false)
+                };
                 if array_pins && "array".len() < ctor_name.len() {
                     out.push_str("array");
                 } else {
@@ -825,7 +638,12 @@ impl<'a> Generator<'a> {
                 if array_pins {
                     unaliased = unaliased.min("array".len());
                 }
-                ctx.note_type(*ty, unaliased);
+                // The plain rule's `array(` spells no element type: no nested use.
+                if plain_pins {
+                    ctx.note_type(*ty, unaliased, unaliased == self.type_spelled_len(*ty));
+                } else {
+                    self.note_type_use(*ty, unaliased, ctx);
+                }
                 out.push('(');
                 let is_splat = matches!(
                     self.module.types[*ty].inner,
@@ -837,7 +655,8 @@ impl<'a> Generator<'a> {
                 });
                 if is_splat {
                     self.emit_constructor_arg_into(components[0], ctx, out)?;
-                } else if matches!(self.module.types[*ty].inner, naga::TypeInner::Vector { .. })
+                } else if !evaluated
+                    && matches!(self.module.types[*ty].inner, naga::TypeInner::Vector { .. })
                     && self.emit_compose_grouped(out, components, ctx)?
                 {
                     // Grouped swizzle runs already written.
@@ -852,30 +671,16 @@ impl<'a> Generator<'a> {
                 }
                 out.push(')');
                 kept.1 = ctx.mark();
-                // A matrix of explicit scalar columns also has the flat form
-                // `mat2x2f(a,b,c,d)`; keep whichever is shorter - the column
-                // form wins when a column is let-bound (`mat3x3f(a,a,a)`) or
-                // splat-collapses.
+                // A matrix of scalar columns may also print flat (`mat2x2f(a,b,c,d)`).
                 if let Some(flat) =
-                    matrix_flatten_scalars(*ty, components, &self.module.types, ctx.exprs)
+                    matrix_flatten_scalars(*ty, components, &self.module.types, ctx.exprs, &|c| {
+                        ctx.expr_names.contains_key(c)
+                    })
                 {
                     let mark = ctx.mark();
                     let (mut sf, unaliased) = self.vector_ctor_name(*ty, components, ctx)?;
-                    ctx.note_type(*ty, unaliased);
-                    sf.push('(');
-                    let sep = self.comma_sep();
-                    for (i, lane) in flat.iter().enumerate() {
-                        if i > 0 {
-                            sf.push_str(sep);
-                        }
-                        match *lane {
-                            FlatLane::Scalar(c) => {
-                                self.emit_constructor_arg_into(c, ctx, &mut sf)?
-                            }
-                            FlatLane::Zero => sf.push('0'),
-                        }
-                    }
-                    sf.push(')');
+                    self.note_type_use(*ty, unaliased, ctx);
+                    self.push_flat_lanes(&flat, naga::ScalarKind::Float, ctx, &mut sf)?;
                     if sf.len() < out.len() - start {
                         ctx.discard_range(kept.0, kept.1);
                         out.truncate(start);
@@ -885,34 +690,28 @@ impl<'a> Generator<'a> {
                         ctx.discard_since(mark);
                     }
                 }
-                // Equal-scalar runs may collapse to sub-vector splats
-                // (`vec4f(0,0,0,2)` -> `vec4f(vec3f(),2)`); kept only when
-                // strictly shorter, since the sub-vector type often lacks a
-                // short alias.
-                let mark = ctx.mark();
-                match self.try_subsplat_compose(*ty, components, pinned, ctx)? {
-                    Some(sub) if sub.len() < out.len() - start => {
-                        ctx.discard_range(kept.0, kept.1);
-                        out.truncate(start);
-                        out.push_str(&sub);
+                if !evaluated {
+                    let mark = ctx.mark();
+                    match self.try_subsplat_compose(*ty, components, pinned, ctx)? {
+                        Some(sub) if sub.len() < out.len() - start => {
+                            ctx.discard_range(kept.0, kept.1);
+                            out.truncate(start);
+                            out.push_str(&sub);
+                        }
+                        _ => ctx.discard_since(mark),
                     }
-                    _ => ctx.discard_since(mark),
                 }
             }
             E::Access { base, index } => {
                 self.emit_postfix_base_into(*base, ctx, out)?;
-                out.push('[');
-                self.emit_expr_into(*index, ctx, out)?;
-                out.push(']');
+                self.push_access_into(*base, *index, ctx, out)?;
             }
             E::AccessIndex { base, index } => {
                 self.emit_postfix_base_into(*base, ctx, out)?;
                 self.push_access_index(out, *base, *index, ctx);
             }
             E::Splat { size: _, value } => 'splat: {
-                // All-zero splat -> `vec3f()`, gated on ref count <= 1: a bound
-                // `vec3f()` re-parses to a non-emittable `ZeroValue` that
-                // re-inlines at every use, a non-idempotent size blow-up.
+                // `vec3f()` only when inlined: bound, it re-parses as an unbindable `ZeroValue`.
                 if ctx.ref_counts[expr.index()] <= 1
                     && compose_is_all_zero(*value, ctx.exprs, &|c| ctx.expr_names.contains_key(c))
                 {
@@ -920,10 +719,8 @@ impl<'a> Generator<'a> {
                     out.push_str("()");
                     break 'splat;
                 }
-                // The one lane pins the scalar as a `Compose`'s would, and
-                // the text of `vec4(x)` re-parses as this very `Splat`; a
-                // pinned root (a `const` initializer, a conversion operand)
-                // spells its type as a `Compose` must.
+                // `vec4(x)` re-parses as this `Splat`, its lane pinning the scalar; a pinned root
+                // (a `const` initializer, a conversion operand) spells its type.
                 let target_ty = if ctx.pinned_root == Some(expr) {
                     self.expr_type_name(expr, ctx)?
                 } else {
@@ -940,13 +737,9 @@ impl<'a> Generator<'a> {
                 pattern,
             } => 'swizzle: {
                 let n = *size as u8 as usize;
-                // An identity swizzle over a base of exactly `n` lanes is a
-                // no-op, so emit the base alone - but only a base the postfix
-                // path would not wrap (not Binary/Unary/Select): the parent's
-                // parenthesisation, computed for a postfix `Swizzle`, must
-                // stay valid for the substituted base, and a kept swizzle over
-                // such a base re-minifies identically (eliding a `Select`
-                // would drift to a parenthesised re-parse).
+                // An identity swizzle over an `n`-lane base prints the base alone, unless the
+                // postfix path would wrap it: the parent parenthesised for a postfix `Swizzle`, and
+                // eliding a `Select` would drift to a parenthesised re-parse.
                 let is_identity = pattern[..n].iter().enumerate().all(|(i, c)| {
                     let idx = match c {
                         naga::SwizzleComponent::X => 0,
@@ -986,9 +779,8 @@ impl<'a> Generator<'a> {
             E::GlobalVariable(h) => out.push_str(&self.global_names[h.index()]),
             E::LocalVariable(h) => out.push_str(&ctx.local_names[h]),
             E::Load { pointer } => {
-                // naga lowers `atomicLoad(&p)` and a direct read to the same
-                // `Load`, but the spec and tint/Dawn reject reading `atomic<T>`
-                // directly.
+                // naga lowers `atomicLoad(&p)` and a plain read of `atomic<T>` alike; tint/Dawn
+                // reject the plain read.
                 if self.atomic_scalar_for_expr(*pointer, ctx).is_some() {
                     out.push_str("atomicLoad(");
                     self.emit_pointer_operand_into(*pointer, ctx, out)?;
@@ -1056,12 +848,11 @@ impl<'a> Generator<'a> {
                         (false, naga::SampleLevel::Bias(_), _) => "textureSampleBias",
                         (false, naga::SampleLevel::Gradient { .. }, _) => "textureSampleGrad",
                         (true, naga::SampleLevel::Auto, _) => "textureSampleCompare",
-                        (true, naga::SampleLevel::Zero, _)
-                        | (true, naga::SampleLevel::Exact(_), _) => "textureSampleCompareLevel",
+                        // Any other depth level is naga's `InvalidDepthSampleLevel`.
+                        (true, naga::SampleLevel::Zero, _) => "textureSampleCompareLevel",
                         _ => {
                             return Err(Error::Emit(format!(
-                                "unsupported sampling mode in function '{}' \
-                                 (depth_ref={depth_ref:?}, level={level:?})",
+                                "unsupported sampling mode in function '{}'",
                                 ctx.display_name,
                             )));
                         }
@@ -1091,23 +882,8 @@ impl<'a> Generator<'a> {
                             }
                         }
                         naga::SampleLevel::Exact(h) => {
-                            if depth_ref.is_none() {
-                                out.push_str(sep);
-                                self.emit_expr_into(*h, ctx, out)?;
-                            } else {
-                                // `textureSampleCompareLevel` has no level
-                                // slot (always level 0); naga's frontend
-                                // encodes it as `Exact(Literal(0))`, so a
-                                // provable zero drops and anything else is
-                                // unrepresentable.
-                                if !self.expression_is_provable_zero(*h, ctx) {
-                                    return Err(Error::Emit(format!(
-                                        "textureSampleCompareLevel cannot represent a \
-                                         non-zero sample level in function '{}'",
-                                        ctx.display_name,
-                                    )));
-                                }
-                            }
+                            out.push_str(sep);
+                            self.emit_expr_into(*h, ctx, out)?;
                         }
                         naga::SampleLevel::Bias(h) => {
                             out.push_str(sep);
@@ -1179,12 +955,9 @@ impl<'a> Generator<'a> {
                 out.push(')');
             }
             E::Unary { op, expr } => {
-                // Deliberately no comparison flip in value position (unlike
-                // if/break_if conditions): every parenthesisation and
-                // template-list guard classifies a child by its ARENA variant,
-                // so a Unary rendering as a bare comparison would ship
-                // atom-tight into comparison/bitwise parents (`a<b==c`,
-                // tint-rejected) and slip every `renders_as_bare_less` guard.
+                // No comparison flip here, unlike a condition: the paren and template-list guards
+                // classify a child by its arena variant, so a `Unary` printing a bare comparison
+                // would slip them all (`a<b==c`, tint-rejected).
                 let op_str = match op {
                     naga::UnaryOperator::Negate => "-",
                     naga::UnaryOperator::LogicalNot => "!",
@@ -1201,11 +974,8 @@ impl<'a> Generator<'a> {
                 }
                 let start = out.len();
                 self.emit_expr_into(*expr, ctx, out)?;
-                // A float zero renders bare as `0` where a sibling pins the
-                // type, and `-0` re-parses as the ABSTRACT INTEGER zero, which
-                // has no sign bit (`1.0 / -0` is `+inf`).  Abstract floats
-                // count: this emitter also renders module-scope
-                // const-expressions, which naga has not concretised.
+                // A float zero prints `0`, and `-0` re-parses as the abstract-int zero, which has
+                // no sign. Abstract floats count: module-scope const-expressions are unconcretised.
                 if matches!(op, naga::UnaryOperator::Negate)
                     && &out[start..] == "0"
                     && matches!(
@@ -1220,9 +990,7 @@ impl<'a> Generator<'a> {
                 } else if matches!(op, naga::UnaryOperator::Negate)
                     && out.as_bytes().get(start) == Some(&b'-')
                 {
-                    // WGSL reserves `--`: a `Negate` over a child rendering
-                    // with a leading `-` takes a space, one byte cheaper than
-                    // parens (`!`/`~` form no reserved adjacency).
+                    // WGSL reserves `--`: a space is cheaper than parens.
                     out.insert(start, ' ');
                 }
             }
@@ -1233,10 +1001,7 @@ impl<'a> Generator<'a> {
                 let lc = ctx.expr_names.contains_key(left);
                 let rc = ctx.expr_names.contains_key(right);
 
-                // Splat elision: WGSL's mixed scalar-vector overloads for
-                // + - * / % let an uncached splat operand render as its bare
-                // scalar, on at most one side and only while the other stays
-                // a vector, or the result type changes.
+                // Splat elision on one side at most: the other must stay a vector.
                 let is_arith = is_arithmetic_op(*op);
                 let left_scalar = if is_arith {
                     self.splat_elision(*left, ctx)
@@ -1264,8 +1029,7 @@ impl<'a> Generator<'a> {
                     (false, false) => (false, false),
                 };
 
-                // The operand the text renders: the splat's scalar, or the
-                // vector itself, which a zero prints as the bare `0`.
+                // What the text renders: the splat's scalar, or a zero vector's bare `0`.
                 let (eff_l, eff_lc, zero_l) = match (elide_l, left_scalar) {
                     (true, Some(Elided::Scalar(h))) => (h, ctx.expr_names.contains_key(h), false),
                     (true, Some(Elided::Zero)) => (*left, false, true),
@@ -1286,46 +1050,36 @@ impl<'a> Generator<'a> {
                     child_needs_parens(eff_r, arena, *op, true, false),
                 );
 
-                // A shift types as its left operand (`e2` is always u32), so a
-                // bare literal there stays abstract: tint concretizes it to
-                // i32 (`4294967295>>x` rejected, `100u>>x` retyped) while naga
-                // takes the consumer's type.  Typed form, bypassing
-                // `extracted_literals` (a hoisted bare const is abstract too).
-                // Two bare literals pin nothing, so the operation evaluates
-                // as AbstractInt: 64-bit and exact where the concrete i32 form
-                // wraps, which both changes the value and turns an overflow
-                // into a shader-creation error, and for a float pair spelled
-                // `-1*0` it is the wrong type family outright.  Typing the
-                // left operand pins the pair back.
-                let widening_left = (!elide_l && !elide_r)
-                    .then(|| {
-                        let l = self.inline_scalar_literal(*left, ctx)?;
-                        let r = self.inline_scalar_literal(*right, ctx)?;
-                        (i32_binary_widens(*op, l, r)
-                            || float_pair_reinfers_int(l, r, &self.options.float_precision))
-                        .then_some(l)
-                    })
-                    .flatten();
-                let left = if let Some(lit) = widening_left {
-                    Operand::Typed(lit)
-                } else if !elide_l
-                    && matches!(
-                        op,
-                        naga::BinaryOperator::ShiftLeft | naga::BinaryOperator::ShiftRight
-                    )
-                    && let Some(lit) = self.inline_scalar_literal(*left, ctx)
-                    && literal_bare_form_changes_type(lit)
-                {
-                    Operand::Typed(lit)
-                } else if zero_l {
-                    Operand::Zero
-                } else {
-                    Operand::Value(eff_l)
+                // A literal operand spells as its site says; any other left operand beside an
+                // abstract text prints concrete, since two abstract texts evaluate abstractly:
+                // exactly, over the spelled decimals (`vec2(3,7)*vec2(1103515245,1)` does not
+                // wrap).
+                let view = self.positions(ctx);
+                let lit_l = inline_literal(&view, eff_l);
+                let lit_r = inline_literal(&view, eff_r);
+                let site_l =
+                    super::literal_site::binary_site(&view, *op, 0, eff_l, eff_r, zero_l, zero_r);
+                let site_r =
+                    super::literal_site::binary_site(&view, *op, 1, eff_l, eff_r, zero_l, zero_r);
+                // A literal right is abstract where its site prints it bare.
+                let right_abstract = match lit_r {
+                    Some(lit) => site_r.bare(lit, &self.options.float_precision),
+                    None => zero_r || view.may_print_abstract(eff_r),
                 };
-                let right = if zero_r {
-                    Operand::Zero
-                } else {
-                    Operand::Value(eff_r)
+                let concrete_left = lit_l.is_none()
+                    && is_arithmetic_op(*op)
+                    && (zero_l || view.may_print_abstract(eff_l))
+                    && right_abstract;
+                let left = match lit_l {
+                    Some(lit) => Operand::Literal(lit, site_l),
+                    None if concrete_left => Operand::Concrete(eff_l),
+                    None if zero_l => Operand::Zero,
+                    None => Operand::Value(eff_l),
+                };
+                let right = match lit_r {
+                    Some(lit) => Operand::Literal(lit, site_r),
+                    None if zero_r => Operand::Zero,
+                    None => Operand::Value(eff_r),
                 };
                 // `a--b` would lex as a decrement in no-space mode.
                 let guard_minus = elide_r
@@ -1351,11 +1105,10 @@ impl<'a> Generator<'a> {
             } => {
                 let sep = self.comma_sep();
                 out.push_str("select(");
-                // Template-list guard on the two non-final arguments; the
-                // closing `)` covers the condition.
-                self.push_select_arm(*reject, ctx, out)?;
+                // Template-list guard on the arms; the closing `)` covers the condition.
+                self.push_select_arm(node, 2, *reject, ctx, out)?;
                 out.push_str(sep);
-                self.push_select_arm(*accept, ctx, out)?;
+                self.push_select_arm(node, 1, *accept, ctx, out)?;
                 out.push_str(sep);
                 self.emit_expr_into(*condition, ctx, out)?;
                 out.push(')');
@@ -1376,23 +1129,14 @@ impl<'a> Generator<'a> {
                 };
                 out.push_str(name);
                 out.push('(');
-                // Derivatives take floats only; a bare `1` would infer i32.
-                if !ctx.expr_names.contains_key(expr)
-                    && let naga::Expression::Literal(lit) = ctx.exprs[*expr]
-                {
-                    out.push_str(&literal_to_wgsl(lit, &self.options.float_precision));
-                } else {
-                    self.emit_expr_into(*expr, ctx, out)?;
-                }
+                self.emit_child_into(node, 0, *expr, ctx, out)?;
                 out.push(')');
             }
             E::Relational { fun, argument } => {
                 let name = match fun {
                     naga::RelationalFunction::All => "all",
                     naga::RelationalFunction::Any => "any",
-                    // `isNan`/`isInf` have no WGSL spelling and naga's WGSL
-                    // frontend never produces them; refuse rather than emit
-                    // an identifier no consumer recognises.
+                    // No WGSL spelling; naga's WGSL frontend never produces them.
                     naga::RelationalFunction::IsNan | naga::RelationalFunction::IsInf => {
                         return Err(Error::Emit(format!(
                             "relational function {fun:?} has no WGSL spelling"
@@ -1414,63 +1158,12 @@ impl<'a> Generator<'a> {
                 let sep = self.comma_sep();
                 out.push_str(math_name(*fun));
                 out.push('(');
-                // `extractBits` / `insertBits` type as their value
-                // operand(s) alone, so `offset` / `count` pin nothing;
-                // every other builtin shares one type across its arguments
-                // and any runtime sibling pins a literal.
-                let pins_alone = matches!(
-                    fun,
-                    naga::MathFunction::ExtractBits | naga::MathFunction::InsertBits
-                );
-                // Only a float SCALAR loses its type this way: a vector renders
-                // through a constructor naming the element type, and an integer
-                // literal's bare form re-infers the integer it is.
-                let float_scalar = match ctx.ty(*arg).inner_with(&self.module.types) {
-                    naga::TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Float => Some(*s),
-                    _ => None,
-                };
-                // The runtime sibling above pins nothing when EVERY argument is
-                // a bare literal: the call is then an abstract const-expression
-                // (AbstractInt for `mix(1,2,1)`, AbstractFloat for
-                // `mix(0,1,.25)`) that naga's evaluator cannot concretise for
-                // `mix` / `smoothstep`, and naga is the self-check, so the
-                // WHOLE module drops to naga's emitter; the first argument
-                // spelled typed makes it concrete.  An extracted f32 literal
-                // renders as a BARE `const` name (`literal_extract_key` keeps
-                // the declaration abstract) and pins nothing either; only the
-                // widths whose literal is typed wherever it stands
-                // (`literal_needs_typed_form_outside_constructor`) pin on their
-                // own.  `literal_extract` mirrors this pin.
-                let float_needs_pin = !pins_alone && float_scalar.is_some() && {
-                    [Some(*arg), *arg1, *arg2, *arg3]
-                        .into_iter()
-                        .flatten()
-                        .all(|h| {
-                            self.inline_scalar_literal(h, ctx).is_some_and(|lit| {
-                                !literal_needs_typed_form_outside_constructor(lit)
-                            })
-                        })
-                };
-                if float_needs_pin && let Some(lit) = self.inline_scalar_literal(*arg, ctx) {
-                    out.push_str(&literal_to_wgsl(lit, &self.options.float_precision));
-                } else {
-                    self.push_math_arg(*arg, pins_alone, ctx, out)?;
-                }
-                if let Some(v) = arg1 {
-                    out.push_str(sep);
-                    if *fun == naga::MathFunction::InsertBits {
-                        self.push_math_arg(*v, pins_alone, ctx, out)?;
-                    } else {
-                        self.emit_expr_into(*v, ctx, out)?;
+                for (slot, a) in [Some(*arg), *arg1, *arg2, *arg3].into_iter().enumerate() {
+                    let Some(a) = a else { break };
+                    if slot > 0 {
+                        out.push_str(sep);
                     }
-                }
-                if let Some(v) = arg2 {
-                    out.push_str(sep);
-                    self.emit_expr_into(*v, ctx, out)?;
-                }
-                if let Some(v) = arg3 {
-                    out.push_str(sep);
-                    self.emit_expr_into(*v, ctx, out)?;
+                    self.emit_child_into(node, slot, a, ctx, out)?;
                 }
                 out.push(')');
             }
@@ -1486,16 +1179,10 @@ impl<'a> Generator<'a> {
                     scalar: src_scalar,
                 } = src_inner
                 {
-                    // `bitcast<T>` is restricted to numeric scalars and
-                    // vectors, so a matrix `As { convert: None }` has no WGSL
-                    // spelling; refuse and let the pipeline fall back.
                     if convert.is_none() {
                         return Err(Error::Emit(format!(
-                            "matrix bitcast (As {{ convert: None }}) is not representable in WGSL \
-                             in function '{}' (expr {}): source type {}",
+                            "matrix bitcast in function '{}' has no WGSL spelling",
                             ctx.display_name,
-                            expr.index(),
-                            type_inner_kind(src_inner),
                         )));
                     }
                     let target_width = convert.unwrap_or(src_scalar.width);
@@ -1518,9 +1205,9 @@ impl<'a> Generator<'a> {
                     naga::TypeInner::Vector { size, scalar } => (Some(*size), scalar.width),
                     _ => {
                         return Err(Error::Emit(format!(
-                            "unsupported cast source type in function '{}': {}",
-                            ctx.display_name,
+                            "unsupported cast from {} in function '{}'",
                             type_inner_kind(src_inner),
+                            ctx.display_name,
                         )));
                     }
                 };
@@ -1538,9 +1225,7 @@ impl<'a> Generator<'a> {
                         width: target_width,
                     }),
                 };
-                // `bitcast<T>` excludes `bool` and abstract scalars
-                // (WGSL #bit-reinterp-builtin-functions); refuse so the
-                // fallback emitter handles the cast.
+                // WGSL #bit-reinterp-builtin-functions: no `bool` or abstract `bitcast`.
                 if convert.is_none()
                     && matches!(
                         kind,
@@ -1550,19 +1235,10 @@ impl<'a> Generator<'a> {
                     )
                 {
                     return Err(Error::Emit(format!(
-                        "bitcast (As {{ convert: None }}) is not representable for \
-                         scalar kind {:?} in function '{}'",
+                        "bitcast of {:?} in function '{}' has no WGSL spelling",
                         kind, ctx.display_name,
                     )));
                 }
-                // Narrowing a CONST width-8 vector (`vec2<f32>(vec2<f64>(.5lf,..))`)
-                // is rejected by naga's frontend on re-parse, and naga's own
-                // backend emits the same token, so the run() fallback cannot
-                // save it; const_fold handles only the scalar case.  Fold an
-                // inlined const Compose/Splat of width-8 literals to an
-                // f32/i32/u32/bool target here; everything else (runtime
-                // vectors, named operands, other targets, non-finite results)
-                // takes the verbatim path.
                 if convert.is_some()
                     && vec_size.is_some()
                     && src_width == 8
@@ -1599,10 +1275,9 @@ impl<'a> Generator<'a> {
                     out.push('>');
                 }
                 out.push('(');
-                if let Some(lit) = self.inline_scalar_literal(*expr, ctx)
-                    && as_operand_keeps_suffix(lit, *kind, *convert)
-                {
-                    out.push_str(&literal_to_wgsl(lit, &self.options.float_precision));
+                if let Some(lit) = self.inline_scalar_literal(*expr, ctx) {
+                    let site = super::literal_site::site(&self.positions(ctx), node, 0, lit);
+                    self.push_literal_at(lit, site, out);
                 } else if !ctx.expr_names.contains_key(expr)
                     && matches!(ctx.exprs[*expr], E::Compose { .. } | E::Splat { .. })
                     && compose_lane_keeps_suffix(ctx.exprs, *expr, *kind, *convert)
@@ -1626,12 +1301,8 @@ impl<'a> Generator<'a> {
                 Some(name) => out.push_str(name),
                 None => out.push_str(&format!("_e{}", expr.index())),
             },
-            // Free-standing builtin calls with no binding statement (unlike
-            // `RayQueryProceedResult`, bound by its `RayQuery` statement) that
-            // read the query's CURRENT traversal state, so
-            // `compute_must_bind` tracks them like loads and force-binds
-            // a read that would otherwise re-evaluate past a query-mutating
-            // statement.
+            // Unlike `RayQueryProceedResult`, no statement binds these: `compute_must_bind`
+            // orders them against query writes as it does loads.
             E::RayQueryGetIntersection { query, committed } => {
                 out.push_str(if *committed {
                     "rayQueryGetCommittedIntersection("
@@ -1657,46 +1328,76 @@ impl<'a> Generator<'a> {
             }
             _ => {
                 return Err(Error::Emit(format!(
-                    "unsupported expression in function '{}' (expr {}): {}",
-                    ctx.display_name,
-                    expr.index(),
+                    "unsupported expression {} in function '{}'",
                     expression_kind(&ctx.exprs[expr]),
+                    ctx.display_name,
                 )));
             }
         }
         Ok(())
     }
 
-    /// A literal at `expr`, its own or an unnamed constant's: concretised
-    /// through the site's type, else its extracted name, else typed where
-    /// the bare form would retype it.
-    fn push_literal(
-        &self,
-        lit: naga::Literal,
-        expr: naga::Handle<naga::Expression>,
-        ctx: &FunctionCtx<'a, '_>,
-        out: &mut String,
-    ) -> Result<(), Error> {
-        if self.push_concretized_abstract_literal(lit, expr, ctx, out)? {
-            return Ok(());
+    /// A literal at `site`: its extracted name, its bare token or its typed token.
+    pub(super) fn push_literal_at(&self, lit: naga::Literal, site: LiteralSite, out: &mut String) {
+        debug_assert!(
+            site != LiteralSite::Elided,
+            "an elided token prints no literal"
+        );
+        let precision = &self.options.float_precision;
+        if site.takes_name(lit, precision) {
+            let key = literal_extract_key(lit, precision);
+            if let Some(name) = self.extracted_literals.get(&key) {
+                out.push_str(name);
+                return;
+            }
+            if site.bare(lit, precision) {
+                out.push_str(&key.expr_text);
+                return;
+            }
         }
-        let key = literal_extract_key(lit, &self.options.float_precision);
-        if let Some(name) = self.extracted_literals.get(&key) {
-            out.push_str(name);
-        } else if literal_needs_typed_form_outside_constructor(lit) {
-            out.push_str(&literal_to_wgsl(lit, &self.options.float_precision));
-        } else {
-            out.push_str(&key.expr_text);
-        }
-        Ok(())
+        let lit = match site {
+            LiteralSite::Hinted(scalar) => hint_retypes(lit, scalar).unwrap_or(lit),
+            _ => lit,
+        };
+        out.push_str(&literal_to_wgsl(lit, precision));
     }
 
-    /// A value operand of `select`, which must share one concrete type with
-    /// the other: an uncached literal takes its typed form (a bound one's
-    /// `let` carries the type, and its name keeps the runtime evaluation a
-    /// hazard binding exists for), under the template-list guard.
+    /// The child of `parent` in `slot`: a literal at its site, anything else rendered where it
+    /// stands.
+    fn emit_child_into(
+        &self,
+        parent: &naga::Expression,
+        slot: usize,
+        child: naga::Handle<naga::Expression>,
+        ctx: &mut FunctionCtx<'a, '_>,
+        out: &mut String,
+    ) -> Result<(), Error> {
+        let view = self.positions(ctx);
+        if let Some(lit) = inline_literal(&view, child) {
+            let site = super::literal_site::site(&view, parent, slot, lit);
+            self.push_literal_at(lit, site, out);
+            return Ok(());
+        }
+        self.emit_expr_into(child, ctx, out)
+    }
+
+    /// The render's [`Positions`].
+    pub(super) fn positions<'c, 'm>(
+        &self,
+        ctx: &'c FunctionCtx<'a, 'm>,
+    ) -> Rendered<'_, 'a, 'm, 'c> {
+        Rendered {
+            generator: self,
+            ctx,
+        }
+    }
+
+    /// A `select` arm, sharing one concrete type with the other: an uncached literal prints
+    /// typed (a bound one keeps its name, the runtime value a hazard binding exists for).
     fn push_select_arm(
         &self,
+        select: &naga::Expression,
+        slot: usize,
         arm: naga::Handle<naga::Expression>,
         ctx: &mut FunctionCtx<'a, '_>,
         out: &mut String,
@@ -1705,46 +1406,16 @@ impl<'a> Generator<'a> {
         if wrap {
             out.push('(');
         }
-        if let naga::Expression::Literal(lit) = &ctx.exprs[arm]
-            && !ctx.expr_names.contains_key(arm)
-        {
-            out.push_str(&literal_to_wgsl(*lit, &self.options.float_precision));
-        } else {
-            self.emit_expr_into(arm, ctx, out)?;
-        }
+        self.emit_child_into(select, slot, arm, ctx, out)?;
         if wrap {
             out.push(')');
         }
         Ok(())
     }
 
-    /// A builtin's value operand: typed where the call types by it alone
-    /// (`pins_alone`) and its bare form would retype the call.
-    fn push_math_arg(
-        &self,
-        h: naga::Handle<naga::Expression>,
-        pins_alone: bool,
-        ctx: &mut FunctionCtx<'a, '_>,
-        out: &mut String,
-    ) -> Result<(), Error> {
-        if pins_alone
-            && let Some(lit) = self.inline_scalar_literal(h, ctx)
-            && literal_bare_form_changes_type(lit)
-        {
-            out.push_str(&literal_to_wgsl(lit, &self.options.float_precision));
-            Ok(())
-        } else {
-            self.emit_expr_into(h, ctx, out)
-        }
-    }
-
-    /// `left op right` appended to `out` with the requested wraps and
-    /// beautify spacing; every binary emission funnels through here.  The
-    /// right operand's first byte decides the no-space guards, so it is
-    /// read once appended and the guard's byte inserted before it.
-    /// `guard_minus` wraps a bare right operand opening with `-` under a
-    /// no-space `-` (an elided splat scalar) where the plain guard would
-    /// space it.
+    /// `left op right` with the requested wraps; the no-space guards read the right operand's
+    /// first byte once appended and insert before it. `guard_minus` wraps a right operand opening
+    /// with `-` under a no-space `-` (an elided splat scalar), which the plain guard would space.
     #[allow(clippy::too_many_arguments)]
     fn push_binary(
         &self,
@@ -1787,10 +1458,8 @@ impl<'a> Generator<'a> {
             && let (Some(&oc), Some(rc)) = (op_str.as_bytes().last(), first)
             && ((oc == rc && (oc == b'-' || oc == b'/')) || (oc == b'/' && rc == b'*'))
         {
-            // No-space mode: keep the lexer from fusing `-` and `-b` into the
-            // reserved decrement, `/` and `/` into a line comment (impossible
-            // from valid IR, guarded for symmetry) or `/` and `*p` (a pointer
-            // deref) into a block-comment opener.
+            // No-space mode: `-` then `-b` would lex as the reserved `--`, `/` then `*p` as a
+            // comment opener (`//` cannot arise from valid IR).
             out.insert(start, ' ');
         }
         Ok(())
@@ -1804,11 +1473,12 @@ impl<'a> Generator<'a> {
     ) -> Result<(), Error> {
         match operand {
             Operand::Value(h) => self.emit_expr_into(h, ctx, out),
-            Operand::Typed(lit) => {
-                out.push_str(&literal_to_wgsl(lit, &self.options.float_precision));
+            Operand::Literal(lit, site) => {
+                self.push_literal_at(lit, site, out);
                 Ok(())
             }
             Operand::Hinted(h, hint) => self.emit_expr_with_scalar_hint_into(h, hint, ctx, out),
+            Operand::Concrete(h) => self.emit_concrete_into(h, ctx, out),
             Operand::Zero => {
                 out.push('0');
                 Ok(())
@@ -1816,57 +1486,147 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// The concrete scalar literal `h` inlines as (a `Literal` or an
-    /// unnamed `Constant` over one) unless already `let`-bound; every
-    /// position that pins a literal's type resolves through this so the
-    /// emitter and `literal_extract` agree.
-    fn inline_scalar_literal(
+    /// [`Operand::Concrete`]. A constructor that collapses to a swizzle names no type, so it
+    /// converts.
+    fn emit_concrete_into(
+        &self,
+        h: naga::Handle<naga::Expression>,
+        ctx: &mut FunctionCtx<'a, '_>,
+        out: &mut String,
+    ) -> Result<(), Error> {
+        use naga::Expression as E;
+        let pins = match &ctx.exprs[h] {
+            E::ZeroValue(_) | E::Splat { .. } => true,
+            E::Compose { components, .. } => !components
+                .iter()
+                .all(|&c| self.swizzle_component(c, ctx).is_some()),
+            _ => false,
+        };
+        if pins {
+            let outer = ctx.pinned_root.replace(h);
+            let text = self.emit_expr_into(h, ctx, out);
+            ctx.pinned_root = outer;
+            return text;
+        }
+        out.push_str(&self.expr_type_name(h, ctx)?);
+        out.push('(');
+        self.emit_expr_into(h, ctx, out)?;
+        out.push(')');
+        Ok(())
+    }
+
+    /// Whether `h`'s text may type as an abstract value: unbound, and built from literals that
+    /// may print bare (an extracted literal's `const` is abstract too) by bare constructors, lane
+    /// picks and the operators that keep a value abstract. An arithmetic operator types its left
+    /// operand wherever both may be abstract, so its text is concrete, but for a literal pair
+    /// the pair rule leaves bare.
+    fn may_print_abstract(
+        &self,
+        h: naga::Handle<naga::Expression>,
+        ctx: &FunctionCtx<'a, '_>,
+    ) -> bool {
+        use crate::analysis::ExprClass;
+        use naga::BinaryOperator as B;
+        use naga::Expression as E;
+        let class = ctx.classes[h];
+        if ctx.expr_names.contains_key(h)
+            || !class.any(ExprClass::CONST_CONE)
+            || class.any(ExprClass::OVERRIDE_IN_CONE)
+        {
+            return false;
+        }
+        let may = |e| self.may_print_abstract(e, ctx);
+        match ctx.exprs[h] {
+            E::Literal(lit) => {
+                !matches!(lit, naga::Literal::Bool(_))
+                    && LiteralSite::Default.bare(lit, &self.options.float_precision)
+            }
+            E::Constant(c) => self.module.constants[c].name.is_none(),
+            E::ZeroValue(ty) => matches!(self.module.types[ty].inner, naga::TypeInner::Scalar(_)),
+            // A constructor naming its type is concrete (`vec3f(1,2,3)`, an alias, a matrix).
+            E::Compose { ty, ref components } => {
+                matches!(self.module.types[ty].inner, naga::TypeInner::Vector { .. })
+                    && self
+                        .vector_ctor_name(ty, components, ctx)
+                        .is_ok_and(|(name, _)| name.len() == "vecN".len())
+                    && components.iter().all(|&c| may(c))
+            }
+            E::Splat { value, .. } => {
+                matches!(
+                    ctx.ty(h).inner_with(&self.module.types),
+                    naga::TypeInner::Vector { scalar, .. }
+                        if self.lanes_pin_scalar(&[value], *scalar, ctx)
+                ) && may(value)
+            }
+            E::Swizzle { vector: base, .. }
+            | E::AccessIndex { base, .. }
+            | E::Access { base, .. } => may(base),
+            E::Unary { op, expr } => op != naga::UnaryOperator::LogicalNot && may(expr),
+            E::Binary { op, left, right } => match op {
+                B::And | B::ExclusiveOr | B::InclusiveOr => may(left) && may(right),
+                B::ShiftLeft | B::ShiftRight => may(left),
+                // Two literals print bare unless the pair rule types the left; any other
+                // arithmetic pair has its left typed (`concrete_left`), a comparison is a bool.
+                _ if is_arithmetic_op(op) => match (
+                    self.inline_scalar_literal(left, ctx),
+                    self.inline_scalar_literal(right, ctx),
+                ) {
+                    (Some(l), Some(r)) => {
+                        !literal_pair_types_left(op, l, r, &self.options.float_precision)
+                            && may(left)
+                            && may(right)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            },
+            E::Select { accept, reject, .. } => may(accept) && may(reject),
+            E::Math {
+                fun,
+                arg,
+                arg1,
+                arg2,
+                arg3,
+            } => {
+                let args = [Some(arg), arg1, arg2, arg3];
+                !concrete_only_builtin(fun)
+                    && !super::literal_site::math_pins_first_literal(
+                        &self.positions(ctx),
+                        fun,
+                        args,
+                    )
+                    && args.into_iter().flatten().all(may)
+            }
+            _ => false,
+        }
+    }
+
+    /// [`inline_literal`] under this render.
+    pub(super) fn inline_scalar_literal(
         &self,
         h: naga::Handle<naga::Expression>,
         ctx: &FunctionCtx<'a, '_>,
     ) -> Option<naga::Literal> {
-        if ctx.expr_names.contains_key(h) {
-            return None;
-        }
-        let lit = match ctx.exprs[h] {
-            naga::Expression::Literal(lit) => lit,
-            naga::Expression::Constant(c) if self.module.constants[c].name.is_none() => {
-                match self.module.global_expressions[self.module.constants[c].init] {
-                    naga::Expression::Literal(lit) => lit,
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        };
-        (!matches!(
-            lit,
-            naga::Literal::AbstractInt(_) | naga::Literal::AbstractFloat(_)
-        ))
-        .then_some(lit)
+        inline_literal(&self.positions(ctx), h)
     }
 
-    /// `(annotation, initializer)` of a hazard `let`. A `let` initializer
-    /// pins nothing (`let a=5;` is i32), so an unextracted concrete literal
-    /// takes its typed form and everything else (extracted or named
-    /// constants, constructors, `16 + 16` for a shift amount the folder
-    /// declined) an explicit type; an abstract operand binds bare since the
-    /// default is its type, as does a bare `override` name, typed by its
-    /// declaration, and a zero value, whose text names its type itself.
+    /// `(annotation, initializer)` of a hazard binding, whose initializer pins nothing (`let a=5;`
+    /// is i32): an unextracted literal prints typed, anything else takes `: T` but an abstract
+    /// value (its default is its type), a zero value and a text naming its type (a conversion, a
+    /// typed constructor, an override-expression: [`Self::may_print_abstract`]).
     pub(super) fn const_hazard_binding_value(
         &self,
         operand: naga::Handle<naga::Expression>,
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> Result<(Option<String>, String), Error> {
-        if let naga::Expression::Literal(lit) = ctx.exprs[operand]
-            && !matches!(
-                lit,
-                naga::Literal::AbstractInt(_) | naga::Literal::AbstractFloat(_)
-            )
+        if let Some(lit) = self.inline_scalar_literal(operand, ctx)
+            && !self
+                .extracted_literals
+                .contains_key(&literal_extract_key(lit, &self.options.float_precision))
         {
-            let key = literal_extract_key(lit, &self.options.float_precision);
-            if !self.extracted_literals.contains_key(&key) {
-                return Ok((None, literal_to_wgsl(lit, &self.options.float_precision)));
-            }
+            let mut text = String::new();
+            self.push_literal_at(lit, LiteralSite::Open, &mut text);
+            return Ok((None, text));
         }
         let inner = ctx.ty(operand).inner_with(&self.module.types);
         let abstract_typed = matches!(
@@ -1877,10 +1637,9 @@ impl<'a> Generator<'a> {
             })
         );
         let annotation = if abstract_typed
-            || matches!(
-                ctx.exprs[operand],
-                naga::Expression::Override(_) | naga::Expression::ZeroValue(_)
-            ) {
+            || matches!(ctx.exprs[operand], naga::Expression::ZeroValue(_))
+            || !self.may_print_abstract(operand, ctx)
+        {
             None
         } else {
             Some(self.type_name_for_inner(inner, ctx)?)
@@ -1888,51 +1647,13 @@ impl<'a> Generator<'a> {
         Ok((annotation, self.emit_expr(operand, ctx)?))
     }
 
-    /// `lit` concretised through `expr`'s type and appended; `false`, with
-    /// nothing appended, for a concrete literal or a type pinning no scalar.
-    fn push_concretized_abstract_literal(
-        &self,
-        lit: naga::Literal,
-        expr: naga::Handle<naga::Expression>,
-        ctx: &FunctionCtx<'a, '_>,
-        out: &mut String,
-    ) -> Result<bool, Error> {
-        let inner = ctx.ty(expr).inner_with(&self.module.types);
-        match concretize_abstract_literal_via_inner(lit, inner) {
-            // Scan (`count_literals`) and emission both key on the CONCRETE
-            // form, so a hot concretized literal substitutes its extracted
-            // name; otherwise the typed form keeps the type pinned where
-            // coercion could re-derive a different one.
-            Some(ConcretizedAbstract::Lit(concrete)) => {
-                let key = literal_extract_key(concrete, &self.options.float_precision);
-                if let Some(name) = self.extracted_literals.get(&key) {
-                    out.push_str(name);
-                } else {
-                    out.push_str(&literal_to_wgsl(concrete, &self.options.float_precision));
-                }
-            }
-            // Wrapper text (`f16(0.5f)`, `i32(<huge>)`) cannot be
-            // substituted; the scan side skips counting it too.
-            Some(ConcretizedAbstract::Text(text)) => out.push_str(&text),
-            None => return Ok(false),
-        }
-        Ok(true)
-    }
-
     // MARK: Global expression emission
 
-    /// A module-scope expression (constant, override or global initializer)
-    /// through the one emitter, under a [`Generator::module_ctx`] the caller
-    /// owns: building one costs a clone of every constant name, so the
-    /// declaration sections share a single context and name each constant
-    /// in it as they go instead of rebuilding per declaration.  A root
-    /// literal keeps its suffix unless the bare spelling infers the same
-    /// concrete type: nothing pins a declaration's initializer, so `256`
-    /// would turn a `u32` constant abstract and `i32` at its next `let`.
-    /// `self_typed` additionally demands the concrete form of a root literal
-    /// or constructor - the `const` emitter drops `: T` on exactly those
-    /// shapes, and an abstract `7` or `vec2(42,43)` is then a different type
-    /// that naga's front end folds away instead of declaring.
+    /// A module-scope initializer, under a [`Generator::module_ctx`] the caller shares across its
+    /// declarations (building one clones every constant name). A root literal keeps its suffix
+    /// unless the bare form infers the same type: nothing pins an initializer (`256` would make a
+    /// `u32` constant abstract). `self_typed` types any root literal or constructor: the `const`
+    /// emitter drops `: T` on exactly those shapes, and naga folds away an abstract `vec2(42,43)`.
     pub(super) fn emit_global_expr_in(
         &self,
         expr: naga::Handle<naga::Expression>,
@@ -1952,12 +1673,11 @@ impl<'a> Generator<'a> {
         text
     }
 
-    /// Fold a narrowing cast of a const width-8 vector into a converted
-    /// constructor (`vec2<f32>(vec2<f64>(.5lf,1.5lf))` -> `vec2f(.5,1.5)`).
-    /// `None` (verbatim `target(source)` path) unless the operand is a
-    /// Compose/Splat of width-8 literals that all convert to finite target
-    /// literals - an f64->f32 overflow stays a diagnosable hard error rather
-    /// than a silent `inf` token.
+    /// A narrowing cast of a const width-8 vector folded to a converted constructor
+    /// (`vec2<f32>(vec2<f64>(.5lf,1.5lf))` -> `vec2f(.5,1.5)`): naga's frontend rejects the
+    /// verbatim form on re-parse and naga's writer prints the same, so no rung saves it
+    /// (`const_fold` folds the scalar case). `None` unless every lane is a width-8 literal
+    /// converting to a finite one: an f64 -> f32 overflow stays a hard error, not a silent `inf`.
     fn try_emit_const_width8_vector_narrow(
         &self,
         operand: naga::Handle<naga::Expression>,
@@ -1991,8 +1711,7 @@ impl<'a> Generator<'a> {
         }
         let mut s = self.type_name_for_inner(target_inner, ctx)?;
         s.push('(');
-        // Splat form when all components are bit-equal (`-0` stays distinct
-        // from `0`).
+        // Splat form when every lane is bit-equal (`-0` is not `0`).
         let all_same =
             converted.len() > 1 && converted.iter().all(|l| literal_bit_eq(l, &converted[0]));
         if all_same {
@@ -2015,6 +1734,48 @@ impl<'a> Generator<'a> {
 
     // MARK: Type helpers
 
+    /// `ty` spelled at `len` for the alias plan, with the handles its structural spelling nests.
+    fn note_type_use(
+        &self,
+        ty: naga::Handle<naga::Type>,
+        len: usize,
+        ctx: &mut FunctionCtx<'a, '_>,
+    ) {
+        ctx.note_type(ty, len, len == self.type_spelled_len(ty));
+        for (h, l) in self.nested_type_uses(ty) {
+            ctx.note_type(h, l, true);
+        }
+    }
+
+    /// The handles `inner`'s structural spelling nests, an array's, pointer's or binding array's
+    /// base down to a named type, each with the bytes it spells without an alias: an alias pays
+    /// inside `array<..>` or `ptr<..>` as at any site, and the plan hears of those uses only from
+    /// the spelling site (the spelling itself is a function of the alias table).
+    fn nested_in(&self, inner: &naga::TypeInner, out: &mut Vec<(naga::Handle<naga::Type>, usize)>) {
+        let (naga::TypeInner::Array { base, .. }
+        | naga::TypeInner::Pointer { base, .. }
+        | naga::TypeInner::BindingArray { base, .. }) = *inner
+        else {
+            return;
+        };
+        out.push((base, self.type_spelled_len(base)));
+        if !self.type_names.contains_key(base) {
+            self.nested_in(&self.module.types[base].inner, out);
+        }
+    }
+
+    /// [`Self::nested_in`] of a handle; nothing under an alias, which spells no structure.
+    pub(super) fn nested_type_uses(
+        &self,
+        ty: naga::Handle<naga::Type>,
+    ) -> Vec<(naga::Handle<naga::Type>, usize)> {
+        let mut out = Vec::new();
+        if !self.type_names.contains_key(ty) {
+            self.nested_in(&self.module.types[ty].inner, &mut out);
+        }
+        out
+    }
+
     /// WGSL name of `inner`, through the alias table.
     pub(super) fn type_name_for_inner(
         &self,
@@ -2023,7 +1784,13 @@ impl<'a> Generator<'a> {
     ) -> Result<String, Error> {
         // The group's first handle carries its alias, if any.
         if let Some(&h) = self.inner_to_first.get(inner) {
-            ctx.note_type(h, self.type_spelled_len(h));
+            self.note_type_use(h, self.type_spelled_len(h), ctx);
+        } else {
+            let mut nested = Vec::new();
+            self.nested_in(inner, &mut nested);
+            for (h, l) in nested {
+                ctx.note_type(h, l, true);
+            }
         }
         let res = naga::proc::TypeResolution::Value(inner.clone());
         type_resolution_name(
@@ -2035,7 +1802,6 @@ impl<'a> Generator<'a> {
         )
     }
 
-    /// WGSL name of `expr`'s resolved type.
     pub(super) fn expr_type_name(
         &self,
         expr: naga::Handle<naga::Expression>,
@@ -2052,14 +1818,13 @@ impl<'a> Generator<'a> {
         self.type_spelled_len[ty.index()] as usize
     }
 
-    /// [`Self::type_ref`] in a function's text, noted for the alias plan
-    /// of the render that ships.
+    /// [`Self::type_ref`] in a function's text, noted for the alias plan of the shipped render.
     pub(super) fn spell_type(
         &self,
         ty: naga::Handle<naga::Type>,
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> Result<String, Error> {
-        ctx.note_type(ty, self.type_spelled_len(ty));
+        self.note_type_use(ty, self.type_spelled_len(ty), ctx);
         self.type_ref(ty)
     }
 
@@ -2069,13 +1834,18 @@ impl<'a> Generator<'a> {
         ctx: &mut FunctionCtx<'a, '_>,
         out: &mut String,
     ) -> Result<(), Error> {
-        ctx.note_type(ty, self.type_spelled_len(ty));
+        self.note_type_use(ty, self.type_spelled_len(ty), ctx);
         self.push_type_ref(ty, out)
     }
 
     /// [`Self::type_ref`] in a declaration, noted likewise.
     pub(super) fn declare_type(&mut self, ty: naga::Handle<naga::Type>) -> Result<String, Error> {
-        self.type_uses.note(ty, self.type_spelled_len[ty.index()]);
+        self.type_uses
+            .note(ty, self.type_spelled_len[ty.index()], true);
+        for (h, l) in self.nested_type_uses(ty) {
+            self.type_uses
+                .note(h, u32::try_from(l).unwrap_or(u32::MAX), true);
+        }
         self.type_ref(ty)
     }
 
@@ -2112,12 +1882,20 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    /// The zero a converting position takes (the trailing return of a body that never falls
+    /// through): a scalar's literal as the site spells it, anything else `T()`.
     pub(super) fn zero_value(
         &self,
         ty: naga::Handle<naga::Type>,
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> Result<String, Error> {
         let mut out = String::new();
+        if let naga::TypeInner::Scalar(s) = self.module.types[ty].inner
+            && let Some(lit) = scalar_zero_literal(s)
+        {
+            self.push_literal_at(lit, LiteralSite::Default, &mut out);
+            return Ok(out);
+        }
         self.zero_value_into(ty, ctx, &mut out)?;
         Ok(out)
     }
@@ -2139,12 +1917,9 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
-    /// Append `:<type>` (WGSL zero-initialises an uninitialised local) or
-    /// `=<zero-literal>` after `var <name>`, no trailing `;`, whichever
-    /// renders shorter: `=0i` beats `:i32`, `:bool` beats `=false`,
-    /// composites favour the annotation, and a short alias (`:j`) can
-    /// undercut even `=0i`, so lengths are compared rather than assumed.
-    /// Every zero-init `var` routes here so the choice never drifts.
+    /// The shorter zero-init tail after `var <name>`: `:<type>` (WGSL zero-initialises a local) or
+    /// `=<zero literal>`, compared since an alias (`:j`) can undercut `=0u`; no `;`. The
+    /// declaration takes its initializer's default type, an open site: `var n=0;` is an i32.
     pub(super) fn emit_zero_init_tail(
         &mut self,
         ty: naga::Handle<naga::Type>,
@@ -2153,51 +1928,57 @@ impl<'a> Generator<'a> {
         let type_str = self.type_ref(ty)?;
         let mut unaliased = self.type_spelled_len(ty);
         if let naga::TypeInner::Scalar(s) = self.module.types[ty].inner {
-            let zlit = scalar_zero(s.kind, s.width);
-            // Without an alias the literal is what the site would spell:
-            // what an alias competes with.
+            let zlit = match scalar_zero_literal(s) {
+                Some(lit) => {
+                    let mut text = String::new();
+                    self.push_literal_at(lit, LiteralSite::Open, &mut text);
+                    text
+                }
+                None => scalar_zero(s.kind, s.width).to_owned(),
+            };
+            // Unaliased, the site would spell the literal: what an alias competes with.
             unaliased = unaliased.min(zlit.len());
             if zlit.len() < type_str.len() {
-                ctx.note_type(ty, unaliased);
+                self.note_type_use(ty, unaliased, ctx);
                 self.push_assign();
-                self.out.push_str(zlit);
+                self.out.push_str(&zlit);
                 return Ok(());
             }
         }
-        ctx.note_type(ty, unaliased);
+        self.note_type_use(ty, unaliased, ctx);
         self.push_colon();
         self.out.push_str(&type_str);
         Ok(())
     }
 
-    /// Constructor name for a vector `Compose`: the rendered type name, or
-    /// bare `vecN` when that is strictly shorter AND a component pins the
-    /// element type - a non-literal whose concrete scalar equals it, or a
-    /// literal whose bare form re-infers it (float-shaped -> f32, any integer
-    /// -> i32, per [`literal_bare_form_pins_scalar`]); `vec2u(4,1)` cannot
-    /// drop its `u`.
-    ///
-    /// The non-literal arm relies on the pinning component rendering TYPED.
-    /// An unnamed literal-init `Constant` resolves to the right scalar yet
-    /// emits its bare token, so it cannot be the sole pinner - and never is,
-    /// because `const_fold` runs first and folds every all-constant
-    /// `Compose`, so a surviving vector has a runtime component (`ZeroValue`
-    /// emits typed either way).  A pass that leaves an unnamed const as the
-    /// only non-literal component must revisit this gate.
-    ///
-    /// Returns the name and the bytes the site spells without an alias of
-    /// the type (the bare form where it applies), for the alias plan.
+    /// A vector `Compose`'s constructor and the length the site spells without an alias (for the
+    /// alias plan): bare `vecN` when shorter and a lane pins the element type, else the type's name
+    /// (`vec2u(4,1)` keeps its `u`).
     fn vector_ctor_name(
         &self,
         ty: naga::Handle<naga::Type>,
         components: &[naga::Handle<naga::Expression>],
         ctx: &FunctionCtx<'a, '_>,
     ) -> Result<(String, usize), Error> {
+        let pins = match self.module.types[ty].inner {
+            naga::TypeInner::Vector { scalar, .. } => {
+                self.lanes_pin_scalar(components, scalar, ctx)
+            }
+            _ => false,
+        };
+        self.vector_ctor_name_pinned(ty, pins)
+    }
+
+    /// [`Self::vector_ctor_name`] where the caller knows whether a lane pins the scalar.
+    fn vector_ctor_name_pinned(
+        &self,
+        ty: naga::Handle<naga::Type>,
+        pins: bool,
+    ) -> Result<(String, usize), Error> {
         let type_str = self.type_ref(ty)?;
         let mut unaliased = self.type_spelled_len(ty);
-        if let naga::TypeInner::Vector { size, scalar } = self.module.types[ty].inner {
+        if let naga::TypeInner::Vector { size, .. } = self.module.types[ty].inner {
             let bare = format!("vec{}", super::syntax::vector_size_num(size));
-            let pins = self.lanes_pin_scalar(components, scalar, ctx);
             if pins {
                 unaliased = unaliased.min(bare.len());
             }
@@ -2208,7 +1989,10 @@ impl<'a> Generator<'a> {
         Ok((type_str, unaliased))
     }
 
-    /// Whether a component of a bare `vecN(...)` re-infers `scalar`.
+    /// Whether a lane of a bare `vecN(..)` re-infers `scalar`: a literal by its bare form, any
+    /// other lane by printing typed. An unnamed literal `Constant` passes yet prints bare; naga's
+    /// frontend names every constant it keeps and no pass makes one, so a pass that does must
+    /// revisit this.
     fn lanes_pin_scalar(
         &self,
         components: &[naga::Handle<naga::Expression>],
@@ -2223,9 +2007,8 @@ impl<'a> Generator<'a> {
         })
     }
 
-    /// [`Self::vector_ctor_name`] for a `Splat` of `value`: through the
-    /// vector's handle where the arena has one (the alias plan's), else
-    /// by its shape alone.
+    /// [`Self::vector_ctor_name`] for a `Splat` of `value`: through the vector's type handle where
+    /// the arena has one (the alias plan's), else by its shape alone.
     fn splat_ctor_name(
         &self,
         expr: naga::Handle<naga::Expression>,
@@ -2239,7 +2022,7 @@ impl<'a> Generator<'a> {
         };
         if let Some(h) = handle {
             let (name, unaliased) = self.vector_ctor_name(h, &[value], ctx)?;
-            ctx.note_type(h, unaliased);
+            self.note_type_use(h, unaliased, ctx);
             return Ok(name);
         }
         if let naga::TypeInner::Vector { size, scalar } = *inner
@@ -2250,37 +2033,37 @@ impl<'a> Generator<'a> {
         self.type_name_for_inner(inner, ctx)
     }
 
-    /// `array(...)` for an array `Compose` when shorter than the full/aliased
-    /// `array<T,N>` and inference is guaranteed to reproduce `base`: naga
-    /// takes the element type from the FIRST component (after leaf-scalar
-    /// consensus), and a bare abstract literal there would re-infer
-    /// (`array<u32,2>(1,2)` -> `array<i32,2>`, a silent retype), so that
-    /// component must be a `Compose`/`ZeroValue`/`Constant`/`Override` of
-    /// exactly `base`, which always emits concretely typed.  Under an
-    /// ALIASED `base` only a first component the text spells as `D(a,b,..)`
-    /// or `D()` will do: naga keeps an alias as a named type, and a splat
-    /// or a swizzle re-parses to the anonymous `vec4f` (its value's type),
-    /// so `array(D(1),D())` is an `array<vec4f,2>` where `array(D(x,x,x,x),
-    /// D())` and a declared `array<D,2>` are not - two types one `var` or
-    /// parameter cannot take both of.  Rewrites the constructor name only,
-    /// never a type annotation.
+    /// Whether `array(..)` re-infers an array `Compose`'s type: naga takes the element type from
+    /// the first component, so it must print concretely typed as exactly `base` (a bare literal
+    /// re-infers: `array<u32,2>(1,2)` -> `array<i32,2>`). An aliased non-struct `base` needs a
+    /// first component the text spells `D(a,b,..)` or `D()`: naga keeps an alias a named type, but
+    /// a splat or swizzle re-parses to the anonymous `vec4f`, so `array(D(1),D())` is an
+    /// `array<vec4f,2>`, not the `array<D,2>` a `var` or parameter declares. Returns the verdict
+    /// and the plain rule's, what the site does with no alias for the element type.
     fn array_ctor_pins(
         &self,
         ty: naga::Handle<naga::Type>,
         components: &[naga::Handle<naga::Expression>],
         ctx: &FunctionCtx<'a, '_>,
-    ) -> bool {
+    ) -> (bool, bool) {
         let naga::TypeInner::Array { base, .. } = self.module.types[ty].inner else {
-            return false;
+            return (false, false);
         };
         let arena = ctx.exprs;
+        let plain = components.first().is_some_and(|&c| match &arena[c] {
+            naga::Expression::Compose { ty: cty, .. } => *cty == base,
+            naga::Expression::ZeroValue(zty) => *zty == base,
+            naga::Expression::Constant(h) => self.module.constants[*h].ty == base,
+            naga::Expression::Override(h) => self.module.overrides[*h].ty == base,
+            _ => false,
+        });
         if self.type_names.contains_key(base)
             && !matches!(
                 self.module.types[base].inner,
                 naga::TypeInner::Struct { .. }
             )
         {
-            return components.first().is_some_and(|&c| match &arena[c] {
+            let pins = components.first().is_some_and(|&c| match &arena[c] {
                 naga::Expression::ZeroValue(zty) => *zty == base,
                 naga::Expression::Compose {
                     ty: cty,
@@ -2288,19 +2071,13 @@ impl<'a> Generator<'a> {
                 } => *cty == base && !self.compose_spells_a_value(lanes, ctx),
                 _ => false,
             });
+            return (pins, plain);
         }
-        components.first().is_some_and(|&c| match &arena[c] {
-            naga::Expression::Compose { ty: cty, .. } => *cty == base,
-            naga::Expression::ZeroValue(zty) => *zty == base,
-            naga::Expression::Constant(h) => self.module.constants[*h].ty == base,
-            naga::Expression::Override(h) => self.module.overrides[*h].ty == base,
-            _ => false,
-        })
+        (plain, plain)
     }
 
-    /// A vector `Compose` the text spells as a splat (`D(1)`) or as a
-    /// swizzle of one base (`v.xyz`): a value of the vector type, not a
-    /// constructor naming it.
+    /// Whether the text spells a vector `Compose` as a splat (`D(1)`) or a swizzle (`v.xyz`): a
+    /// value of the vector type, not a constructor naming it.
     fn compose_spells_a_value(
         &self,
         lanes: &[naga::Handle<naga::Expression>],
@@ -2319,12 +2096,221 @@ impl<'a> Generator<'a> {
         splat || swizzle
     }
 
-    /// Collapse maximal runs of >=2 equal adjacent scalar components into
-    /// sub-vector splats (`vec4f(0,0,0,2)` -> `vec4f(vec3f(),2)`); `None`
-    /// without a run of length `2..N`, and the caller keeps the result only
-    /// when strictly shorter.  Run members are equal under [`exprs_splat_eq`]
-    /// (bit pattern / handle identity), so one shared value reproduces the
-    /// same lanes, and a sub-vector constructor is postfix-safe.
+    /// A vector constructor naga's evaluator would mis-read nested (`FunctionCtx::flat_composes`),
+    /// spelled lane by lane; `false`, with nothing written, when no component expands.
+    fn emit_flat_const_compose(
+        &self,
+        expr: naga::Handle<naga::Expression>,
+        ty: naga::Handle<naga::Type>,
+        components: &[naga::Handle<naga::Expression>],
+        ctx: &mut FunctionCtx<'a, '_>,
+        out: &mut String,
+    ) -> Result<bool, Error> {
+        let naga::TypeInner::Vector { scalar, .. } = self.module.types[ty].inner else {
+            return Ok(false);
+        };
+        if scalar.is_abstract() {
+            return Ok(false);
+        }
+        let raw = ctx.flat_composes[expr.index()] & super::core::FLAT_RAW != 0;
+        let mut lanes = Vec::with_capacity(4);
+        let mut expanded = false;
+        for &c in components {
+            expanded |= self.push_const_lanes(c, raw, ctx, &mut lanes);
+        }
+        if !expanded {
+            return Ok(false);
+        }
+        // A bare zero pins nothing; an evaluated literal pins as its bare form does.
+        let (name, unaliased) = if ctx.pinned_root == Some(expr) {
+            (self.type_ref(ty)?, self.type_spelled_len(ty))
+        } else {
+            let pins = lanes.iter().any(|lane| match *lane {
+                FlatLane::Expr(h) | FlatLane::Lane(h, _) => {
+                    self.lanes_pin_scalar(&[h], scalar, ctx)
+                }
+                FlatLane::Zero => false,
+                FlatLane::Literal(lit) => {
+                    literal_bare_form_pins_scalar(lit, scalar, &self.options.float_precision)
+                }
+            });
+            self.vector_ctor_name_pinned(ty, pins)?
+        };
+        self.note_type_use(ty, unaliased, ctx);
+        out.push_str(&name);
+        self.push_flat_lanes(&lanes, scalar.kind, ctx, out)?;
+        Ok(true)
+    }
+
+    /// A flat constructor's parenthesised arguments; a zero lane is the bare zero of `kind`.
+    fn push_flat_lanes(
+        &self,
+        lanes: &[FlatLane],
+        kind: naga::ScalarKind,
+        ctx: &mut FunctionCtx<'a, '_>,
+        out: &mut String,
+    ) -> Result<(), Error> {
+        out.push('(');
+        let sep = self.comma_sep();
+        for (i, lane) in lanes.iter().enumerate() {
+            if i > 0 {
+                out.push_str(sep);
+            }
+            match *lane {
+                FlatLane::Expr(h) => self.emit_constructor_arg_into(h, ctx, out)?,
+                FlatLane::Zero if kind == naga::ScalarKind::Bool => out.push_str("false"),
+                FlatLane::Zero => out.push('0'),
+                FlatLane::Literal(lit) => self.push_literal_at(lit, LiteralSite::Lane, out),
+                FlatLane::Lane(h, i) => {
+                    self.emit_postfix_base_into(h, ctx, out)?;
+                    out.push('.');
+                    out.push(char::from(b"xyzw"[usize::from(i)]));
+                }
+            }
+        }
+        out.push(')');
+        Ok(())
+    }
+
+    /// The lanes component `c` gives a constant vector constructor: a zero per lane of a zero
+    /// vector, a `Splat`'s operand per lane, a `Compose`'s components' lanes, else the lanes
+    /// `const_fold`'s evaluator computes. A vector left over stays whole where naga reads it nested
+    /// right (`raw` false: an index or swizzle flattens what it computes; or behind a binding that
+    /// cuts the evaluation) and spells its members where naga reads raw components. `true` when
+    /// `c` expanded.
+    fn push_const_lanes(
+        &self,
+        c: naga::Handle<naga::Expression>,
+        raw: bool,
+        ctx: &mut FunctionCtx<'a, '_>,
+        lanes: &mut Vec<FlatLane>,
+    ) -> bool {
+        use naga::Expression as E;
+        let naga::TypeInner::Vector { size, .. } = *ctx.ty(c).inner_with(&self.module.types) else {
+            lanes.push(FlatLane::Expr(c));
+            return false;
+        };
+        let size = size as usize;
+        let bound = ctx.expr_names.contains_key(c);
+        if bound && self.binding_cuts(ctx) {
+            lanes.push(FlatLane::Expr(c));
+            return false;
+        }
+        match &ctx.exprs[c] {
+            E::ZeroValue(_) => lanes.extend(std::iter::repeat_n(FlatLane::Zero, size)),
+            E::Constant(h)
+                if matches!(
+                    self.module.global_expressions[self.module.constants[*h].init],
+                    E::ZeroValue(_)
+                ) =>
+            {
+                lanes.extend(std::iter::repeat_n(FlatLane::Zero, size));
+            }
+            // A module-scope `const`, which naga's evaluation sees through.
+            _ if bound => {
+                if !raw {
+                    lanes.push(FlatLane::Expr(c));
+                    return false;
+                }
+                lanes.extend((0..size).map(|i| FlatLane::Lane(c, i as u8)));
+            }
+            E::Splat { value, .. } => {
+                lanes.extend(std::iter::repeat_n(FlatLane::Expr(*value), size));
+            }
+            E::Compose { components, .. } => {
+                for &sub in components {
+                    self.push_const_lanes(sub, raw, ctx, lanes);
+                }
+            }
+            _ => match crate::passes::const_fold::const_vector_lanes(
+                self.module,
+                self.const_tables(),
+                ctx.exprs,
+                &mut ctx.lane_memo,
+                c,
+            )
+            .filter(|lits| lits.len() == size && lits.iter().all(|&l| literal_is_finite(l)))
+            {
+                Some(lits) => lanes.extend(lits.into_iter().map(FlatLane::Literal)),
+                None if !raw || self.binding_cuts(ctx) && self.cone_holds_binding(c, ctx) => {
+                    lanes.push(FlatLane::Expr(c));
+                    return false;
+                }
+                None => self.push_member_lanes(c, size, ctx, lanes),
+            },
+        }
+        true
+    }
+
+    /// Lanes of a vector the evaluator could not compute (an override, an unmodelled builtin): a
+    /// swizzle picks from its base's lanes, any other vector prints per member (`normalize(v).x`).
+    fn push_member_lanes(
+        &self,
+        c: naga::Handle<naga::Expression>,
+        size: usize,
+        ctx: &mut FunctionCtx<'a, '_>,
+        lanes: &mut Vec<FlatLane>,
+    ) {
+        if let naga::Expression::Swizzle {
+            vector, pattern, ..
+        } = ctx.exprs[c]
+        {
+            let mut base = Vec::with_capacity(4);
+            let base_size = match ctx.ty(vector).inner_with(&self.module.types) {
+                naga::TypeInner::Vector { size, .. } => *size as usize,
+                _ => 0,
+            };
+            let picked =
+                self.push_const_lanes(vector, true, ctx, &mut base) && base.len() == base_size;
+            lanes.extend(pattern[..size].iter().map(|&p| match picked {
+                true => base[p as usize],
+                false => FlatLane::Lane(vector, p as u8),
+            }));
+            return;
+        }
+        lanes.extend((0..size).map(|i| FlatLane::Lane(c, i as u8)));
+    }
+
+    /// Whether a bound name stops naga evaluating what reads it: in a function body, where a `let`
+    /// of a constant cone is a `var` wherever `let`s do not cut ([`Self::let_is_transparent`]). A
+    /// module-scope name is a `const`, which never cuts.
+    pub(super) fn binding_cuts(&self, ctx: &FunctionCtx<'a, '_>) -> bool {
+        matches!(ctx.types, super::core::ExprTypes::Function(_))
+    }
+
+    /// Whether naga's pipeline-time evaluation (`process_overrides`) sees through a `let`: in a
+    /// module that declares an override it re-evaluates every function expression, a `let`'s
+    /// readers included, so a constant cone binds as a `var` to stay runtime.
+    pub(super) fn let_is_transparent(&self) -> bool {
+        !self.module.overrides.is_empty()
+    }
+
+    /// Whether the text of `c` reads a bound name: rendering stops at the first one down each path.
+    fn cone_holds_binding(
+        &self,
+        c: naga::Handle<naga::Expression>,
+        ctx: &FunctionCtx<'a, '_>,
+    ) -> bool {
+        let mut stack = vec![c];
+        let mut seen = crate::handle_set::HandleSet::default();
+        while let Some(h) = stack.pop() {
+            let mut bound = false;
+            crate::ir::visit::visit_expression_children(&ctx.exprs[h], |child| {
+                if ctx.expr_names.contains_key(child) {
+                    bound = true;
+                } else if seen.insert(child) {
+                    stack.push(child);
+                }
+            });
+            if bound {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Runs of equal scalar lanes as sub-vector splats (`vec4f(0,0,0,2)` -> `vec4f(vec3f(),2)`);
+    /// `None` without a run of `2..N` lanes. The caller keeps it only when strictly shorter.
     fn try_subsplat_compose(
         &self,
         ty: naga::Handle<naga::Type>,
@@ -2389,7 +2375,7 @@ impl<'a> Generator<'a> {
         } else {
             self.vector_ctor_name(ty, components, ctx)?
         };
-        ctx.note_type(ty, unaliased);
+        self.note_type_use(ty, unaliased, ctx);
         let sep = self.comma_sep();
         Ok(Some(format!("{name}({})", parts.join(sep))))
     }
@@ -2430,8 +2416,7 @@ impl<'a> Generator<'a> {
             .map(|m| m.name.clone().unwrap_or_else(|| format!("m{}", index)))
     }
 
-    /// The WGSL component letter (`x`..`w`) for `index` when `resolution`
-    /// is a vector or a pointer to one; `.x` is one byte shorter than `[0]`.
+    /// `x`..`w` for `index` into a vector or a pointer to one (`.x` beats `[0]`).
     fn component_letter_of(
         &self,
         resolution: &naga::proc::TypeResolution,
@@ -2452,10 +2437,33 @@ impl<'a> Generator<'a> {
         is_vec.then(|| COMPONENTS[index as usize])
     }
 
-    /// Append an `AccessIndex`'s suffix - struct field, vector component or
-    /// numeric index - to an already-rendered base.  Shared by the lvalue and
-    /// rvalue emitters: a place and a read of it must spell the same access,
-    /// or a store lands where its matching load does not.
+    /// An `Access` suffix, shared by place and value: a literal lane of a vector as its member
+    /// ([`literal_vector_lane`]), which also leaves naga's pipeline-time evaluation no index
+    /// literal to split the `Emit` range it mis-remaps; else `[index]`.
+    fn push_access_into(
+        &self,
+        base: naga::Handle<naga::Expression>,
+        index: naga::Handle<naga::Expression>,
+        ctx: &mut FunctionCtx<'a, '_>,
+        out: &mut String,
+    ) -> Result<(), Error> {
+        let types = &self.module.types;
+        if let Some(lane) = self
+            .inline_scalar_literal(index, ctx)
+            .and_then(|lit| literal_vector_lane(ctx.ty(base).inner_with(types), types, lit))
+        {
+            out.push('.');
+            out.push(Self::SWIZZLE_LETTERS[lane as usize]);
+            return Ok(());
+        }
+        out.push('[');
+        self.emit_expr_into(index, ctx, out)?;
+        out.push(']');
+        Ok(())
+    }
+
+    /// An `AccessIndex` suffix (`.field`, `.x` or `[i]`), shared by place and value so a store and
+    /// its load spell the same access.
     fn push_access_index(
         &self,
         out: &mut String,
@@ -2496,10 +2504,8 @@ impl<'a> Generator<'a> {
 
     const SWIZZLE_LETTERS: [char; 4] = ['x', 'y', 'z', 'w'];
 
-    /// The free [`swizzle_component`] with the emitter's binding rule: a
-    /// bound component renders as its name, which no swizzle absorbs.  The
-    /// base is the first spelling of its value, so lanes read off twins of
-    /// one vector fold as lanes of that vector.
+    /// [`swizzle_component`] under the emitter's binding rule (a bound lane prints its name), its
+    /// base mapped to its value's first spelling so lanes of twins group as one vector's.
     fn swizzle_component(
         &self,
         handle: naga::Handle<naga::Expression>,
@@ -2514,11 +2520,9 @@ impl<'a> Generator<'a> {
         Some((ctx.twins.first_of(base).unwrap_or(base), idx))
     }
 
-    /// The base an uncached identity-swizzle `Compose` (`vecN(b.0,..,b.N-1)`)
-    /// collapses to, for loose positions (comma-delimited arguments with
-    /// nothing appended) that emit it without the postfix wrap the general
-    /// collapse applies.  Must agree with the identity branch of
-    /// [`Self::try_compose_as_full_swizzle`].
+    /// The base an uncached identity-swizzle `Compose` (`vecN(b.x,..)`) collapses to as an
+    /// argument, where nothing is appended and no postfix wrap applies; must agree with the
+    /// identity branch of [`Self::try_compose_as_full_swizzle`].
     fn compose_identity_collapse_base(
         &self,
         expr: naga::Handle<naga::Expression>,
@@ -2556,9 +2560,8 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// A vector `Compose` as a bare swizzle: `vec3f(v.x,v.y,v.z)` -> `v.xyz`,
-    /// and the identity over a same-size vector -> `v`; `false`, with
-    /// nothing appended, for any other shape.
+    /// A vector `Compose` as a swizzle (`vec3f(v.x,v.y,v.z)` -> `v.xyz`, an identity over a
+    /// same-size vector -> `v`); `false`, with nothing appended, for any other shape.
     fn try_compose_as_full_swizzle(
         &self,
         components: &[naga::Handle<naga::Expression>],
@@ -2592,9 +2595,8 @@ impl<'a> Generator<'a> {
             && pattern.len() == src_n
             && pattern.iter().enumerate().all(|(i, &idx)| idx == i as u32)
         {
-            // The substituted text replaces the whole Compose, so the parent
-            // cannot see an operator expression; an uncached
-            // Binary/Unary/Select base keeps its parens.
+            // The base replaces the whole `Compose`, which its parent did not parenthesise, so an
+            // operator base keeps the postfix parens.
             self.emit_postfix_base_into(base, ctx, out)?;
             return Ok(true);
         }
@@ -2607,9 +2609,8 @@ impl<'a> Generator<'a> {
         Ok(true)
     }
 
-    /// Write the components to `s`, collapsing consecutive same-base swizzle
-    /// components into one swizzle (`v.x,v.y` -> `v.xy`); `false`, with
-    /// nothing written, when no group forms.
+    /// The components with each run of same-base lanes as one swizzle (`v.x,v.y` -> `v.xy`);
+    /// `false`, with nothing written, when no run forms.
     fn emit_compose_grouped(
         &self,
         s: &mut String,
@@ -2698,24 +2699,9 @@ impl<'a> Generator<'a> {
 
     // MARK: Scalar hinting
 
-    /// Scalar of `expr`'s scalar/vector type, for concretising a literal
-    /// child.
-    pub(super) fn expr_scalar_hint(
-        &self,
-        expr: naga::Handle<naga::Expression>,
-        ctx: &FunctionCtx<'a, '_>,
-    ) -> Option<naga::Scalar> {
-        match ctx.ty(expr).inner_with(&self.module.types) {
-            naga::TypeInner::Scalar(s) => Some(*s),
-            naga::TypeInner::Vector { scalar, .. } => Some(*scalar),
-            _ => None,
-        }
-    }
-
-    /// `expr` with every bare literal in it forced to `hint`'s TYPED
-    /// spelling, for positions naga's lowerer gives no abstract coercion
-    /// (the `rayQueryGenerateIntersection` hit_t slot, subgroup-op operands),
-    /// where a bare literal would re-concretize to i32.
+    /// `expr` with its bare literals (through `+`/`-`) typed as `hint`, for a position naga's
+    /// lowerer gives no expected type (`rayQueryGenerateIntersection`'s `hit_t`, a subgroup
+    /// operand), where a bare `1` would concretize to i32.
     pub(super) fn emit_expr_with_scalar_hint_into(
         &self,
         expr: naga::Handle<naga::Expression>,
@@ -2758,22 +2744,9 @@ impl<'a> Generator<'a> {
                         false,
                     );
                 }
-                naga::Expression::Literal(lit) => {
-                    if let Some(concrete) = self.concretize_abstract_literal_for_scalar(lit, scalar)
-                    {
-                        out.push_str(&concrete);
-                        return Ok(());
-                    }
-                }
-                naga::Expression::Constant(h) => {
-                    let c = &self.module.constants[h];
-                    if c.name.is_none()
-                        && let naga::Expression::Literal(lit) =
-                            self.module.global_expressions[c.init]
-                        && let Some(concrete) =
-                            self.concretize_abstract_literal_for_scalar(lit, scalar)
-                    {
-                        out.push_str(&concrete);
+                naga::Expression::Literal(_) | naga::Expression::Constant(_) => {
+                    if let Some(lit) = self.inline_scalar_literal(expr, ctx) {
+                        self.push_literal_at(lit, LiteralSite::Hinted(scalar), out);
                         return Ok(());
                     }
                 }
@@ -2781,67 +2754,6 @@ impl<'a> Generator<'a> {
             }
         }
         self.emit_expr_into(expr, ctx, out)
-    }
-
-    fn concretize_abstract_literal_for_scalar(
-        &self,
-        lit: naga::Literal,
-        target: naga::Scalar,
-    ) -> Option<String> {
-        use naga::Literal as L;
-
-        let concrete = match lit {
-            L::I32(v) => match (target.kind, target.width) {
-                (naga::ScalarKind::Uint, 4) if v >= 0 => Some(L::U32(v as u32)),
-                (naga::ScalarKind::Sint, 4) => Some(L::I32(v)),
-                _ => None,
-            },
-            L::I64(v) => match (target.kind, target.width) {
-                (naga::ScalarKind::Uint, 8) if v >= 0 => Some(L::U64(v as u64)),
-                (naga::ScalarKind::Sint, 8) => Some(L::I64(v)),
-                _ => None,
-            },
-            L::U32(v) => match (target.kind, target.width) {
-                (naga::ScalarKind::Sint, 4) if v <= i32::MAX as u32 => Some(L::I32(v as i32)),
-                (naga::ScalarKind::Uint, 4) => Some(L::U32(v)),
-                _ => None,
-            },
-            L::U64(v) => match (target.kind, target.width) {
-                (naga::ScalarKind::Sint, 8) if v <= i64::MAX as u64 => Some(L::I64(v as i64)),
-                (naga::ScalarKind::Uint, 8) => Some(L::U64(v)),
-                _ => None,
-            },
-            // A concrete float matching the hint still needs the TYPED
-            // spelling: the default path renders `10.0` as `10`, which
-            // re-parses as a float only under abstract coercion, and a hinted
-            // position has none.
-            L::F32(v) if target == naga::Scalar::F32 => Some(L::F32(v)),
-            L::F64(v) if target == naga::Scalar::F64 => Some(L::F64(v)),
-            L::F16(v) if target == naga::Scalar::F16 => Some(L::F16(v)),
-            L::AbstractInt(v) => match (target.kind, target.width) {
-                (naga::ScalarKind::Sint, 4) => i32::try_from(v).ok().map(L::I32),
-                (naga::ScalarKind::Sint, 8) => Some(L::I64(v)),
-                (naga::ScalarKind::Uint, 4) => u32::try_from(v).ok().map(L::U32),
-                (naga::ScalarKind::Uint, 8) => u64::try_from(v).ok().map(L::U64),
-                (naga::ScalarKind::Float, 2) => return Some(format!("f16({}f)", v as f32)),
-                (naga::ScalarKind::Float, 4) => Some(L::F32(v as f32)),
-                (naga::ScalarKind::Float, 8) => Some(L::F64(v as f64)),
-                _ => None,
-            },
-            L::AbstractFloat(v) => match (target.kind, target.width) {
-                (naga::ScalarKind::Float, 2) => return Some(format!("f16({}f)", v as f32)),
-                (naga::ScalarKind::Float, 4) => Some(L::F32(v as f32)),
-                (naga::ScalarKind::Float, 8) => Some(L::F64(v)),
-                (naga::ScalarKind::Sint, 4) => Some(L::I32(v as i32)),
-                (naga::ScalarKind::Sint, 8) => Some(L::I64(v as i64)),
-                (naga::ScalarKind::Uint, 4) => Some(L::U32(v as u32)),
-                (naga::ScalarKind::Uint, 8) => Some(L::U64(v as u64)),
-                _ => None,
-            },
-            _ => return None,
-        }?;
-
-        Some(literal_to_wgsl(concrete, &self.options.float_precision))
     }
 }
 
@@ -2865,8 +2777,7 @@ const PREC_UNARY: u8 = 11;
 
 // MARK: Binary-operator rendering
 
-/// Precedence level, higher binds tighter; ties and the non-associative
-/// grammar levels are the caller's job.
+/// Higher binds tighter; ties and the non-associative grammar levels are the caller's job.
 fn binary_precedence(op: naga::BinaryOperator) -> u8 {
     use naga::BinaryOperator as B;
     match op {
@@ -2907,10 +2818,8 @@ fn binary_op_str(op: naga::BinaryOperator) -> &'static str {
     }
 }
 
-/// `true` when a binary or unary child needs parentheses as an operand of
-/// `parent_op`, per operator precedence, associativity, and the WGSL grammar
-/// levels that forbid bare operands (bitwise, shift, comparison, and the
-/// no-relative-precedence `&&`/`||` mix).
+/// Whether a child of `parent_op` needs parens: precedence, associativity, and the WGSL grammar
+/// levels that take no bare binary operand (bitwise, shift, comparison, mixed `&&`/`||`).
 pub(super) fn child_needs_parens(
     child: naga::Handle<naga::Expression>,
     arena: &naga::Arena<naga::Expression>,
@@ -2932,12 +2841,9 @@ pub(super) fn child_needs_parens(
     };
     let parent_prec = binary_precedence(parent_op);
 
-    // Bitwise `&`/`|`/`^` take `unary_expression` on both sides, so ANY
-    // binary child (`a^b-1u`, `a|b<<c`) is ill-formed even where precedence
-    // alone would group it: naga's permissive parser round-trips it, so no
-    // fallback fires, but Tint/Dawn reject it.  The grammar's left-recursion
-    // (`binary_and_expression '&' unary_expression`) keeps a same-operator
-    // LEFT child bare (`a&b&c`).
+    // Bitwise operands are `unary_expression`s: any binary child (`a^b-1u`) passes naga's
+    // self-check and fails Tint/Dawn. Left recursion keeps a same-operator left child bare
+    // (`a&b&c`).
     if matches!(
         parent_op,
         naga::BinaryOperator::And
@@ -2959,14 +2865,9 @@ pub(super) fn child_needs_parens(
         return child_prec < PREC_UNARY;
     }
 
-    // All six comparison operators share one non-associative grammar level
-    // whose operands are `shift_expression`s, so any comparison child is
-    // wrapped: Dawn/Tint reject `a<b==c<d` ("mixing '<' and '==' requires
-    // parenthesis") though naga round-trips it.  Hence `< PREC_SHIFT` rather
-    // than `<= parent_prec`: `==`/`!=` (6) and the relational quartet (7)
-    // differ in this table yet share the grammar level.  Always
-    // meaning-preserving - the parenthesised grouping is the only well-typed
-    // one.
+    // The comparisons share one non-associative level over `shift_expression`s, so a comparison
+    // child is wrapped though naga round-trips `a<b==c<d` (Tint: "mixing '<' and '==' requires
+    // parenthesis"); hence `< PREC_SHIFT`, as `==`/`!=` rank apart from the other four here.
     if matches!(
         parent_op,
         naga::BinaryOperator::Less
@@ -2976,13 +2877,9 @@ pub(super) fn child_needs_parens(
             | naga::BinaryOperator::Equal
             | naga::BinaryOperator::NotEqual
     ) {
-        // A bare `<` opens a template candidate in WGSL's scanner (`<=`/`<<`
-        // never do) and a top-level `>>` to its right closes it: `a<b>>c`
-        // scans as the template `a<b>` plus `>c`, rejected by strict parsers
-        // (naga's self-check then forces a whole-file fallback).  `>>` is
-        // top-level in the right operand only as the child's ROOT; deeper it
-        // is already parenthesised.  Greater-family children cannot appear
-        // here (a bool result is untypeable under a comparison).
+        // `a<b>>c` scans as the template `a<b>` then `>c` (naga rejects it too), so a `>>` right
+        // child of `<` is wrapped; deeper it is parenthesised already, and a `>` child would be
+        // an untypeable bool.
         if parent_op == naga::BinaryOperator::Less
             && is_right
             && child_op == Some(naga::BinaryOperator::ShiftRight)
@@ -2992,26 +2889,19 @@ pub(super) fn child_needs_parens(
         return child_prec < PREC_SHIFT;
     }
 
-    // `&&`/`||` operands are each a `relational_expression`: comparisons,
-    // shifts and arithmetic are bare, another logical or a bitwise expression
-    // is not; naga round-trips the bare forms, Tint/Dawn reject them.
+    // `&&`/`||` operands are `relational_expression`s: a logical or bitwise child is wrapped (naga
+    // round-trips it bare; Tint: "mixing '|' and '&&' requires parenthesis").
     if matches!(
         parent_op,
         naga::BinaryOperator::LogicalAnd | naga::BinaryOperator::LogicalOr
     ) {
         return match child_op {
-            // Mixing `&&` and `||` bare is illegal; left-recursion keeps a
-            // same-operator LEFT child bare, while a same-operator RIGHT child
-            // stays wrapped to preserve the IR's tree shape (re-grouping a
-            // right-leaning chain would perturb idempotence).
+            // A same-operator right child stays wrapped: re-grouping the chain would perturb
+            // idempotence.
             Some(naga::BinaryOperator::LogicalAnd | naga::BinaryOperator::LogicalOr) => {
                 child_op != Some(parent_op) || is_right
             }
-            // A bitwise expression is not a `relational_expression` (Tint:
-            // "mixing '|' and '&&' requires parenthesis"); `bool | bool` is
-            // legal and the short-circuit re-sugar collapses `(a | b) && c`
-            // into one logical Binary, so this shape is reachable.  (`bool ^
-            // bool` is invalid WGSL and never arrives; listing it is harmless.)
+            // Reachable: `bool | bool` is legal and the short-circuit re-sugar builds `(a|b)&&c`.
             Some(
                 naga::BinaryOperator::InclusiveOr
                 | naga::BinaryOperator::ExclusiveOr
@@ -3030,8 +2920,7 @@ pub(super) fn child_needs_parens(
     }
 }
 
-/// Every Binary precedence is below Unary, so only an uncached Binary
-/// operand is wrapped.
+/// Every binary operator binds looser than a unary one.
 pub(super) fn unary_child_needs_parens(
     child: naga::Handle<naga::Expression>,
     arena: &naga::Arena<naga::Expression>,
@@ -3043,8 +2932,11 @@ pub(super) fn unary_child_needs_parens(
 /// An operand of [`Generator::push_binary`], rendered where it stands.
 enum Operand {
     Value(naga::Handle<naga::Expression>),
-    /// A literal spelled typed whatever the site would elide.
-    Typed(naga::Literal),
+    /// A literal at its site.
+    Literal(naga::Literal, LiteralSite),
+    /// The value spelled with its own type: a literal typed, a constructor pinned, anything else
+    /// converted.
+    Concrete(naga::Handle<naga::Expression>),
     /// The value with every bare literal in it spelled to the hint.
     Hinted(naga::Handle<naga::Expression>, Option<naga::Scalar>),
     /// The bare `0` a zero vector elides to under a mixed operator.
@@ -3054,100 +2946,15 @@ enum Operand {
 /// What a splat operand of an arithmetic binary elides to.
 #[derive(Clone, Copy)]
 enum Elided {
-    /// The scalar every lane is.
     Scalar(naga::Handle<naga::Expression>),
-    /// A zero vector's bare `0`: the splat of its scalar's zero.
     Zero,
-}
-
-// MARK: Abstract literal concretisation
-
-/// Projection of an abstract literal to its concrete form at a use site.  The
-/// emitter and the extraction scan (`literal_extract`'s `count_literals`)
-/// MUST share it so the [`literal_extract_key`] computed during the scan
-/// matches the key looked up at emission; otherwise a hot literal is
-/// extracted under one key while emission bypasses the lookup, leaving the
-/// `const` unreferenced.
-pub(super) enum ConcretizedAbstract {
-    /// Consult `extracted_literals` by [`literal_extract_key`] before falling
-    /// back to [`literal_to_wgsl`].
-    Lit(naga::Literal),
-    /// Wrapper text (`f16(...)`; `i32(...)`/`u32(...)`/`u64(...)` casts for
-    /// out-of-range `AbstractInt`s) that both sides must skip for extraction:
-    /// it is not one literal token and no `LiteralExtractKey` reconstructs it.
-    Text(String),
-}
-
-/// Pure projection of an abstract literal through the resolved scalar/vector
-/// type at its use site; `None` for a concrete literal or a type that pins
-/// no scalar.  An out-of-range `AbstractInt` becomes explicit cast text, and
-/// any abstract at `f16` becomes `f16(...f)` because WGSL has no abstract ->
-/// f16 literal shorthand.
-pub(super) fn concretize_abstract_literal_via_inner(
-    lit: naga::Literal,
-    inner: &naga::TypeInner,
-) -> Option<ConcretizedAbstract> {
-    use naga::Literal as L;
-
-    let (kind, width) = match lit {
-        L::AbstractInt(_) | L::AbstractFloat(_) => match inner {
-            naga::TypeInner::Scalar(s) => (s.kind, s.width),
-            naga::TypeInner::Vector { scalar, .. } => (scalar.kind, scalar.width),
-            _ => return None,
-        },
-        _ => return None,
-    };
-
-    let concrete = match lit {
-        L::AbstractInt(v) => match (kind, width) {
-            (naga::ScalarKind::Sint, 4) => match i32::try_from(v) {
-                Ok(x) => L::I32(x),
-                Err(_) => return Some(ConcretizedAbstract::Text(format!("i32({v})"))),
-            },
-            (naga::ScalarKind::Sint, 8) => L::I64(v),
-            (naga::ScalarKind::Uint, 4) => match u32::try_from(v) {
-                Ok(x) => L::U32(x),
-                Err(_) => return Some(ConcretizedAbstract::Text(format!("u32({v})"))),
-            },
-            (naga::ScalarKind::Uint, 8) => match u64::try_from(v) {
-                Ok(x) => L::U64(x),
-                Err(_) => return Some(ConcretizedAbstract::Text(format!("u64({v})"))),
-            },
-            (naga::ScalarKind::Float, 2) => {
-                return Some(ConcretizedAbstract::Text(format!("f16({}f)", v as f32)));
-            }
-            (naga::ScalarKind::Float, 4) => L::F32(v as f32),
-            (naga::ScalarKind::Float, 8) => L::F64(v as f64),
-            _ => return None,
-        },
-        L::AbstractFloat(v) => match (kind, width) {
-            (naga::ScalarKind::Float, 2) => {
-                return Some(ConcretizedAbstract::Text(format!("f16({}f)", v as f32)));
-            }
-            (naga::ScalarKind::Float, 4) => L::F32(v as f32),
-            (naga::ScalarKind::Float, 8) => L::F64(v),
-            (naga::ScalarKind::Sint, 4) => L::I32(v as i32),
-            (naga::ScalarKind::Sint, 8) => L::I64(v as i64),
-            (naga::ScalarKind::Uint, 4) => L::U32(v as u32),
-            (naga::ScalarKind::Uint, 8) => L::U64(v as u64),
-            _ => return None,
-        },
-        _ => return None,
-    };
-
-    Some(ConcretizedAbstract::Lit(concrete))
 }
 
 // MARK: Splat detection
 
-/// `(base, component)` of a swizzle-groupable `Compose` component: an
-/// `AccessIndex` on a vector VALUE, or a `Load` of one on a pointer to a
-/// vector.  `ty_of` resolves an expression's type - the emitter goes through
-/// `FunctionCtx`, the reference census through `FunctionInfo`, and they must
-/// agree on the SHAPE or the census prices a fold the emitter does not take,
-/// so the shape lives here once.  Neither binding rule is applied: the emitter
-/// declines a component it has already bound, the census a stand-in of its
-/// own.
+/// `(base, component)` of a swizzle-groupable `Compose` lane: an `AccessIndex` on a vector value,
+/// or a `Load` of one through a pointer to a vector. One shape for the emitter and the reference
+/// census, each resolving types (`ty_of`) and applying its own binding rule.
 pub(super) fn swizzle_component<'a>(
     handle: naga::Handle<naga::Expression>,
     arena: &naga::Arena<naga::Expression>,
@@ -3178,15 +2985,10 @@ pub(super) fn swizzle_component<'a>(
     None
 }
 
-/// Every component of a vector `Compose` is provably the same value
-/// (identical handles, or equal under [`exprs_splat_eq`]), so it can render
-/// as the splat `vec3f(x)`.  `bound` is the emitter's name table: a lane
-/// bound to a name renders as that name and equals only itself, since
-/// spelling another lane's literal in its place would hand tint the
-/// const-expression a hazard `let` exists to keep at runtime
-/// (`normalize(vec3f())` fails shader creation, and the self-check then
-/// ships the input lexically compacted).  The pre-emission censuses, which
-/// only price, pass `|_| false`.
+/// Whether every lane of a vector `Compose` is provably one value (one handle, or
+/// [`exprs_splat_eq`]), printing as the splat `vec3f(x)`. A lane `bound` to a name equals only
+/// itself: spelling another lane's literal for it would hand tint the const-expression a hazard
+/// `let` keeps at runtime (`normalize(vec3f())` fails shader creation). Censuses pass `|_| false`.
 pub(super) fn compose_is_splat(
     components: &[naga::Handle<naga::Expression>],
     arena: &naga::Arena<naga::Expression>,
@@ -3202,8 +3004,7 @@ pub(super) fn compose_is_splat(
         .all(|&c| lanes_render_equal(first, c, arena, bound))
 }
 
-/// [`exprs_splat_eq`] on handles under the emitter's name table: a bound
-/// lane equals the same handle only.
+/// [`exprs_splat_eq`] on handles; a bound lane equals only its own handle.
 fn lanes_render_equal(
     a: naga::Handle<naga::Expression>,
     b: naga::Handle<naga::Expression>,
@@ -3217,30 +3018,38 @@ fn lanes_render_equal(
     }
 }
 
-/// A lane of a matrix constructor's flat form: a scalar leaf of a column
-/// `Compose`, or the bare `0` a zero-value column contributes per row.
+/// A lane of a flat matrix (`mat2x2f(a,b,c,d)`) or constant vector constructor: a constructor
+/// argument, a zero column's or sub-vector's zero, an evaluated literal, or lane `i` of a vector
+/// (`v.x`).
 #[derive(Clone, Copy)]
 pub(super) enum FlatLane {
-    Scalar(naga::Handle<naga::Expression>),
+    Expr(naga::Handle<naga::Expression>),
     Zero,
+    Literal(naga::Literal),
+    Lane(naga::Handle<naga::Expression>, u8),
 }
 
-/// Column-major lanes of a matrix `Compose` whose every column is a vector
-/// `Compose` of exactly `rows` components or the zero value of that vector
-/// type, for the flat form `mat2x2f(a,b,c,d)`; `None` keeps the column
-/// form.  A `vecR` built from `R` components is necessarily `R` scalars (a
-/// vector sub-component would lower the count), so the structural test
-/// needs no per-component type lookup and works for both function and
-/// global arenas.  Splat, variable, let-bound and swizzle columns are
-/// excluded, keeping the rewrite a regroup of the scalar leaves the column
-/// form already emits; a zero column spells the `0` per row the source
-/// wrote and a re-parse builds again.  Both forms lower to byte-identical
-/// IR (f16 and negative leaves included).
+/// A literal with a spelling: every integer and bool, a finite float.
+fn literal_is_finite(l: naga::Literal) -> bool {
+    use naga::Literal as L;
+    match l {
+        L::F16(v) => v.is_finite(),
+        L::F32(v) => v.is_finite(),
+        L::F64(v) | L::AbstractFloat(v) => v.is_finite(),
+        _ => true,
+    }
+}
+
+/// Column-major lanes for the flat form `mat2x2f(a,b,c,d)` when every column is an unbound
+/// (`bound`, as in [`compose_is_splat`]) `vecR` `Compose` of `R` components, necessarily scalars,
+/// or that vector's zero value; `None` keeps the column form. The flat form regroups the leaves
+/// the column form prints (a zero column gives a `0` per row), so both lower to the same IR.
 pub(super) fn matrix_flatten_scalars(
     ty: naga::Handle<naga::Type>,
     components: &[naga::Handle<naga::Expression>],
     types: &naga::UniqueArena<naga::Type>,
     arena: &naga::Arena<naga::Expression>,
+    bound: &dyn Fn(naga::Handle<naga::Expression>) -> bool,
 ) -> Option<Vec<FlatLane>> {
     let naga::TypeInner::Matrix { columns, rows, .. } = types[ty].inner else {
         return None;
@@ -3251,6 +3060,9 @@ pub(super) fn matrix_flatten_scalars(
     let rows = rows as usize;
     let mut flat = Vec::with_capacity(columns as usize * rows);
     for &col in components {
+        if bound(col) {
+            return None;
+        }
         match &arena[col] {
             naga::Expression::Compose {
                 ty: col_ty,
@@ -3262,7 +3074,7 @@ pub(super) fn matrix_flatten_scalars(
                 if size as usize != rows || sub.len() != rows {
                     return None;
                 }
-                flat.extend(sub.iter().map(|&h| FlatLane::Scalar(h)));
+                flat.extend(sub.iter().map(|&h| FlatLane::Expr(h)));
             }
             naga::Expression::ZeroValue(col_ty) => {
                 let naga::TypeInner::Vector { size, .. } = types[*col_ty].inner else {
@@ -3279,31 +3091,14 @@ pub(super) fn matrix_flatten_scalars(
     Some(flat)
 }
 
-/// Bit-exact `+0` (or integer `0`), stricter than `literal_is_zero`: folding
-/// `-0.0` into a zero-value constructor would flip the sign bit
-/// (`1.0/-0.0 == -inf`), and `Bool` is excluded so the fold never removes a
-/// `false` a constructor needs.
+/// Bit-exact `+0` or integer `0`: folding `-0.0` into `T()` would flip its sign, and `Bool` is
+/// excluded so the fold never removes a `false` a constructor needs.
 fn literal_is_strict_numeric_zero(l: naga::Literal) -> bool {
-    use naga::Literal as L;
-    match l {
-        L::F16(v) => v.to_bits() == 0,
-        L::F32(v) => v.to_bits() == 0,
-        L::F64(v) => v.to_bits() == 0,
-        L::AbstractFloat(v) => v.to_bits() == 0,
-        L::I16(v) => v == 0,
-        L::U16(v) => v == 0,
-        L::I32(v) => v == 0,
-        L::U32(v) => v == 0,
-        L::I64(v) => v == 0,
-        L::U64(v) => v == 0,
-        L::AbstractInt(v) => v == 0,
-        L::Bool(_) => false,
-    }
+    matches!(zero_of(&l), Some(Zero::Positive | Zero::Integer))
 }
 
-/// Provably all `+0` (strict-zero `Literal`, `ZeroValue`, or `Splat`/`Compose`
-/// of those) with no lane bound to a name (`bound`, as in
-/// [`compose_is_splat`]); drives the `vec2f(0,0)` -> `vec2f()` fold.
+/// Provably all `+0` (strict-zero literals, zero values, splats and composes of them) with no lane
+/// `bound` (as in [`compose_is_splat`]): the `vec2f(0,0)` -> `vec2f()` fold.
 pub(super) fn compose_is_all_zero(
     h: naga::Handle<naga::Expression>,
     arena: &naga::Arena<naga::Expression>,
@@ -3324,11 +3119,9 @@ pub(super) fn compose_is_all_zero(
     }
 }
 
-/// The runs of equal lanes, as `(start, len)`, of a vector `Compose` of `n`
-/// `components` that may print one as a sub-vector splat: every lane a
-/// scalar (`is_scalar`) and some run 2 to `n - 1` lanes long, else `None`.
-/// Shared by the emitter and the alias planner, so both take the same
-/// constructors.
+/// The `(start, len)` runs of equal lanes of an `n`-lane vector `Compose` whose lanes are all
+/// scalars and some run 2 to `n - 1` long, else `None`: one rule for the emitter and the alias
+/// planner.
 pub(super) fn subsplat_runs(
     components: &[naga::Handle<naga::Expression>],
     arena: &naga::Arena<naga::Expression>,
@@ -3352,11 +3145,9 @@ pub(super) fn subsplat_runs(
     runs.iter().any(|&(_, k)| k >= 2 && k < n).then_some(runs)
 }
 
-/// Conservative value equality for splat/run collapse: two `Literal`s with
-/// identical bit patterns (`-0.0` differs from `+0.0`) or the same
-/// `Constant`/`Override`/`ZeroValue` handle; every other pair (`Load`,
-/// `CallResult`, `Binary`, ...) is `false`, so impure or reorder-sensitive
-/// components never share one value.
+/// Conservative value equality for splat and run collapse: bit-identical literals (`-0.0` is not
+/// `+0.0`), one `Constant` or `Override`, or zero values of one type; any other pair is unequal,
+/// so no impure or order-sensitive lane is shared.
 fn exprs_splat_eq(a: &naga::Expression, b: &naga::Expression) -> bool {
     use naga::Expression as E;
     match (a, b) {
@@ -3368,7 +3159,6 @@ fn exprs_splat_eq(a: &naga::Expression, b: &naga::Expression) -> bool {
     }
 }
 
-/// Scalar of a scalar or vector type.
 fn type_inner_scalar(inner: &naga::TypeInner) -> Option<naga::Scalar> {
     match inner {
         naga::TypeInner::Scalar(s) => Some(*s),
@@ -3377,8 +3167,7 @@ fn type_inner_scalar(inner: &naga::TypeInner) -> Option<naga::Scalar> {
     }
 }
 
-/// Negated comparison operator; an ordered one is NaN-unsafe on floats,
-/// which the caller must check.
+/// The negated comparison; an ordered one is NaN-unsafe on floats, which the caller checks.
 fn flip_comparison(op: naga::BinaryOperator) -> Option<naga::BinaryOperator> {
     use naga::BinaryOperator as B;
     match op {
@@ -3392,228 +3181,11 @@ fn flip_comparison(op: naga::BinaryOperator) -> Option<naga::BinaryOperator> {
     }
 }
 
-/// Operators with WGSL scalar-vector overloads (`+ - * / %`), where a splat
-/// operand may collapse to its scalar.
+/// The operators with scalar-vector overloads, where a splat operand may elide to its scalar.
 pub(super) fn is_arithmetic_op(op: naga::BinaryOperator) -> bool {
     use naga::BinaryOperator as B;
     matches!(
         op,
         B::Add | B::Subtract | B::Multiply | B::Divide | B::Modulo
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        ConcretizedAbstract, concretize_abstract_literal_via_inner, literal_bare_form_pins_scalar,
-        literal_needs_typed_form_outside_constructor,
-    };
-    use naga::Literal as L;
-
-    #[test]
-    fn literal_pin_rules_follow_abstract_defaults() {
-        let precision = crate::config::FloatPrecision::default();
-        let pins = |lit, scalar| literal_bare_form_pins_scalar(lit, scalar, &precision);
-        // Float-form f32 tokens pin f32; whole numbers render bare-int and
-        // re-infer i32, so they must not.
-        assert!(pins(L::F32(1.5), naga::Scalar::F32));
-        assert!(pins(L::F32(1e-6), naga::Scalar::F32));
-        assert!(!pins(L::F32(1.0), naga::Scalar::F32));
-        assert!(!pins(L::AbstractFloat(2.0), naga::Scalar::F32));
-        // Any integer literal pins i32 (AbstractInt's default).
-        assert!(pins(L::I32(7), naga::Scalar::I32));
-        assert!(pins(L::AbstractInt(-3), naga::Scalar::I32));
-        // Scalars whose abstract default differs never literal-pin.
-        assert!(!pins(L::U32(4), naga::Scalar::U32));
-        assert!(!pins(L::F16(half::f16::from_f32(0.5)), naga::Scalar::F16));
-        assert!(!pins(L::F64(0.5), naga::Scalar::F64));
-    }
-
-    fn scalar_inner(kind: naga::ScalarKind, width: u8) -> naga::TypeInner {
-        naga::TypeInner::Scalar(naga::Scalar { kind, width })
-    }
-
-    fn vector_inner(size: naga::VectorSize, kind: naga::ScalarKind, width: u8) -> naga::TypeInner {
-        naga::TypeInner::Vector {
-            size,
-            scalar: naga::Scalar { kind, width },
-        }
-    }
-
-    fn assert_lit(out: Option<ConcretizedAbstract>, expected: naga::Literal) {
-        match out {
-            Some(ConcretizedAbstract::Lit(c)) => assert_eq!(c, expected),
-            Some(ConcretizedAbstract::Text(t)) => {
-                panic!("expected Lit({expected:?}), got Text({t})")
-            }
-            None => panic!("expected Lit({expected:?}), got None"),
-        }
-    }
-
-    fn assert_text(out: Option<ConcretizedAbstract>, expected: &str) {
-        match out {
-            Some(ConcretizedAbstract::Text(t)) => assert_eq!(t, expected),
-            Some(ConcretizedAbstract::Lit(c)) => {
-                panic!("expected Text({expected}), got Lit({c:?})")
-            }
-            None => panic!("expected Text({expected}), got None"),
-        }
-    }
-
-    #[test]
-    fn concretize_returns_none_for_non_abstract_literal() {
-        let inner = scalar_inner(naga::ScalarKind::Sint, 4);
-        assert!(concretize_abstract_literal_via_inner(L::I32(5), &inner).is_none());
-        assert!(concretize_abstract_literal_via_inner(L::F32(0.5), &inner).is_none());
-        assert!(concretize_abstract_literal_via_inner(L::Bool(true), &inner).is_none());
-    }
-
-    #[test]
-    fn concretize_returns_none_for_unsupported_inner() {
-        let mat_inner = naga::TypeInner::Matrix {
-            columns: naga::VectorSize::Bi,
-            rows: naga::VectorSize::Bi,
-            scalar: naga::Scalar {
-                kind: naga::ScalarKind::Float,
-                width: 4,
-            },
-        };
-        assert!(concretize_abstract_literal_via_inner(L::AbstractInt(5), &mat_inner).is_none());
-        assert!(concretize_abstract_literal_via_inner(L::AbstractFloat(0.5), &mat_inner).is_none());
-    }
-
-    #[test]
-    fn concretize_abstract_int_to_concrete_signed_unsigned() {
-        let i32_inner = scalar_inner(naga::ScalarKind::Sint, 4);
-        let i64_inner = scalar_inner(naga::ScalarKind::Sint, 8);
-        let u32_inner = scalar_inner(naga::ScalarKind::Uint, 4);
-        let u64_inner = scalar_inner(naga::ScalarKind::Uint, 8);
-        assert_lit(
-            concretize_abstract_literal_via_inner(L::AbstractInt(42), &i32_inner),
-            L::I32(42),
-        );
-        assert_lit(
-            concretize_abstract_literal_via_inner(L::AbstractInt(-7), &i64_inner),
-            L::I64(-7),
-        );
-        assert_lit(
-            concretize_abstract_literal_via_inner(L::AbstractInt(99), &u32_inner),
-            L::U32(99),
-        );
-        assert_lit(
-            concretize_abstract_literal_via_inner(L::AbstractInt(123), &u64_inner),
-            L::U64(123),
-        );
-    }
-
-    #[test]
-    fn concretize_abstract_int_overflow_falls_back_to_text() {
-        // Both sides skip extraction for cast text, so the exact spelling is
-        // pinned.
-        let i32_inner = scalar_inner(naga::ScalarKind::Sint, 4);
-        let u32_inner = scalar_inner(naga::ScalarKind::Uint, 4);
-        let u64_inner = scalar_inner(naga::ScalarKind::Uint, 8);
-        let big = i64::from(i32::MAX) + 1;
-        assert_text(
-            concretize_abstract_literal_via_inner(L::AbstractInt(big), &i32_inner),
-            &format!("i32({big})"),
-        );
-        assert_text(
-            concretize_abstract_literal_via_inner(L::AbstractInt(-1), &u32_inner),
-            "u32(-1)",
-        );
-        assert_text(
-            concretize_abstract_literal_via_inner(L::AbstractInt(-1), &u64_inner),
-            "u64(-1)",
-        );
-    }
-
-    #[test]
-    fn concretize_abstract_int_to_floats_projects_lit() {
-        // f32 / f64: round-trip via lit; f16 always wraps in `f16(...)f`.
-        let f32_inner = scalar_inner(naga::ScalarKind::Float, 4);
-        let f64_inner = scalar_inner(naga::ScalarKind::Float, 8);
-        let f16_inner = scalar_inner(naga::ScalarKind::Float, 2);
-        assert_lit(
-            concretize_abstract_literal_via_inner(L::AbstractInt(3), &f32_inner),
-            L::F32(3.0),
-        );
-        assert_lit(
-            concretize_abstract_literal_via_inner(L::AbstractInt(3), &f64_inner),
-            L::F64(3.0),
-        );
-        assert_text(
-            concretize_abstract_literal_via_inner(L::AbstractInt(2), &f16_inner),
-            "f16(2f)",
-        );
-    }
-
-    #[test]
-    fn concretize_abstract_float_to_concrete_floats_and_ints() {
-        let f32_inner = scalar_inner(naga::ScalarKind::Float, 4);
-        let f64_inner = scalar_inner(naga::ScalarKind::Float, 8);
-        let f16_inner = scalar_inner(naga::ScalarKind::Float, 2);
-        let i32_inner = scalar_inner(naga::ScalarKind::Sint, 4);
-        assert_lit(
-            concretize_abstract_literal_via_inner(L::AbstractFloat(0.5), &f32_inner),
-            L::F32(0.5),
-        );
-        assert_lit(
-            concretize_abstract_literal_via_inner(L::AbstractFloat(1.5), &f64_inner),
-            L::F64(1.5),
-        );
-        assert_text(
-            concretize_abstract_literal_via_inner(L::AbstractFloat(0.5), &f16_inner),
-            "f16(0.5f)",
-        );
-        assert_lit(
-            concretize_abstract_literal_via_inner(L::AbstractFloat(2.0), &i32_inner),
-            L::I32(2),
-        );
-    }
-
-    #[test]
-    fn concretize_uses_vector_scalar_when_inner_is_vector() {
-        // A `Compose` argument literal resolves to the vector type.
-        let vec3f_inner = vector_inner(naga::VectorSize::Tri, naga::ScalarKind::Float, 4);
-        assert_lit(
-            concretize_abstract_literal_via_inner(L::AbstractFloat(0.25), &vec3f_inner),
-            L::F32(0.25),
-        );
-        assert_lit(
-            concretize_abstract_literal_via_inner(L::AbstractInt(7), &vec3f_inner),
-            L::F32(7.0),
-        );
-    }
-
-    // MARK: Typed-form gate for non-AbstractInt/AbstractFloat default
-    // types (F16 / F64 / I64 / U64).  These cases would silently
-    // re-type to f32 / i32 under WGSL's abstract-coercion default if
-    // emitted bare outside a constructor.
-
-    #[test]
-    fn typed_form_gate_flags_f16_f64_i64_u64() {
-        use naga::Literal as L;
-        assert!(literal_needs_typed_form_outside_constructor(L::F16(
-            half::f16::from_f32(0.5)
-        )));
-        assert!(literal_needs_typed_form_outside_constructor(L::F64(0.5)));
-        assert!(literal_needs_typed_form_outside_constructor(L::I64(7)));
-        assert!(literal_needs_typed_form_outside_constructor(L::U64(7)));
-    }
-
-    #[test]
-    fn typed_form_gate_passes_safe_types_through() {
-        use naga::Literal as L;
-        assert!(!literal_needs_typed_form_outside_constructor(L::I32(7)));
-        assert!(!literal_needs_typed_form_outside_constructor(L::U32(7)));
-        assert!(!literal_needs_typed_form_outside_constructor(L::F32(0.5)));
-        assert!(!literal_needs_typed_form_outside_constructor(L::Bool(true)));
-        assert!(!literal_needs_typed_form_outside_constructor(
-            L::AbstractInt(7)
-        ));
-        assert!(!literal_needs_typed_form_outside_constructor(
-            L::AbstractFloat(0.5)
-        ));
-    }
 }

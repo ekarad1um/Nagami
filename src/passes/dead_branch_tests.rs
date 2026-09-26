@@ -17,10 +17,6 @@ fn run_pass(source: &str) -> (bool, naga::Module) {
     (changed, module)
 }
 
-/// A value-position fold rebuilds the arena; an emitted initializer
-/// (`OV * 3.0`) must come out single and forwardable, or load_dedup's init
-/// forward hands naga an expression no `Emit` introduced and its whole run
-/// rolls back.
 #[test]
 fn value_position_fold_keeps_an_emitted_initializer_forwardable() {
     let src = r#"
@@ -84,10 +80,6 @@ fn count_switches(block: &naga::Block) -> usize {
     n
 }
 
-/// Collapsing a constant-selector switch whose dropped case produced a
-/// statement result (a non-inlined call) would orphan that expression
-/// (invalid IR); the guard keeps the switch.  `run_pass` validates, so
-/// removing the guard fails here.
 #[test]
 fn constant_switch_with_result_producing_dropped_case_stays_valid() {
     let src = r#"
@@ -119,9 +111,6 @@ fn main() {
     );
 }
 
-/// A result-less `Call` has no expression a collapse could orphan: a
-/// constant-false `if` around one and a tail after a folded `return` holding
-/// one are deleted.
 #[test]
 fn result_less_call_does_not_keep_dead_code_alive() {
     let source = r#"
@@ -161,11 +150,6 @@ fn log() { out[1] = 7u; }
     assert_eq!(calls(body), 0, "no dead call survives: {body:?}");
 }
 
-/// The dead-tail drop after a definite terminator needs the same
-/// result-producer guard: dropping an unreachable `Call { result: Some }`
-/// orphans its expression, and one poisoned function rolls the whole pass
-/// back every sweep, freezing every fold.  The `if true` fold in `main`
-/// proves the pass still lands elsewhere.
 #[test]
 fn dead_tail_with_result_producer_stays_valid_and_folds_elsewhere() {
     let src = r#"
@@ -197,10 +181,6 @@ fn main() {
     );
 }
 
-/// Arms that are empty or a lone bare `break` do nothing (the breaks only
-/// exit the switch and expressions carry no side effects), so the whole
-/// statement goes; the splice paths cannot remove it because their
-/// bare-break guard refuses the body.
 #[test]
 fn deletes_switch_whose_arms_are_empty_or_bare_break() {
     let src = r#"
@@ -359,8 +339,6 @@ fn fs() -> @location(0) vec4f {
 
 #[test]
 fn degenerate_case_list_to_default_is_spliced() {
-    // `case 0, default {...}` lowers to an empty fall-through `case 0` plus
-    // the body-carrying `default`, so every selector runs the body once.
     let src = r#"
 @fragment
 fn fs(@location(0) v: f32) -> @location(0) vec4f {
@@ -378,8 +356,6 @@ fn fs(@location(0) v: f32) -> @location(0) vec4f {
 
 #[test]
 fn non_fallthrough_empty_case_is_not_degenerate() {
-    // `case 1 {}` exits the switch for selector 1, so the switch
-    // distinguishes that value and must stay.
     let src = r#"
 @fragment
 fn fs(@location(0) v: f32) -> @location(0) vec4f {
@@ -401,7 +377,6 @@ fn fs(@location(0) v: f32) -> @location(0) vec4f {
 
 #[test]
 fn degenerate_default_with_bare_break_keeps_switch() {
-    // The bare `break` targets the switch; splicing would mis-target it.
     let src = r#"
 @fragment
 fn fs(@location(0) v: f32) -> @location(0) vec4f {
@@ -434,8 +409,6 @@ fn fs(@location(0) v: f32) -> @location(0) vec4f {
     assert!(!changed);
 }
 
-// `Expression::Constant` with a bool-literal init must resolve too, or a
-// branch on `const X: bool = false;` slips past until const_fold inlines it.
 #[test]
 fn eliminates_branch_with_const_bool_condition() {
     let src = r#"
@@ -552,7 +525,6 @@ fn fs() -> @location(0) vec4f {
 
 #[test]
 fn bare_break_not_detected_inside_nested_switch() {
-    // A break inside a nested switch targets that switch, not the parent.
     let src = r#"
 @fragment
 fn fs(@location(0) v: i32) -> @location(0) vec4f {
@@ -586,8 +558,6 @@ fn fs(@location(0) v: i32) -> @location(0) vec4f {
 
 #[test]
 fn bare_continue_detected_inside_switch() {
-    // A naga `Switch` does not capture `Continue`; it still targets the
-    // enclosing loop.
     let src = r#"
 @fragment
 fn fs(@location(0) v: i32) -> @location(0) vec4f {
@@ -685,8 +655,6 @@ fn count_non_empty_accepts(block: &naga::Block) -> usize {
     n
 }
 
-// The condition `Load(d)` proves `d` false in the reject arm, so its
-// `d = false` is a no-op.
 #[test]
 fn redundant_else_pattern_a_load_condition() {
     let src = r#"
@@ -709,7 +677,6 @@ fn f(a: bool, b: bool) -> bool {
     }
 }
 
-// `d` is zero-init, so the else's `d = false` is a no-op.
 #[test]
 fn redundant_else_pattern_b_zero_init() {
     let src = r#"
@@ -738,8 +705,6 @@ fn f(a: bool) -> bool {
 @fragment fn fs() -> @location(0) vec4f { return vec4f(f32(f(true))); }
 "#;
     let (changed, module) = run_pass(src);
-    // The accept's `false` store clears (zero-init); the else's `true` keeps
-    // the if.
     assert!(
         changed,
         "accept zero-store to zero-init var should be cleared"
@@ -769,7 +734,6 @@ fn f(a: bool) -> f32 {
     );
 }
 
-// Both ifs match the `&&` pattern regardless of the prior store.
 #[test]
 fn short_circuit_desugars_despite_prior_store() {
     let src = r#"
@@ -815,8 +779,6 @@ fn f(a: bool, b: bool, c: bool) -> bool {
     }
 }
 
-// `d = cond && val` is valid regardless of `d`'s prior value, so the loop
-// does not matter.
 #[test]
 fn short_circuit_inside_loop() {
     let src = r#"
@@ -862,9 +824,6 @@ fn f(a: bool, b: bool) -> bool {
     }
 }
 
-/// const_fold's De Morgan turns the lowering's `!(x==y)` into `x!=y` before
-/// this pass sees it, so the un-flip path must recover the negation and
-/// build `d = (x==y) || b`; the left-operand op assertion pins the polarity.
 #[test]
 fn short_circuit_or_with_equality_left_operand_desugars() {
     let src = r#"
@@ -905,7 +864,6 @@ fn f(x: u32, y: u32, b: bool) -> bool {
 
 #[test]
 fn short_circuit_preserves_non_bool_if_else() {
-    // `LogicalAnd` needs bool; the f32 shape must not match.
     let src = r#"
 fn f(a: bool) -> f32 {
     var d: f32;
@@ -975,8 +933,6 @@ fn fs(@location(0) v: f32) -> @location(0) vec4f {
     );
 }
 
-// The condition `Load(d)` proves `d` true in the accept arm, so its
-// `d = true` is a no-op.
 #[test]
 fn redundant_accept_true_store_when_condition_is_load() {
     let src = r#"
@@ -991,8 +947,6 @@ fn f(a: bool, b: bool) -> bool {
     let (changed, module) = run_pass(src);
     assert!(changed, "pass should clear redundant accept `d = true`");
     for (_, func) in module.functions.iter() {
-        // The first if's condition is an argument, so only the second accept
-        // clears.
         let non_empty_accepts = count_non_empty_accepts(&func.body);
         assert!(
             non_empty_accepts <= 1,
@@ -1001,9 +955,6 @@ fn f(a: bool, b: bool) -> bool {
     }
 }
 
-// `t` captured `d` before `d = false`, so narrowing on it would clobber the
-// known value and drop the live `d = true`; fresh-load tracking must keep
-// the branch.
 #[test]
 fn narrowing_skips_stale_forwarded_load() {
     let src = r#"
@@ -1028,8 +979,6 @@ fn f() -> bool {
     );
 }
 
-// A fresh re-load (no intervening store) must still narrow; the stale-load
-// guard is not a blanket disable.
 #[test]
 fn narrowing_fires_on_fresh_load_after_store() {
     let src = r#"
@@ -1110,10 +1059,6 @@ fn f(a: bool, b: bool) -> bool {
 
 #[test]
 fn short_circuit_folds_branch_with_emit_in_value() {
-    // The accept value needs an `Emit` (`arr[idx]`), which the re-sugar
-    // hoists: sound because the load is side-effect-free, WGSL bounds-checks
-    // the index, `&&` discards the value when `a` is false, and lifting it
-    // only reduces non-uniformity.
     let src = r#"
 fn f(a: bool, idx: u32) -> bool {
     let arr = array<bool, 4>(true, false, true, false);
@@ -1188,7 +1133,6 @@ fn fs(@location(0) v: f32) -> @location(0) vec4f {
 
 #[test]
 fn preserves_degenerate_switch_with_bare_break() {
-    // The bare `break` targets the switch, so splicing would mis-target it.
     let src = r#"
 @fragment
 fn fs(@location(0) v: f32) -> @location(0) vec4f {
@@ -1223,7 +1167,7 @@ fn fs(@location(0) v: f32) -> @location(0) vec4f {
     );
 }
 
-// MARK: Else block elision (CFG flattening) tests
+// MARK: Else elision
 
 #[test]
 fn else_elision_when_accept_returns() {
@@ -1282,8 +1226,7 @@ fn fs(@location(0) v: f32) -> @location(0) vec4f {
     assert!(!changed, "no elision when accept doesn't terminate");
 }
 
-/// The arm's store keeps the guard out of the return merge, so the only
-/// rule in play is elision, which has nothing to elide.
+/// The arm's store keeps the guard out of the return merge.
 #[test]
 fn no_else_elision_when_reject_is_empty() {
     let src = r#"
@@ -1298,10 +1241,6 @@ fn fs(@location(0) v: f32) -> @location(0) vec4f {
     assert!(!changed, "no change when reject is already empty");
 }
 
-/// Both arms terminating still elides: the saved `else{...}` outweighs the
-/// residual `if c { return v1; }`, and gating on `!reject.terminates` only
-/// grows the output; the only missed collapse is symmetric `return;` arms,
-/// which are not folded anyway.
 #[test]
 fn else_elision_fires_when_both_arms_return_values() {
     let src = r#"
@@ -1326,11 +1265,8 @@ fn fs(@location(0) v: f32) -> @location(0) vec4f {
     );
 }
 
-/// A nested `Block(empty)` (authored `{ }` or drained by an upstream fold)
-/// must be dropped after recursion or a vacuous `{}` leaks into the output.
 #[test]
 fn empty_nested_block_is_dropped() {
-    // WGSL has no syntax for a bare nested `{ }`, so build the IR directly.
     let mut module = naga::Module::default();
     let f32_ty = module.types.insert(
         naga::Type {
@@ -1346,7 +1282,7 @@ fn empty_nested_block_is_dropped() {
         },
         naga::Span::UNDEFINED,
     );
-    let _ = f32_ty; // silence unused if naga ever changes the API
+    let _ = f32_ty;
 
     let mut func = naga::Function::default();
     func.arguments.push(naga::FunctionArgument {
@@ -1372,8 +1308,6 @@ fn empty_nested_block_is_dropped() {
     );
     module.functions.append(func, naga::Span::UNDEFINED);
 
-    // A stricter future validator would otherwise silently turn this into an
-    // invalid-IR exercise.
     crate::io::validate_module(&module).expect("hand-built input must satisfy naga's validator");
 
     let mut pass = DeadBranchPass;
@@ -1400,7 +1334,7 @@ fn empty_nested_block_is_dropped() {
     );
 }
 
-// MARK: Generalized redundant store elimination tests
+// MARK: Redundant store elimination
 
 #[test]
 fn redundant_store_same_literal_i32() {
@@ -1455,8 +1389,7 @@ fn f(a: bool) -> i32 {
 @fragment fn fs() -> @location(0) vec4f { return vec4f(f32(f(true))); }
 "#;
     let (changed, module) = run_pass(src);
-    // The reject's 42 matches the init and clears; the accept's 99 keeps the
-    // if.
+    // The reject's `x = 42` matches the init and clears.
     assert!(changed);
     for (_, func) in module.functions.iter() {
         assert!(
@@ -1466,10 +1399,7 @@ fn f(a: bool) -> i32 {
     }
 }
 
-// A switch whose cases all end in `break` is not a terminator: the
-// continuing block's phi stores force naga to emit the post-switch `let`
-// bindings in the loop body, and treating the switch as terminating drops
-// that Emit ("Expression NotInScope").
+/// Taken as a terminator, the switch would drop the `let`s after it that `continuing` reads.
 #[test]
 fn switch_with_all_break_cases_does_not_drop_continuing_emits() {
     let src = r#"
@@ -1526,9 +1456,6 @@ fn switch_break_cases_not_terminator_of_outer_block() {
 }
 
 // MARK: Switch fall-through edge in tail_terminates
-//
-// naga's frontend never emits a final case with `fall_through: true`, so the
-// shape is hand-built.
 
 fn build_terminating_default_switch(fall_through: bool) -> naga::Statement {
     let mut body = naga::Block::new();
@@ -1537,8 +1464,7 @@ fn build_terminating_default_switch(fall_through: bool) -> naga::Statement {
         naga::Span::UNDEFINED,
     );
     naga::Statement::Switch {
-        // `tail_terminates` ignores the selector; a throwaway arena
-        // yields a handle.
+        // `tail_terminates` ignores the selector, so any handle serves.
         selector: {
             let mut arena: naga::Arena<naga::Expression> = naga::Arena::new();
             arena.append(
@@ -1565,8 +1491,6 @@ fn switch_with_default_terminator_and_no_fallthrough_definitely_terminates() {
 
 #[test]
 fn switch_with_last_case_fallthrough_does_not_terminate() {
-    // Fall-through past the last case is Break-equivalent (execution resumes
-    // after the switch); the inliner or CSE could produce this shape.
     let stmt = build_terminating_default_switch(true);
     assert!(
         !tail_terminates(&stmt, /*bare_break_terminates=*/ true),
@@ -1576,9 +1500,6 @@ fn switch_with_last_case_fallthrough_does_not_terminate() {
     );
 }
 
-/// `break if NAMED_CONST` must fold the same sweep as `if`/`switch` on a
-/// named const (all via `resolve_to_literal`), not lag until `const_fold`
-/// inlines it.
 #[test]
 fn break_if_with_named_const_true_unwraps_loop() {
     let src = r#"
@@ -1616,9 +1537,6 @@ fn break_if_with_named_const_true_unwraps_loop() {
     );
 }
 
-/// Unwrapping a loop whose body has a bare `break`/`continue` would
-/// re-target it at the surrounding scope; the `contains_bare_loop_control`
-/// guard must fire on named-const selectors too.
 #[test]
 fn break_if_with_named_const_true_preserves_loop_with_bare_break() {
     let src = r#"
@@ -1657,8 +1575,6 @@ fn break_if_with_named_const_true_preserves_loop_with_bare_break() {
     );
 }
 
-/// A named-const-false selector rewrites the loop's `break_if` to `None`,
-/// keeping the loop.
 #[test]
 fn break_if_with_named_const_false_drops_break_if() {
     let src = r#"
@@ -1709,10 +1625,6 @@ fn break_if_with_named_const_false_drops_break_if() {
     );
 }
 
-/// `case_body_terminates_beyond_switch` must apply the fall-through gate to
-/// a nested switch: the inner switch falls past its cases
-/// (Break-equivalent), so the outer default body does not terminate beyond
-/// the switch.
 #[test]
 fn nested_switch_with_last_case_fallthrough_does_not_terminate_beyond() {
     let inner = build_terminating_default_switch(true);
@@ -1741,8 +1653,6 @@ fn nested_switch_with_last_case_fallthrough_does_not_terminate_beyond() {
     );
 }
 
-/// The single-store forward substitutes the stored value for the one load;
-/// a `-0.0` literal stays a runtime read ([`has_negative_zero_leaf`]).
 #[test]
 fn single_store_forward_keeps_a_negative_zero_store() {
     for (value, forwarded) in [("-(0.0)", false), ("0.5", true)] {
@@ -1781,8 +1691,6 @@ fn function_named<'a>(module: &'a naga::Module, name: &str) -> &'a naga::Functio
         .expect("function should exist")
 }
 
-/// `(condition, accept, reject)` of the `Select` the trailing `Return`
-/// returns, or a panic naming the missing shape.
 fn trailing_select(
     function: &naga::Function,
 ) -> (
@@ -1804,8 +1712,6 @@ fn trailing_select(
     (condition, accept, reject)
 }
 
-/// `if c { return a; } return b;` becomes `select(b, a, c)`, the guard's
-/// value in the accept slot.
 #[test]
 fn merges_a_guarded_return_into_a_select() {
     let src = r#"
@@ -1840,8 +1746,6 @@ fn safe_sqrt(x: f32) -> f32 {
     ));
 }
 
-/// Guards merge inward, so a chain nests with the FIRST guard outermost:
-/// `select(select(b, a2, c2), a1, c1)`.
 #[test]
 fn merges_a_guard_chain_inward() {
     let src = r#"
@@ -1876,8 +1780,6 @@ fn ramp(x: f32) -> f32 {
     ));
 }
 
-/// An arm past [`SPECULATED_ARITHMETIC_BOUND`] stays under its guard: the
-/// `select` would run it on every invocation the guard skipped it.
 #[test]
 fn keeps_a_guard_over_a_large_pure_arm() {
     let src = r#"
@@ -1897,8 +1799,6 @@ fn poly(x: f32) -> f32 {
     ));
 }
 
-/// The tail is bounded like the arm: an early return ahead of a large pure
-/// tail is what a degree or mode check exists for.
 #[test]
 fn keeps_an_early_out_ahead_of_a_large_pure_tail() {
     let src = r#"
@@ -1913,8 +1813,6 @@ fn terms(x: f32, degree: u32) -> f32 {
     assert_eq!(count_ifs(&f.body), 1);
 }
 
-/// Comparisons and the `select`s of earlier merges are not arithmetic, so a
-/// chain of cheap guarded returns collapses whole, however long.
 #[test]
 fn merges_a_chain_of_cheap_arms_past_the_bound() {
     let arms: String = (0..20)
@@ -1937,9 +1835,6 @@ fn merges_a_chain_of_cheap_arms_past_the_bound() {
     assert_eq!(depth, 19, "every guard merged into the one select chain");
 }
 
-/// A guard whose arm does more than return, or that is followed by a
-/// statement before the trailing return, has effects `select` cannot
-/// order, so it stays.
 #[test]
 fn keeps_a_guard_with_effects_around_it() {
     let src = r#"
@@ -1961,12 +1856,6 @@ fn tail_stores(x: f32) -> f32 {
     }
 }
 
-/// The single-store forwarder answers to the static-error slots as
-/// `load_dedup`'s own forwarding does (`decline_static_error_forwards`):
-/// `var d = 0u; x / d`, `var s = 40u; x << s` and `var i = 4; a[i + 1]`
-/// forwarded are a const divide by zero, a shift past the width and an
-/// index past the end, each declined with its store kept, while the
-/// in-bounds `k + 1` still forwards.
 #[test]
 fn forwarder_declines_a_store_that_makes_a_static_error_slot_const() {
     let src = r#"
@@ -2009,9 +1898,6 @@ fn main() {
     );
 }
 
-/// An integer `/` `%` or a shift by a runtime operand keeps its guard - it
-/// is what keeps the zero divisor or over-wide shift out - while a literal
-/// divisor and the float twin, IEEE arithmetic on any operand, merge.
 #[test]
 fn keeps_a_guard_over_an_integer_division_by_a_runtime_divisor() {
     let src = r#"
@@ -2045,9 +1931,6 @@ fn by_two(n: i32, d: i32) -> i32 {
     }
 }
 
-/// A derivative or an implicit-LOD sample under a guard is bound to the
-/// guard's control flow by the uniformity rules; a struct result has no
-/// `select`.  All three keep their guard.
 #[test]
 fn keeps_a_guard_over_a_uniformity_bound_value_or_a_struct_result() {
     let src = r#"
@@ -2077,10 +1960,6 @@ fn pair(x: f32) -> Pair {
     }
 }
 
-/// An image operation is the cost a guard exists to save: a guarded
-/// texture resolve merged into a `select` became unconditional loads on
-/// the GPU.  Every image op declines, in either arm; a pure helper next to
-/// them still merges.
 #[test]
 fn keeps_a_guard_over_an_image_operation() {
     let src = r#"
@@ -2118,8 +1997,6 @@ fn safe_sqrt(x: f32) -> f32 {
     assert_eq!(count_ifs(&function_named(&module, "safe_sqrt").body), 0);
 }
 
-/// Only the work the guard governs matters: a fetch emitted BEFORE the
-/// guard runs either way, and the arithmetic on it merges.
 #[test]
 fn merges_when_the_image_read_precedes_the_guard() {
     let src = r#"
@@ -2136,11 +2013,6 @@ fn f(c: bool, p: vec2i) -> f32 {
     assert_eq!(count_ifs(&function_named(&module, "f").body), 0);
 }
 
-/// The re-sugar hoists the accept arm's `Emit`s above the operator.  A
-/// single-use fetch is forwarded into the right operand, where `&&` guards
-/// it again, so it folds; an implicit-LOD sample (pinned at its `Emit` by
-/// the emitter) and a fetch with a second reference (bound ahead of the
-/// operator) would run unconditionally, so those keep their `if`.
 #[test]
 fn short_circuit_keeps_an_implicit_lod_sample_under_its_guard() {
     let src = r#"
@@ -2166,10 +2038,6 @@ fn twice(c: bool, p: vec2i) -> bool {
     }
 }
 
-/// The fetch is read once, but its consumer twice: the emitter binds the
-/// consumer (its cone repeats the fetch), and that `let` would put the
-/// fetch ahead of the `&&`.  The fold declines as it does for a fetch read
-/// twice; a two-use consumer that reaches no fetch still folds.
 #[test]
 fn short_circuit_keeps_a_fetch_whose_consumer_binds() {
     let src = r#"
@@ -2218,10 +2086,6 @@ fn f(c: bool, uv: vec2f) -> bool {
     )));
 }
 
-/// The IR sheds the tail `return;`s naga's front-end synthesises
-/// ([`strip_tail_void_returns`]), so the body the inliner reads has no
-/// `Return` at all; a guard before the rest of the body folds that rest
-/// into its else, and a return inside a loop stays.
 #[test]
 fn strips_tail_void_returns_the_generator_would_elide() {
     let src = r#"
@@ -2260,4 +2124,31 @@ fn looped(c: bool) {
         contains_return(&function_named(&module, "looped").body),
         "a return inside a loop stays"
     );
+}
+
+#[test]
+fn a_dead_ray_query_arm_goes_unless_it_proceeds() {
+    let src = |op: &str| {
+        format!(
+            "enable wgpu_ray_query;\n\
+             @group(0) @binding(0) var acc: acceleration_structure;\n\
+             @compute @workgroup_size(1) fn main() {{\n\
+                 var rq: ray_query;\n\
+                 rayQueryInitialize(&rq, acc, RayDesc(4u, 255u, 0.1, 100.0, \
+                     vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0)));\n\
+                 if false {{ {op}; }}\n\
+             }}"
+        )
+    };
+    let has_if = |module: &naga::Module| {
+        module.entry_points[0]
+            .function
+            .body
+            .iter()
+            .any(|s| matches!(s, naga::Statement::If { .. }))
+    };
+    let (_, module) = run_pass(&src("rayQueryTerminate(&rq)"));
+    assert!(!has_if(&module), "a result-less ray query op is dead code");
+    let (_, module) = run_pass(&src("_ = rayQueryProceed(&rq)"));
+    assert!(has_if(&module), "a proceed defines a result");
 }

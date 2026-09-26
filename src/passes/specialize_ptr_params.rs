@@ -1,25 +1,21 @@
-//! Pre-validation repair for pointer parameters naga rejects: WGSL core
-//! (unrestricted_pointer_parameters) allows parameters pointing into
-//! workgroup / storage / uniform space and tint accepts them; naga's
-//! validator limits parameters to function / private.
+//! Pre-validation repair for pointer parameters naga rejects: WGSL's
+//! `unrestricted_pointer_parameters` admits workgroup / storage / uniform pointer parameters and
+//! tint accepts them, while naga 30.0.1 validates only function / private ones
+//! (`InvalidArgumentPointerSpace`, wgpu #5158).
 //!
-//! Every call site passing a WHOLE global (`Expression::GlobalVariable`)
-//! is retargeted to a per-root clone of the callee with the parameter
-//! deleted and its uses reading the global directly - tint's own
-//! direct-variable-access lowering.  Forwarded pointers resolve
-//! recursively at clone-build time.  Element-rooted pointers (`f(&arr[i])`)
-//! carry a call-site-dependent access chain a clone cannot express; those
-//! call sites stay on the original.
+//! A call site passing a whole global (`Expression::GlobalVariable`) is retargeted to a per-root
+//! clone of the callee with the parameter deleted and its uses reading the global, tint's own
+//! direct-variable-access lowering; forwarded pointers resolve recursively at clone-build time.
+//! An element-rooted pointer (`f(&arr[i])`) carries a call-site-dependent access chain a clone
+//! cannot express, so its call stays on the original.
 //!
-//! naga's uniformity analyzer PANICS (index out of bounds) on a `Call` to
-//! a higher-indexed function and clones append at the arena end, so clones
-//! are built bottom-up and `restore_call_order` re-sorts the arena behind
-//! surviving callers.
+//! naga's uniformity analyzer panics (index out of bounds) on a `Call` to a higher-indexed
+//! function and clones append at the arena end, so clones are built bottom-up and
+//! `restore_call_order` re-sorts the arena behind surviving callers.
 //!
-//! Runs once from [`crate::run`] ahead of validation.  What it cannot
-//! remove - a library helper with no caller, a member- or element-rooted
-//! argument - stays a pointer parameter and validates through
-//! [`validation_stand_in`] instead.
+//! Runs once from [`crate::run`] ahead of validation. What it cannot remove (a library helper
+//! with no caller, a member- or element-rooted argument) stays a pointer parameter and validates
+//! through [`validation_stand_in`].
 
 use super::expr_util::is_library_module;
 use crate::handle_set::{HandleMap, HandleSet};
@@ -50,33 +46,22 @@ fn banned_functions(module: &naga::Module) -> HandleMap<naga::Function, Vec<u32>
         .collect()
 }
 
-/// Rewrite `func` so the parameters at `roots`' ascending positions read
-/// the given globals instead: `FunctionArgument` uses become
-/// `GlobalVariable`, later argument indices shift down, the arguments
-/// disappear.  Both slots are non-emitted pointer expressions, so no
-/// Emit-range surgery; a stale `named_expressions` entry would label the
-/// global with the dead parameter's name.
+/// Rewrite `func` so the parameters at `roots`' ascending positions read the given globals: both
+/// expressions are non-emitted pointers, so no `Emit` range changes, and a stale
+/// `named_expressions` entry would label the global with the dead parameter's name.
 fn retarget_params_to_globals(
     func: &mut naga::Function,
     roots: &[(u32, naga::Handle<naga::GlobalVariable>)],
 ) {
-    let mut substituted = Vec::new();
-    for (h, expr) in func.expressions.iter_mut() {
-        if let naga::Expression::FunctionArgument(arg_idx) = expr {
-            let old = *arg_idx;
-            if let Some(&(_, gv)) = roots.iter().find(|&&(p, _)| p == old) {
-                *expr = naga::Expression::GlobalVariable(gv);
-                substituted.push(h);
-            } else {
-                *arg_idx = old - roots.iter().filter(|&&(p, _)| p < old).count() as u32;
-            }
-        }
-    }
+    let positions: Vec<usize> = roots.iter().map(|&(p, _)| p as usize).collect();
+    let substituted = crate::ir::rewrite::remove_parameters(func, &positions, |p, _| {
+        let at = positions
+            .binary_search(&p)
+            .expect("a root per removed position");
+        naga::Expression::GlobalVariable(roots[at].1)
+    });
     for h in substituted {
         func.named_expressions.shift_remove(&h);
-    }
-    for &(p, _) in roots.iter().rev() {
-        func.arguments.remove(p as usize);
     }
 }
 
@@ -107,9 +92,8 @@ fn call_spec_key(
     Some((callee, roots))
 }
 
-/// Collects the clones `block` needs, and in `declined` the banned callees it
-/// still calls directly: those keep a live caller, so the original survives
-/// compaction and must not lend its name to a clone.
+/// Collect the clones `block` needs and, in `declined`, the banned callees it still calls
+/// directly, whose original therefore survives compaction.
 fn collect_keys_in_block(
     block: &naga::Block,
     caller_exprs: &naga::Arena<naga::Expression>,
@@ -135,9 +119,8 @@ fn collect_keys_in_block(
     });
 }
 
-/// Retarget matching calls to their clones; `CallResult` expressions embed
-/// the callee handle and are queued for rewriting once the arena is
-/// mutable again.
+/// Retarget matching calls to their clones; each `CallResult` embeds the callee, so it is queued
+/// for rewriting once the arena is mutable.
 fn rewrite_calls_in_block(
     block: &mut naga::Block,
     caller_exprs: &naga::Arena<naga::Expression>,
@@ -168,8 +151,6 @@ fn rewrite_calls_in_block(
     changed
 }
 
-/// The clones are few (one per banned callee and argument pattern), so a
-/// list beats a hashed `Vec` key.
 fn clone_for(
     clones: &[(SpecKey, naga::Handle<naga::Function>)],
     key: &SpecKey,
@@ -177,10 +158,8 @@ fn clone_for(
     clones.iter().find(|(k, _)| k == key).map(|&(_, h)| h)
 }
 
-/// Create or reuse the clone for `key`, building the clones IT needs first
-/// so clone-to-clone calls point backwards.  `None` only past the depth cap
-/// (unreachable without recursion); a declined call stays on the original,
-/// whose failure lands in the bailout.
+/// Create or reuse the clone for `key`, building the clones it needs first so clone-to-clone
+/// calls point backwards; `None` only past the depth cap, unreachable without recursion.
 fn ensure_clone(
     module: &mut naga::Module,
     key: &SpecKey,
@@ -199,15 +178,11 @@ fn ensure_clone(
 
     let source = &module.functions[key.0];
     let mut clone = source.clone();
-    // The first clone takes the callee's own name so `--preserve-symbol` and
-    // the name map keep the user's, but only when every call site is being
-    // specialized: a declining one (member / element root, or a forward from
-    // a function that keeps its own banned parameter) keeps the original
-    // alive past compaction, and two functions of one name reach the
-    // generator.  Later clones get `_sp<n>` checked against every
-    // module-scope name: a user declaration named like a suffix survives,
-    // and under preserve-symbols the rename pass would not erase the
-    // collision.
+    // The first clone takes the callee's name so `--preserve-symbol` and the name map keep the
+    // user's, unless a declining call site (member / element root, or a forward from a function
+    // keeping its own banned parameter) keeps the original alive: two functions of one name would
+    // reach the generator. Later clones take a `_sp<n>` free of every module-scope name, since a
+    // preserved collision would survive rename.
     let base = source.name.as_deref().unwrap_or("");
     let first_of_callee =
         !base.is_empty() && !declined.contains(key.0) && !clones.iter().any(|(k, _)| k.0 == key.0);
@@ -259,11 +234,10 @@ fn ensure_clone(
     Some(handle)
 }
 
-/// Rebuild the arena callee-before-caller (stable otherwise) and remap
-/// every `Call` / `CallResult`, entry points included: a surviving caller
-/// retargeted onto an appended clone is exactly the forward reference the
-/// analyzer panics on.  The index lookups are total: every function is
-/// numbered before any call is remapped.
+/// Rebuild the arena callee-before-caller (stable otherwise) and remap every `Call` /
+/// `CallResult`, entry points included: a surviving caller retargeted onto an appended clone is
+/// the forward reference the analyzer panics on. The lookups are total: a function's callees are
+/// numbered before its calls are remapped.
 fn restore_call_order(module: &mut naga::Module) {
     fn callees_of(func: &naga::Function, out: &mut Vec<naga::Handle<naga::Function>>) {
         crate::ir::visit::for_each_statement(&func.body, &mut |stmt| {
@@ -321,12 +295,10 @@ fn restore_call_order(module: &mut naga::Module) {
     }
 }
 
-/// `true` when the module changed; the caller validates afterwards.
-/// Declines for a module without entry points (compaction is
-/// entry-point-rooted, so offending library functions would survive) and
-/// for a banned function named in `frozen_fn_names`: a preserved signature
-/// is an external contract, and preamble-owned text re-ships verbatim, so
-/// dropping the parameter would break the caller that passes it.
+/// Specialize the whole-global call sites of every function with a pointer parameter naga
+/// rejects; `true` when the module changed. Declines a library module (compaction is
+/// entry-point-rooted, so the offending functions would survive) and any module where a banned
+/// function is named in `frozen_fn_names`: a preserved or preamble-owned signature is a contract.
 pub fn specialize_ptr_params(
     module: &mut naga::Module,
     frozen_fn_names: &std::collections::HashSet<String>,
@@ -347,8 +319,7 @@ pub fn specialize_ptr_params(
         return false;
     }
 
-    // Pre-existing callers only: forwarding chains are still
-    // `FunctionArgument`s here and surface after substitution.
+    // Pre-existing callers only: a forwarded pointer is still a `FunctionArgument` here.
     let mut needed: Vec<SpecKey> = Vec::new();
     let mut declined: HandleSet<naga::Function> = Default::default();
     for (_, func) in module.functions.iter() {
@@ -372,12 +343,10 @@ pub fn specialize_ptr_params(
     needed.sort();
     needed.dedup();
 
-    // The collision set holds every module-scope name.
-    let mut used_names: std::collections::HashSet<String> =
-        crate::name_gen::module_scope_names(module)
-            .chain(crate::name_gen::type_names(module))
-            .map(str::to_owned)
-            .collect();
+    let mut used_names: std::collections::HashSet<String> = Default::default();
+    crate::name_gen::for_each_module_name(module, true, &mut |name| {
+        used_names.insert(name.to_owned());
+    });
     let mut clones: Vec<(SpecKey, naga::Handle<naga::Function>)> = Vec::new();
     for key in &needed {
         ensure_clone(
@@ -391,9 +360,7 @@ pub fn specialize_ptr_params(
         );
     }
 
-    // Clones never match `banned` (keyed by pre-existing handles).  Body and
-    // arena are disjoint fields, so the walk reads the arena while
-    // `CallResult` rewrites wait.
+    // Clones never match `banned`, which is keyed by pre-existing handles.
     let mut rewrote = false;
     for (_, func) in module.functions.iter_mut() {
         let naga::Function {
@@ -416,23 +383,20 @@ pub fn specialize_ptr_params(
         }
     }
 
-    // Retargeting strands the originals and an uncalled banned function is
-    // equally fatal, so always compact (entry-point reachability, the sweep
-    // DCE's rule); order restoration must precede validation.
+    // Retargeting strands the originals, and an uncalled banned function is equally fatal, so
+    // always compact; order restoration must precede validation.
     if rewrote {
         restore_call_order(module);
     }
     let functions_before = module.functions.len();
-    // A raw compaction deleted every named override and preserved global the
-    // entry points do not reach, and the anchored pass downstream cannot
-    // restore them.
+    // Anchored: a raw compaction would delete the named overrides and preserved globals the
+    // entry points do not reach, and nothing downstream restores them.
     crate::passes::compact::compact_behind_anchor(module, &|name| frozen_fn_names.contains(name));
     rewrote || module.functions.len() != functions_before
 }
 
-/// `true` when `arg` is pointer-shaped - a global, a pointer parameter, or
-/// an access chain rooted in one.  Anything else at a banned position is a
-/// value naga's call check must still see.
+/// `arg` is a global, a pointer parameter or an access chain rooted in one; anything else at a
+/// banned position is a value naga's call check must still see.
 fn is_pointer_argument(
     mut arg: naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -455,8 +419,7 @@ fn is_pointer_argument(
     }
 }
 
-/// Drop the pointer arguments every call to a banned callee no longer
-/// declares.
+/// Drop the pointer arguments a banned callee no longer declares from every call to it.
 fn drop_pointer_arguments(
     block: &mut naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -484,23 +447,16 @@ fn drop_pointer_arguments(
     });
 }
 
-/// `Some(clone)` when a function keeps a parameter [`specialize_ptr_params`]
-/// could not remove, so `crate::io::validate_module` has something naga
-/// accepts to validate instead.  Each banned parameter becomes a synthetic
-/// module-scope variable of the pointee type in the pointer's own address
-/// space (with a resource binding no real variable holds where the space
-/// needs one); the body then validates under exactly the load / store /
-/// atomic / `workgroupUniformLoad` rules the pointer carried, and calls
-/// drop the arguments the callee no longer declares.  Every handle of
-/// `module` survives, so the `ModuleInfo` naga returns indexes the real
-/// module, the rewritten argument resolving to the same pointer type by
-/// value.  The passes then run on the real module: sound, because WGSL
-/// forbids a written pointer argument from aliasing another argument or any
-/// variable the callee reaches, so a parameter is a root of its own.
-/// Costs one argument scan per validation, plus a module clone only for
-/// this shape.  Residual: an entry point that reaches a `ptr<immediate>`
-/// helper beside a real immediate variable trips naga's one-immediate rule
-/// and bails out.
+/// `Some(stand-in)` when a function keeps a parameter [`specialize_ptr_params`] could not remove,
+/// for `crate::io::validate_module` to validate instead. Each banned parameter becomes a synthetic
+/// global of the pointee type in the pointer's address space (with a binding no real variable
+/// holds where the space needs one), so the body validates under exactly the load / store /
+/// atomic / `workgroupUniformLoad` rules the pointer carried; calls drop the arguments the callee
+/// no longer declares. Every handle survives and a rewritten argument keeps its pointer type, so
+/// the stand-in's `ModuleInfo` indexes the real module, on which the passes run: sound, because
+/// WGSL forbids a written pointer argument from aliasing another argument or any variable the
+/// callee reaches. Residual: an entry point reaching a `ptr<immediate>` helper beside a real
+/// immediate variable trips naga's one-immediate rule and bails out.
 pub fn validation_stand_in(module: &naga::Module) -> Option<naga::Module> {
     let banned = banned_functions(module);
     if banned.is_empty() {
@@ -515,9 +471,8 @@ pub fn validation_stand_in(module: &naga::Module) -> Option<naga::Module> {
         let mut roots = Vec::with_capacity(positions.len());
         for &p in positions {
             let arg = &func.arguments[p as usize];
-            // `ValuePointer` is the only other pointer shape and no WGSL
-            // front end declares one for an argument; naga's own rejection
-            // stands if that ever changes.
+            // No WGSL front end declares a `ValuePointer` argument; should one, naga's own
+            // rejection stands.
             let naga::TypeInner::Pointer { base, space } = module.types[arg.ty].inner else {
                 return None;
             };
@@ -562,8 +517,7 @@ pub fn validation_stand_in(module: &naga::Module) -> Option<naga::Module> {
             drop_pointer_arguments(body, expressions, arguments, &module.types, &banned);
         },
     );
-    // Retargeting removed every banned position, so validation sees no
-    // pointer parameter and the caller never needs a second stand-in.
+    // No banned position is left, so the caller never needs a second stand-in.
     debug_assert!(banned_functions(&clone).is_empty());
     Some(clone)
 }
@@ -609,7 +563,6 @@ mod tests {
                touch(&sh, l.x);\n\
              }",
         );
-        // One clone, original compacted away, no pointer parameters left.
         assert_eq!(module.functions.len(), 1);
         for (_, f) in module.functions.iter() {
             assert!(banned_positions(f, &module.types).is_empty());
@@ -658,8 +611,7 @@ mod tests {
                out_v = read(&sh, l.x);\n\
              }",
         );
-        // The validator already checks CallResult callees; assert anyway to
-        // keep the failure local.
+        // The validator checks `CallResult` callees too; asserting keeps a failure local.
         for (_, f) in module.functions.iter() {
             for (_, e) in f.expressions.iter() {
                 if let naga::Expression::CallResult(target) = e {
@@ -684,8 +636,7 @@ mod tests {
 
     #[test]
     fn surviving_caller_function_keeps_valid_call_order() {
-        // The helper has no banned parameters and survives in place while
-        // its callee becomes an appended clone: the forward-reference shape.
+        // `helper` survives in place, its callee becomes an appended clone: a forward reference.
         let module = assert_recovered(
             "var<workgroup> sh: array<f32, 8>;\n\
              fn touch(p: ptr<workgroup, array<f32, 8>>, i: u32) { (*p)[i] = 1.0; }\n\
@@ -717,8 +668,6 @@ mod tests {
 
     #[test]
     fn a_declining_call_site_keeps_the_original_name_off_the_clone() {
-        // The element-rooted call keeps `touch` alive, so the whole-variable
-        // clone must not be named `touch` as well.
         let mut module = parse(
             "var<workgroup> a: array<u32, 4>;\n\
              var<workgroup> g: array<array<u32, 4>, 2>;\n\
@@ -761,8 +710,6 @@ mod tests {
         );
     }
 
-    /// A raw `KeepUnused::No` deleted every unreferenced named override and
-    /// preserved global; the anchored pass downstream never saw them.
     #[test]
     fn specialization_compaction_keeps_overrides_and_preserved_globals() {
         let mut module = parse(
@@ -904,7 +851,6 @@ mod tests {
 
     #[test]
     fn stand_in_leaves_a_value_argument_for_naga_to_reject() {
-        // A pass bug that puts a value where the pointer was must stay visible.
         let mut module = parse(
             "var<workgroup> s: array<f32, 4>;\n\
              fn inner(p: ptr<workgroup, f32>) { *p = 1.0; }\n\
@@ -932,13 +878,11 @@ mod tests {
 
     #[test]
     fn valid_and_library_modules_are_untouched() {
-        // Pointer params in the FUNCTION space are naga-valid: no trigger.
         let mut valid = parse(
             "fn touch(p: ptr<function, f32>) { *p = 1.0; }\n\
              @compute @workgroup_size(1) fn m() { var x = 0.0; touch(&x); }",
         );
         assert!(!specialize_ptr_params(&mut valid, &Default::default()));
-        // Library module: cleanup cannot root, so the pass declines.
         let mut library = parse("fn touch(p: ptr<workgroup, f32>) { *p = 1.0; }");
         assert!(!specialize_ptr_params(&mut library, &Default::default()));
         crate::io::validate_module(&library).expect("the stand-in carries the library helper");
@@ -951,8 +895,7 @@ mod review_regressions {
 
     #[test]
     fn clone_names_keep_the_original_and_avoid_existing_declarations() {
-        // Two roots: the first clone inherits `touch`, the second needs a
-        // suffix that must not shadow the user's `touch_sp2`.
+        // The second clone's `_sp2` would collide with the user's `touch_sp2`.
         let mut module = crate::io::parse_wgsl(
             "var<workgroup> sh: array<f32, 8>;\n\
              var<workgroup> other: array<f32, 8>;\n\
@@ -982,8 +925,6 @@ mod review_regressions {
 
     #[test]
     fn frozen_function_names_decline_the_repair() {
-        // Preamble-owned text re-ships verbatim, so its signature must not
-        // change.
         let mut module = crate::io::parse_wgsl(
             "var<workgroup> sh: array<f32, 8>;\n\
              fn touch(p: ptr<workgroup, array<f32, 8>>, i: u32) { (*p)[i] = 1.0; }\n\

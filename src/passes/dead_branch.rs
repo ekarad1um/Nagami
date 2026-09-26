@@ -1,40 +1,22 @@
-//! Dead-branch elimination.  Five phases run per function on every sweep,
-//! in this order:
+//! Dead-branch elimination, five phases per function in this order:
 //!
-//! 1. Short-circuit re-sugaring folds the `if/else store` shapes naga's
-//!    WGSL frontend emits for `&&` / `||` back into `Binary` `LogicalAnd` /
-//!    `LogicalOr` expressions.  It must run first: the later phases destroy
-//!    the untransformed frontend shape it matches.
-//! 2. Register promotion (`forward_single_store_locals`) forwards a
-//!    same-block single-store / single-load local to its value, which makes
-//!    the re-sugar + const-fold collapse idempotent.
-//! 3. Redundant else-store elimination drops stores of the literal the
-//!    variable already holds on that branch.
-//! 4. Constant-condition / structural cleanup (`eliminate_dead_branches`)
-//!    strips `if (true)` / `if (false)` arms and, in the same walk, elides
-//!    empty If / Block / Switch, all-arms-noop Switch (selector included:
-//!    naga expressions carry no effects), `else` after an unconditionally
-//!    terminating accept arm (`discard` never counts: demote-to-helper
-//!    continues past it), code after a terminator, `loop { .. break if
-//!    true; }` when no bare break / continue would mis-target, `break if
-//!    false` when the body proves another exit, and single-default-case
-//!    Switch splicing.
-//! 5. Trailing return merging (`merge_trailing_returns`): a top-level
-//!    `if c { return a; } return b;` whose arms are pure becomes
-//!    `return select(b, a, c);`, chain by chain.
+//! 1. Short-circuit re-sugaring folds the `if/else store` shapes naga's WGSL front-end emits for
+//!    `&&` / `||` back into `LogicalAnd` / `LogicalOr`; first, as the later phases destroy the
+//!    shape it matches.
+//! 2. Register promotion (`forward_single_store_locals`) forwards a same-block single-store /
+//!    single-load local to its value, which makes the re-sugar + const-fold collapse idempotent.
+//! 3. Redundant else-store elimination drops stores of the literal the variable already holds on
+//!    that branch.
+//! 4. Constant-condition and structural cleanup (`eliminate_dead_branches`).
+//! 5. Trailing return merging (`merge_trailing_returns`): `if c { return a; } return b;` with pure
+//!    arms becomes `return select(b, a, c);`.
 //!
-//! A void function's tail is normalised before phase 1
-//! (`strip_tail_void_returns`): phase 4's else-elision would otherwise
-//! splice `if c { A; return; } else { B; return; }` into
-//! `if c { A; return; } B; return;`, a guard the strip has to fold back
-//! to `if c { A } else { B }`.
-//!
-//! Every fold that could delete - or, by splicing a never-falls-through
-//! arm, make unreachable - what tint credits as a loop's only exit is
-//! guarded (`contains_return`, `splice_loses_tint_loop_exit`).
-//!
-//! Branch flipping (`if c {} else { x; }` -> `if !c { x; }`) is an
-//! emit-time rewrite in the generator, not a pass here.
+//! A void function's tail is normalised first (`strip_tail_void_returns`): else-elision would
+//! otherwise turn `if c { A; return; } else { B; return; }` into `if c { A; return; } B; return;`,
+//! a guard the strip folds back.  Every fold that could delete, or by splicing a
+//! never-falls-through arm make unreachable, what tint credits as a loop's only exit is guarded
+//! (`contains_return`, `splice_loses_tint_loop_exit`).  Branch flipping (`if c {} else { x; }` ->
+//! `if !c { x; }`) is the generator's, at emit time.
 
 use rustc_hash::FxHashMap;
 
@@ -48,24 +30,14 @@ use crate::ir::rewrite::{Rewrite, rewrite_block};
 use crate::ir::visit::{Scope, contains_return, nested_blocks};
 use crate::pipeline::{Pass, PassContext};
 
-/// Match `[Emit..] Store` - a re-sugar accept arm that computes an
-/// intermediate (`{ let _e = a < b; d = _e; }`) before storing it - and
-/// return the store's `(pointer, value)`.
-///
-/// The leading `Emit`s get hoisted into the parent block, so after the fold
-/// they evaluate UNCONDITIONALLY in the IR.  Sound because `Emit`
-/// expressions are side-effect-free (every effectful or control-flow
-/// construct is a distinct `Statement` kind, rejected here), WGSL
-/// bounds-checks out-of-range indexing rather than trapping, the `&&` /
-/// `||` discards the hoisted value whenever the guard fails, and lifting a
-/// computation OUT of a conditional can only reduce non-uniformity.
-///
-/// Whether the GPU also evaluates it unconditionally is the emitter's call:
-/// a single-reference expression is forwarded into the operator's right
-/// operand, where the short-circuit guards it again, so cheap work and a
-/// single-use fetch cost nothing, while a `let` ahead of the operator runs
-/// where the guard stopped it: the fold declines where that `let`
-/// would hold an [`is_expensive_expr`] ([`hoisted_fetch_stays_unconditional`]).
+/// Match a re-sugar accept arm `[Emit..] Store` (`{ let _e = a < b; d = _e; }`); the store's
+/// `(pointer, value)`.  The fold hoists the `Emit`s into the parent block, unconditional in the
+/// IR: sound, since `Emit` expressions have no effects (effectful constructs are statements,
+/// rejected here), WGSL never traps on an out-of-range index, the operator discards the value
+/// when the guard fails, and leaving a conditional only reduces non-uniformity.  On the GPU a
+/// single-reference expression is forwarded into the right operand, guarded again, but a `let`
+/// ahead of the operator runs unguarded: the fold declines where that `let` would hold an
+/// [`is_expensive_expr`] ([`hoisted_fetch_stays_unconditional`]).
 fn store_with_leading_emits(
     block: &naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -99,14 +71,11 @@ fn store_with_leading_emits(
     store
 }
 
-/// Whether the emitter would run a fetch among `hoisted` ahead of the
-/// operator: an [`is_uniformity_constrained_expr`] binds at its `Emit`
-/// whatever its count, and an expression with a second reference
-/// (`counts`) binds - by the byte rule or because its cone repeats work -
-/// with every single-reference operand of the range spelled inline in its
-/// `let`.  The walk is the emitter's (`cone_repeats_work`): through the
-/// single-reference operands only, a multi-reference one being a binding
-/// of its own, judged as itself.
+/// The emitter would run a fetch among `hoisted` ahead of the operator: an
+/// [`is_uniformity_constrained_expr`] binds at its `Emit` whatever its count, and an expression
+/// with a second reference binds with every single-reference operand of the range inline in its
+/// `let`.  The walk mirrors the emitter's `cone_repeats_work`: through single-reference operands
+/// only, a multi-reference one being a binding judged as itself.
 fn hoisted_fetch_stays_unconditional(
     hoisted: &[naga::Handle<naga::Expression>],
     expressions: &naga::Arena<naga::Expression>,
@@ -136,10 +105,8 @@ fn hoisted_fetch_stays_unconditional(
     })
 }
 
-/// The re-sugar skips constant-`bool` guards: `const_fold` runs earlier, so
-/// such an `if` is dead-branch-eliminable outright, and re-sugaring it to
-/// `d = false && x` would block that elimination and can leave a larger
-/// residue (e.g. a dead loop gated on a zero-init bool).
+/// The re-sugar skips a constant-`bool` guard: phase 4 removes that `if` outright, and
+/// `d = false && x` would block it, possibly keeping a dead loop gated on a zero-init bool.
 fn is_const_bool(
     cond: naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -162,29 +129,19 @@ fn hoist_leading_emits(rebuilt: &mut naga::Block, accept: naga::Block) {
 
 // MARK: Single-store local forwarding (register promotion)
 
-/// Forward a local with exactly one whole-variable store and otherwise only
-/// loads (`var t; t = E; use(t)`): every `Load(t)` is redirected to `E` and
-/// the store dropped.  This collapses the per-join re-sugar chain
-/// `t1 = a && b; t2 = t1 && c; if t2` to `if (a && b && c)` and makes the
-/// re-sugar idempotent: re-parsing that output re-lowers to fresh single-use
-/// temps that fold straight back to the same shape.
+/// Forward a local with one whole-variable store, one load and no initialiser
+/// (`var t; t = E; use(t)`): the load is redirected to `E` and the store dropped.  This collapses
+/// the re-sugar chain `t1 = a && b; t2 = t1 && c; if t2` to `if (a && b && c)` and makes the
+/// re-sugar idempotent: a re-parse re-lowers to single-use temps that fold straight back.
 ///
-/// Soundness: the reference census is exhaustive (`total_refs == 1 + loads`,
-/// built from the canonical handle visitors, so any missed reference kind
-/// fails the equality and bails); `t` has no initialiser; and the store and
-/// the materialising `Emit` of every load are top-level statements of the
-/// SAME block, store first, so no load observes a pre-store value.  `E`'s
-/// evaluation position is unchanged (its `Emit` stays put), and the
-/// generator's `must_bind` still guards load-versus-write hazards when
-/// it later inlines `E`.  A forward that would make a static-error or
-/// sign-sensitive slot const answers to the gates `load_dedup`'s own
-/// forwarding does ([`super::load_dedup::decline_static_error_forwards`],
-/// [`super::load_dedup::decline_sign_sensitive_forwards`]), a declined
-/// load keeping its store.
-///
-/// The dead `var t` and orphaned `Load(t)` are left for the downstream
-/// dead-local / dead-expression cleanup later in the fixpoint; without it a
-/// stray `var t;` survives (size, never correctness).
+/// Sound: the reference census is exhaustive (built from the canonical handle visitors, so a
+/// missed reference kind fails `total_refs == 2` and bails), and the store and the load's
+/// materialising `Emit` are top-level statements of the SAME block, store first, so the load
+/// never sees a pre-store value.  `E`'s `Emit` stays put, and the generator's `must_bind` still
+/// guards load-versus-write hazards when it inlines `E`.  A static-error or sign-sensitive slot
+/// answers to `load_dedup`'s gates ([`super::load_dedup::decline_static_error_forwards`],
+/// [`super::load_dedup::decline_sign_sensitive_forwards`]); a declined load keeps its store.  The
+/// dead `var t` and orphaned `Load(t)` are left to normalization.
 fn forward_single_store_locals(
     function: &mut naga::Function,
     types: &naga::UniqueArena<naga::Type>,
@@ -200,10 +157,9 @@ fn forward_single_store_locals(
     let mut whole_stores = vec![0u32; nlocals];
     let mut store_value: Vec<Option<naga::Handle<naga::Expression>>> = vec![None; nlocals];
     let mut load_count = vec![0usize; nlocals];
-    // Lowest-indexed EXPRESSION consuming each handle: forwarding a load to
-    // a value appended behind one of its consumers would create a forward
-    // reference naga rejects.  Only expression consumers constrain arena
-    // order; statement consumers rely on the store-before-load-`Emit` gate.
+    // Lowest-indexed EXPRESSION consuming each handle: forwarding a load to a value appended
+    // behind a consumer makes a forward reference naga rejects (statement consumers rely on the
+    // store-before-load-`Emit` gate).
     let mut min_consumer = vec![u32::MAX; function.expressions.len()];
     {
         let exprs = &function.expressions;
@@ -300,8 +256,6 @@ fn forward_single_store_locals(
         return false;
     }
 
-    // The orphaned loads keep their `Emit` slots for the dead-expression
-    // cleanup later in the fixpoint.
     Rewrite {
         map: &redirects,
         backward_only: false,
@@ -335,11 +289,10 @@ struct ForwardCensus<'a> {
     min_consumer: &'a [u32],
 }
 
-/// `value` is a bare load of another candidate (`var t = c;`).  Forwarding
-/// both in one sweep would chain `Load(t) -> Load(c) -> E_c`, which the
-/// non-transitive apply cannot follow: `c`'s store is removed while `Load(t)`
-/// still points at the orphaned `Load(c)`, which then reads zero-init.  Such
-/// `t` are deferred to a later sweep.
+/// `value` is a bare load of another candidate (`var t = c;`): forwarding both in one sweep
+/// chains `Load(t) -> Load(c) -> E_c`, which the non-transitive rewrite cannot follow, leaving
+/// `Load(t)` on the orphaned `Load(c)`, which reads zero-init once `c`'s store goes.  Such a `t`
+/// waits a sweep.
 fn is_candidate_copy(
     value: naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -355,10 +308,9 @@ fn is_candidate_copy(
     )
 }
 
-/// [`collect_forwards`]' per-local scratch, sized once per function and
-/// wiped per block over the locals the block stored, so no block pays an
-/// allocation: a candidate's store position in the block being scanned,
-/// the loads found after it, and every load already claimed by a block.
+/// [`collect_forwards`]' per-local scratch, sized once per function and wiped per block over the
+/// locals it stored: a candidate's store position in the block, the loads after it, and every
+/// load a block already claimed.
 struct ForwardScan {
     store_idx: Vec<Option<usize>>,
     found: Vec<Vec<naga::Handle<naga::Expression>>>,
@@ -388,17 +340,11 @@ fn collect_forwards(
             scan.store_idx[l.index()] = Some(i);
         }
     }
-    // Key on the load's MATERIALISATION (its `Emit` index), never on a
-    // consumer: `let snap = t; t = E; use(snap)` emits `Load(t)` BEFORE the
-    // store yet consumes it after, and forwarding it to `E` would silently
-    // replace the pre-store value.  Scanning only this block's own `Emit`s
-    // also keeps forwarding same-block: a load inside a nested loop / if is
-    // matched only against a store of that block, never an enclosing one
-    // (folding a loop-invariant into a guard can expose an infinite loop tint
-    // rejects).
-    // One list per local rather than a set: an expression is emitted once, so
-    // `counted` (shared with the nested walks, since no handle can be emitted
-    // in two blocks) rejects a repeat and the count below stays exact.
+    // Key on the load's MATERIALISATION (its `Emit`), never a consumer: `let snap = t; t = E;
+    // use(snap)` emits `Load(t)` before the store and consumes it after.  Only this block's own
+    // `Emit`s count, so a load in a nested loop / if never matches an enclosing store (folding a
+    // loop-invariant into a guard can expose an infinite loop tint rejects).  `counted`, shared
+    // with the nested walks, rejects a repeated handle and keeps the count below exact.
     for (i, stmt) in block.iter().enumerate() {
         let naga::Statement::Emit(range) = stmt else {
             continue;
@@ -457,7 +403,8 @@ fn remove_forwarded_stores(
     });
 }
 
-use super::load_dedup::{collect_modified_locals, is_zero_literal};
+use super::expr_util::is_zero_literal;
+use super::load_dedup::collect_modified_locals;
 use super::scoped_map::ScopedMap;
 use crate::handle_set::{HandleMap, HandleSet};
 
@@ -475,9 +422,6 @@ impl Pass for DeadBranchPass {
         let mut changed = 0usize;
 
         let const_lits = super::const_fold::constant_literals(module);
-        // The forwarder's index bounds and the speculation gate both resolve
-        // types against the module, and the bounds are sized only after the
-        // re-sugar, whose arena rebuild renumbers every handle.
         crate::ir::visit::for_each_function_taken(module, &mut |body, function, module| {
             changed += run_phases(body, function, module, &const_lits, ctx);
         });
@@ -499,12 +443,12 @@ fn run_phases(
         changed += strip_tail_void_returns(&mut function.body);
     }
     changed += resugar_short_circuits(function);
-    // Untouched so far, the function is the one the shared analyses
-    // describe.
+    // Sized after the re-sugar, whose arena rebuild renumbers every handle; an untouched function
+    // is the one the shared analyses describe.
     let access_lens = if changed == 0 {
         ctx.access_lens(body, function, module)
     } else {
-        super::expr_util::access_static_lengths(function, module).into()
+        super::expr_util::access_static_lengths(function, module, None).into()
     };
     changed += usize::from(forward_single_store_locals(
         function,
@@ -526,17 +470,13 @@ fn run_phases(
 
 // MARK: Short-circuit re-sugaring
 
-// naga's WGSL frontend lowers a short-circuit operator to a local plus an
-// if/else that stores the intermediate result:
+// naga's WGSL front-end lowers a short-circuit operator to a local and an if/else:
 //
 //   a && b  =>  var d: bool; if (a)  { d = b; } else { d = false; }
 //   a || b  =>  var d: bool; if (!a) { d = b; } else { d = true; }
-//
-// This phase folds both shapes back into `Binary(LogicalAnd / LogicalOr)`.
 
-/// Re-sugar gate: only locals that are read anywhere fold.  A never-read
-/// join is dead code the else-store and dead-branch phases delete outright;
-/// folding it first would only append a `Binary` for compaction to sweep.
+/// Re-sugar gate: only a local read somewhere folds; a never-read join is dead code the later
+/// phases delete, and folding it first would only append a `Binary` for compaction to sweep.
 fn compute_resugar_foldable(function: &naga::Function) -> Vec<bool> {
     let mut loaded = vec![false; function.local_variables.len()];
     for (_, expr) in function.expressions.iter() {
@@ -549,17 +489,26 @@ fn compute_resugar_foldable(function: &naga::Function) -> Vec<bool> {
     loaded
 }
 
-/// Fold every lowered short-circuit join, then renumber the arena in
-/// emission order.  Each fold appends its `Binary` at the arena END, behind
-/// the consumers of the join's load that naga created earlier (`select(..,
-/// d)`, `!d`, the next join's condition), and register promotion refuses to
-/// forward a value past an earlier-indexed consumer.  The rebuild puts the
-/// `Binary` where its `Emit` now sits - ahead of those consumers - so the
-/// next phase can collapse `d = a && b; use(d)` into `use(a && b)`, and
-/// drops the dead `LogicalNot` an `||` fold unwrapped, which would otherwise
-/// pin the same guard.
+/// Fold every lowered short-circuit join, then renumber the arena in emission order: a fold
+/// appends its `Binary` behind the consumers of the join's load (`select(.., d)`, `!d`, the next
+/// join's condition), past which register promotion refuses to forward.  The rebuild moves the
+/// `Binary` to its `Emit`, ahead of them, so `d = a && b; use(d)` collapses into `use(a && b)`,
+/// and drops the dead `LogicalNot` an `||` fold unwrapped, which would pin the same guard.
 fn resugar_short_circuits(function: &mut naga::Function) -> usize {
     let foldable = compute_resugar_foldable(function);
+    // Both shapes need an `else` that is one store to a foldable local; without one, skip the
+    // counts and a rebuild that would change nothing.
+    let mut candidate = false;
+    crate::ir::visit::for_each_statement(&function.body, &mut |stmt| {
+        if let naga::Statement::If { reject, .. } = stmt
+            && let Some((pointer, _)) = single_store_info(reject)
+        {
+            candidate |= store_target_foldable(pointer, &function.expressions, &foldable);
+        }
+    });
+    if !candidate {
+        return 0;
+    }
     // A fold appends only behind every handle it hoists, so the counts of
     // the hoisted expressions hold across the walk.
     let (counts, _) = super::expr_util::live_expression_ref_counts(function);
@@ -603,11 +552,9 @@ fn desugar_short_circuit(
                     accept,
                     reject,
                 } => {
-                    // `&&`: `if cond { [emits..]; d = val; } else { d = false; }`
-                    // -> hoisted emits; `d = cond && val;`.  Both operands are in
-                    // scope in the parent block: `cond`'s Emit dominates the If,
-                    // and `val`'s producers are the hoisted accept-arm Emits,
-                    // placed ahead of the Binary.
+                    // `&&`: `if cond { [emits..]; d = val; } else { d = false; }` -> the emits;
+                    // `d = cond && val;`.  Both operands are in scope: `cond`'s Emit dominates
+                    // the If, and `val`'s producers are the hoisted Emits, ahead of the Binary.
                     if !is_const_bool(condition, expressions)
                         && let Some((ptr_r, val_r)) = single_store_info(&reject)
                         && is_bool_false(expressions, val_r)
@@ -641,19 +588,13 @@ fn desugar_short_circuit(
                         return;
                     }
 
-                    // `||`: `if !cond { [emits..]; d = val; } else { d = true; }`
-                    // -> hoisted emits; `d = cond || val;`.  Same scope argument;
-                    // `cond` (the `LogicalNot` operand) is in scope transitively.
-                    // The negation is recovered two ways: a literal `LogicalNot`
-                    // unwraps, and an `==` / `!=` un-flips into a FRESH
-                    // expression (const_fold's De Morgan turns the lowering's
-                    // `!(x == y)` into `x != y` before this phase, so
-                    // equality-left `||` only reaches here flipped).  Un-flipping
-                    // the equality pair is NaN-safe in both directions, unlike
-                    // the ordered comparisons.  The fresh handle references only
-                    // `condition`'s own operands (their Emits dominate the If) and
-                    // is covered by starting the Emit range at it.  Structural
-                    // guards run FIRST so a failed match appends nothing.
+                    // `||`: `if !cond { [emits..]; d = val; } else { d = true; }` -> the emits;
+                    // `d = cond || val;`, scoped as for `&&`.  A `LogicalNot` unwraps; an `==` /
+                    // `!=` (const_fold's De Morgan already turned `!(x == y)` into `x != y`)
+                    // un-flips into a FRESH expression, NaN-safe for the equality pair unlike the
+                    // ordered comparisons; it reads only `condition`'s operands, and the Emit
+                    // range starts at it.  The structural guards run first, so a failed match
+                    // appends nothing.
                     if let Some((ptr_r, val_r)) = single_store_info(&reject)
                         && is_bool_true(expressions, val_r)
                         && let Some((ptr_a, val_a)) =
@@ -737,10 +678,8 @@ fn desugar_short_circuit(
     changed
 }
 
-/// Match a block that is exactly one `Store` and return its `(pointer,
-/// value)`: the re-sugar's REJECT arm (`d = false` / `d = true`).  A
-/// constant store is a `Literal` needing no `Emit`, so any `Emit` means the
-/// arm is not the declarative short-circuit value and is rejected.
+/// A block that is exactly one `Store`, the re-sugar's REJECT arm (`d = false` / `d = true`):
+/// its literal needs no `Emit`, so any `Emit` rejects.
 fn single_store_info(
     block: &naga::Block,
 ) -> Option<(
@@ -794,15 +733,11 @@ fn unwrap_logical_not(
 
 // MARK: Constant-condition elimination
 
-/// `block` (recursively) holds a statement producing a result expression
-/// (`Call` / `Atomic` with a result, `WorkGroupUniformLoad`, `RayQuery`,
-/// `Subgroup*`).  Constant-condition collapses keep such branches: dropping
-/// the producer orphans its result, which fails validation and rolls the
-/// whole pass back every sweep.  A result-less `Call` / `Atomic` produces
-/// nothing and is deleted like any dead code (vetoing it kept every
-/// `if (DEBUG) { log(); }` and its callee alive).
+/// `block` (recursively) holds a [`produces_result`] statement.  Constant-condition collapses keep
+/// such a branch: dropping the producer orphans its result, which fails validation and rolls the
+/// whole pass back every sweep.
 fn block_has_result_producer(block: &naga::Block) -> bool {
-    block.iter().any(statement_has_result_producer)
+    crate::ir::visit::any_statement(block, &mut produces_result)
 }
 
 /// Empty, or a lone bare `Break` (which targets the switch itself).
@@ -815,6 +750,11 @@ fn case_body_is_switch_local_noop(body: &naga::Block) -> bool {
 }
 
 fn statement_has_result_producer(stmt: &naga::Statement) -> bool {
+    crate::ir::visit::any_in_statement(stmt, &mut produces_result)
+}
+
+/// The statement itself produces a result (its nested blocks aside).
+fn produces_result(stmt: &naga::Statement) -> bool {
     use naga::Statement as S;
     matches!(
         stmt,
@@ -825,21 +765,23 @@ fn statement_has_result_producer(stmt: &naga::Statement) -> bool {
             result: Some(_),
             ..
         } | S::WorkGroupUniformLoad { .. }
-            | S::RayQuery { .. }
+            | S::RayQuery {
+                fun: naga::RayQueryFunction::Proceed { .. },
+                ..
+            }
             | S::SubgroupBallot { .. }
             | S::SubgroupGather { .. }
             | S::SubgroupCollectiveOperation { .. }
-    ) || nested_blocks(stmt).any(block_has_result_producer)
+    )
 }
 
-/// Fold constant `If` / `Switch` / `break if` conditions and apply the
-/// module doc's structural cleanups; returns the transformation count.
+/// Fold constant `If` / `Switch` / `break if` conditions and, in the same walk, elide empty
+/// If / Block / Switch, an all-no-op Switch, `else` after an always-terminating accept arm, code
+/// after a terminator and a single-default-case Switch; the count of rewrites.
 ///
-/// `in_loop` is true anywhere inside a loop (a dropped `Return` exits it
-/// from any depth); `break_binds_to_loop` only where a bare `Break` would
-/// target that loop (false inside switch cases, which capture `Break`).
-/// Both feed the guards that keep a block carrying what tint counts as the
-/// enclosing loop's only exit.
+/// `in_loop` holds anywhere inside a loop (a dropped `Return` exits it from any depth);
+/// `break_binds_to_loop` only where a bare `Break` targets that loop (not in a switch case).  Both
+/// feed the guards that keep what tint counts as the enclosing loop's only exit.
 fn eliminate_dead_branches(
     block: &mut naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -930,15 +872,11 @@ fn eliminate_dead_branches(
                 reject,
             } => match resolve_to_literal(expressions, condition, const_lits) {
                 Some(naga::Literal::Bool(taken)) => {
-                    // One arm for both conditions so the hazard list cannot
-                    // drift between them.  Keep the `if` when dropping the
-                    // untaken arm would orphan a statement result (invalid IR:
-                    // whole-pass rollback every sweep) or lose a loop exit
-                    // under tint's analysis, which sequences reachability
-                    // without const-evaluating conditions: the dropped arm may
-                    // carry the loop's only exit, and splicing a kept arm that
-                    // never falls through strands the rest of the block,
-                    // un-crediting a trailing `break` / `return`.
+                    // Keep the `if` when dropping the untaken arm would orphan a statement result
+                    // or lose a loop exit under tint's analysis, which sequences reachability
+                    // without const-evaluating conditions: the dropped arm may carry the loop's
+                    // only exit, and a spliced arm that never falls through strands the rest of
+                    // the block, un-crediting a trailing `break` / `return`.
                     let (kept, dropped) = if taken {
                         (&accept, &reject)
                     } else {
@@ -966,12 +904,8 @@ fn eliminate_dead_branches(
                     if accept.is_empty() && reject.is_empty() {
                         changed += 1;
                     } else if !reject.is_empty() && block_definitely_terminates(&accept) {
-                        // Else-elision: `if c { return; } else { x; }` ->
-                        // `if c { return; } x;`.  Fires even when `reject`
-                        // also terminates: the dropped `else {}` outweighs
-                        // the dead-but-conditional `if c { return v1; }`,
-                        // and only symmetric value-less returns would make
-                        // the trailing return redundant (not collapsed).
+                        // `if c { return; } else { x; }` -> `if c { return; } x;`, also when
+                        // `reject` terminates: `if c { return a; } return b;` is shorter.
                         let hoisted = reject;
                         rebuilt.push(
                             naga::Statement::If {
@@ -997,11 +931,9 @@ fn eliminate_dead_branches(
             },
 
             naga::Statement::Switch { selector, cases } => {
-                // Every arm a no-op: the switch is dead, selector included
-                // (naga expressions carry no effects; calls / atomics are
-                // statements and make an arm non-trivial).  Checked before
-                // the constant-selector path, whose bare-break guard would
-                // otherwise keep a `case: { break; }` forever.
+                // All arms no-ops: the switch is dead, selector included (naga expressions carry
+                // no effects).  Before the constant-selector path, whose bare-break guard would
+                // keep a `case: { break; }` forever.
                 if cases
                     .iter()
                     .all(|c| case_body_is_switch_local_noop(&c.body))
@@ -1010,16 +942,11 @@ fn eliminate_dead_branches(
                     continue;
                 }
                 if let Some(value) = resolve_switch_value(selector, expressions, const_lits) {
-                    // Splicing the matched chain drops the other cases, so
-                    // keep the switch when any case carries a result producer
-                    // (orphaned result: invalid IR, whole-pass rollback) or,
-                    // inside a loop, a `Return` that may be the exit tint
-                    // credits the loop with (bare `Break`s here target the
-                    // switch, so only Returns matter).  Checking ALL cases
-                    // over-keeps when the matched chain owns the Return -
-                    // rare, and the cost is a kept-but-dead wrapper.  The
-                    // degenerate splice below drops only empty prefix cases
-                    // and needs no such guard.
+                    // Splicing the matched chain drops the other cases: keep the switch when any
+                    // case holds a result producer or, in a loop, a `Return` tint may credit as
+                    // the loop's exit (bare `Break`s here target the switch).  Checking ALL cases
+                    // over-keeps when the matched chain owns the Return, at the cost of a dead
+                    // wrapper; the degenerate splice below, dropping only empty cases, needs none.
                     if cases.iter().any(|c| block_has_result_producer(&c.body))
                         || (in_loop && cases.iter().any(|c| contains_return(&c.body)))
                     {
@@ -1043,8 +970,7 @@ fn eliminate_dead_branches(
                                 // No match, no default: nothing runs.
                                 changed += 1;
                             }
-                            // The chain holds a switch-targeting bare `Break`
-                            // (splicing would mis-target it) or its splice
+                            // A bare `Break` in the chain would mis-target, or the splice
                             // would shade the loop's trailing exit.
                             Some(_) => {
                                 rebuilt.push(naga::Statement::Switch { selector, cases }, span);
@@ -1052,11 +978,9 @@ fn eliminate_dead_branches(
                         }
                     }
                 } else {
-                    // naga lowers `case X, Y, default: { body }` (and a lone
-                    // `default`) to empty fall-through prefix cases plus a
-                    // `default` carrying the body, which therefore always
-                    // runs exactly once: splice it, unless it holds a bare
-                    // `Break` that would mis-target without the wrapper.
+                    // naga lowers `case X, Y, default: { body }` (and a lone `default`) to empty
+                    // fall-through cases before a `default` holding the body, which always runs
+                    // once: splice it, unless a bare `Break` in it would mis-target.
                     let degenerate = cases.split_last().is_some_and(|(last, prefix)| {
                         last.value == naga::SwitchValue::Default
                             && !last.fall_through
@@ -1078,9 +1002,8 @@ fn eliminate_dead_branches(
                 break_if: Some(bi),
             } => match resolve_to_literal(expressions, bi, const_lits) {
                 Some(naga::Literal::Bool(true)) => {
-                    // `break if true`: body + continuing run once.  Unwrap
-                    // only when no bare Break / Continue targets this loop
-                    // (it would mis-target).
+                    // `break if true`: body + continuing run once; unwrap unless a bare Break /
+                    // Continue targets this loop (it would mis-target).
                     if !contains_bare_loop_control(&body)
                         && !contains_bare_loop_control(&continuing)
                     {
@@ -1098,12 +1021,10 @@ fn eliminate_dead_branches(
                         );
                     }
                 }
-                // `break if false` never fires, but tint's loop-exit
-                // analysis is syntactic: when it is the loop's only lexical
-                // exit, dropping it turns tint-valid input into "loop does
-                // not exit" (naga validates an exit-less `loop {}`).  Drop
-                // it only when the body proves another exit; `continuing`
-                // cannot carry a bare Break or Return in valid IR.
+                // `break if false` never fires, but tint's loop-exit analysis is syntactic: as the
+                // loop's only lexical exit, dropping it turns tint-valid input into "loop does not
+                // exit" (naga validates an exit-less `loop {}`).  Drop it only when the body has
+                // another; valid IR bars a bare Break or Return in `continuing`.
                 Some(naga::Literal::Bool(false))
                     if contains_bare_break(&body) || contains_return(&body) =>
                 {
@@ -1129,7 +1050,6 @@ fn eliminate_dead_branches(
                 }
             },
 
-            // An emptied nested block would otherwise ship as a vacuous `{}`.
             naga::Statement::Block(inner) if inner.is_empty() => {
                 changed += 1;
             }
@@ -1143,10 +1063,8 @@ fn eliminate_dead_branches(
             }
         }
 
-        // Everything after a terminator is dead.  Gated like the collapses
-        // above: an unreachable result producer must stay (orphaned result:
-        // whole-pass rollback), and then the WHOLE tail stays, since dropping
-        // its neighbours could strip an `Emit` covering its operands.
+        // Everything after a terminator is dead, but an unreachable result producer must stay, and
+        // with it the WHOLE tail: dropping its neighbours could strip an `Emit` of its operands.
         if block_definitely_terminates(&rebuilt) {
             let tail: Vec<_> = statements.by_ref().collect();
             if tail
@@ -1167,18 +1085,11 @@ fn eliminate_dead_branches(
     changed
 }
 
-/// Control never falls off the end of `stmt`.  `bare_break_terminates` is the
-/// ONE thing the two callers answer differently: in a plain block a `Break`
-/// leaves the construct, in a switch case it only resumes after the switch.
-/// Everything else - `Return`, `Continue`, the `Loop` exit analysis, the
-/// switch's exhaustiveness test - is the same either way, and one copy of it
-/// is what stops a fix landing on one side only.
-///
-/// `Kill` is NOT a terminator: under demote-to-helper execution continues
-/// past `discard`, and tint requires the statements after it (a trailing
-/// `return`, a loop's exit) to stay; treating it as terminating strips
-/// reachable code and yields "missing return" / "loop does not exit"
-/// rejections.
+/// Control never falls off the end of `stmt`.  `bare_break_terminates` is all the two callers
+/// differ on: in a plain block a `Break` leaves the construct, in a switch case it resumes after
+/// the switch.  `Kill` is NOT a terminator: under demote-to-helper execution continues past
+/// `discard`, and tint requires what follows (a trailing `return`, a loop's exit) to stay, or it
+/// rejects with "missing return" / "loop does not exit".
 fn tail_terminates(stmt: &naga::Statement, bare_break_terminates: bool) -> bool {
     let block = |b: &naga::Block| block_tail_terminates(b, bare_break_terminates);
     match stmt {
@@ -1186,27 +1097,21 @@ fn tail_terminates(stmt: &naga::Statement, bare_break_terminates: bool) -> bool 
         naga::Statement::Break => bare_break_terminates,
         naga::Statement::Block(inner) => block(inner),
         naga::Statement::If { accept, reject, .. } => block(accept) && block(reject),
-        // naga admits exactly two exits: a bare `Break` in `body`, or
-        // `break_if` - `continuing` may carry neither by IR contract, and
-        // `Return` / `Kill` leave the function, not the loop.  `break_if` is
-        // armed only from the end of `body` or a bare `Continue`, so a body
-        // that reaches neither disarms it; the body's tail is otherwise
-        // irrelevant, falling off its end going around again.  Demanding it
-        // unconditionally kept naga's appended `return` on every
-        // `fn f() -> T { loop { ... return v; ... } }`, failing validation
-        // and shipping uncompiled.  A `Break` here binds to THIS loop
-        // whatever construct the caller asked about, so the flag is moot.
+        // naga admits two loop exits: a bare `Break` in `body`, or `break_if` (`continuing` may
+        // carry neither by IR contract; a `Return` leaves the function).  `break_if` is armed only
+        // from the end of `body` or a bare `Continue`, so a body reaching neither disarms it.
+        // Without `break_if` the body's tail is irrelevant (falling off it goes around again);
+        // demanding it would keep naga's appended `return` after `loop { ... return v; ... }`,
+        // which fails validation.  A `Break` here binds to THIS loop, so the flag is moot.
         naga::Statement::Loop { body, break_if, .. } => {
             !contains_bare_break(body)
                 && (break_if.is_none()
                     || (block_definitely_terminates(body) && !contains_bare_continue(body)))
         }
-        // Terminates iff every non-fall-through case exits BEYOND the switch
-        // (a bare Break only resumes after it), a Default exists, and the
-        // last case does not fall through - a shape naga's frontend never
-        // emits but the inlining / CSE rebuilders can, and falling off the
-        // end is Break-equivalent.  Cases are always asked the beyond-switch
-        // question, so the flag is moot here as well.
+        // Terminates iff every non-fall-through case exits BEYOND the switch (a bare Break only
+        // resumes after it), a Default exists, and the last case does not fall through (naga's
+        // front-end never emits that shape; falling off the end is Break-equivalent).  Cases are
+        // always asked the beyond-switch question, so the flag is moot here too.
         naga::Statement::Switch { cases, .. } => {
             let last_falls_through = cases.last().is_some_and(|c| c.fall_through);
             cases
@@ -1214,9 +1119,8 @@ fn tail_terminates(stmt: &naga::Statement, bare_break_terminates: bool) -> bool 
                 .all(|c| c.fall_through || case_body_terminates_beyond_switch(&c.body))
                 && cases.iter().any(|c| c.value == naga::SwitchValue::Default)
                 && !last_falls_through
-                // A bare `break` anywhere in a case (not only last, e.g.
-                // `case 1: { if (c) { break; } return; }`) resumes after the
-                // switch; the per-case tail check cannot see it.
+                // A bare `break` anywhere in a case (`case 1: { if (c) { break; } return; }`)
+                // resumes after the switch; the per-case tail check cannot see it.
                 && !cases.iter().any(|c| contains_bare_break(&c.body))
         }
         _ => false,
@@ -1229,18 +1133,14 @@ fn block_tail_terminates(block: &naga::Block, bare_break_terminates: bool) -> bo
         .is_some_and(|stmt| tail_terminates(stmt, bare_break_terminates))
 }
 
-/// Control never falls off the end of `block`.  `pub(crate)`: the generator
-/// synthesises a trailing zero-value return only when the body provably
-/// never falls through, and sharing the predicate keeps that guard in
-/// lockstep with the return-stripping here.
+/// Control never falls off the end of `block`; the generator's synthesised trailing `return`
+/// shares this judgement, so the two stay in lockstep.
 pub(crate) fn block_definitely_terminates(block: &naga::Block) -> bool {
     block_tail_terminates(block, /*bare_break_terminates=*/ true)
 }
 
-/// The case body's tail exits BEYOND the switch (function or enclosing
-/// loop): `Break` only exits the switch and resumes after it, so it does not
-/// count; `Continue` jumps past the switch to the loop's continuing block,
-/// so it does.
+/// The case body's tail exits BEYOND the switch: a `Break` only resumes after it and does not
+/// count, a `Continue` reaches the loop's `continuing` and does.
 fn case_body_terminates_beyond_switch(block: &naga::Block) -> bool {
     block_tail_terminates(block, /*bare_break_terminates=*/ false)
 }
@@ -1294,10 +1194,8 @@ fn case_body_has_bare_break(cases: &[naga::SwitchCase], start_idx: usize) -> boo
     false
 }
 
-/// Search `block` for a bare `Break` / `Continue` bound to the enclosing
-/// loop, descending only through constructs that do not rebind them: a
-/// `Loop` rebinds both, a `Switch` rebinds `Break` but not `Continue`.
-/// Everything else delegates its descent to `nested_blocks`, so a new
+/// A bare `Break` / `Continue` in `block` bound to the construct enclosing it: a `Loop` rebinds
+/// both, a `Switch` only `Break`, and everything else descends through `nested_blocks`, so a new
 /// block-bearing naga variant is entered by construction.
 fn contains_loop_control(block: &naga::Block, want_break: bool, want_continue: bool) -> bool {
     block.iter().any(|stmt| match stmt {
@@ -1323,7 +1221,6 @@ fn contains_bare_continue(block: &naga::Block) -> bool {
     )
 }
 
-/// A bare `Break` or `Continue` targeting the immediately enclosing loop.
 fn contains_bare_loop_control(block: &naga::Block) -> bool {
     contains_loop_control(
         block, /*want_break=*/ true, /*want_continue=*/ true,
@@ -1331,21 +1228,15 @@ fn contains_bare_loop_control(block: &naga::Block) -> bool {
 }
 
 /// A bare `Break` targeting the immediately enclosing `Switch` or `Loop`.
-/// Guards case splicing (without the wrapper the `Break` would mis-target)
-/// and load_dedup's switch meet (a case-level `Break` reaches post-switch
-/// code with the PRE-break cache state the fall-off-the-end meet never
-/// sees).
 pub(crate) fn contains_bare_break(block: &naga::Block) -> bool {
     contains_loop_control(
         block, /*want_break=*/ true, /*want_continue=*/ false,
     )
 }
 
-/// A construct's behavior set under tint's (WGSL-spec) analysis - which of
-/// {Next, Return, Break, Continue} executing it can produce - WITHOUT
-/// const-evaluating conditions.  `brk` / `cont` are the bare behaviors at
-/// the construct's own level; `Switch` and `Loop` absorb them structurally,
-/// so no binding context is threaded.  `Kill` is `next` (demote-to-helper).
+/// A construct's WGSL behavior set (which of Next, Return, Break, Continue it can produce) as
+/// tint computes it, WITHOUT const-evaluating conditions.  `brk` / `cont` are bare at the
+/// construct's own level; `Switch` and `Loop` absorb them, so no binding context is threaded.
 #[derive(Clone, Copy)]
 struct TintBehavior {
     next: bool,
@@ -1362,8 +1253,7 @@ impl TintBehavior {
         cont: false,
     };
 
-    /// Behavior of `self` followed by `then`: `then` is unreachable (and
-    /// contributes nothing) unless `self` can fall through.
+    /// `self` followed by `then`, which contributes only if `self` can fall through.
     fn then(self, then: Self) -> Self {
         if !self.next {
             return self;
@@ -1376,7 +1266,7 @@ impl TintBehavior {
         }
     }
 
-    /// Behavior of exclusive alternatives (e.g. the two arms of an `If`).
+    /// Exclusive alternatives, an `If`'s arms.
     fn union(self, other: Self) -> Self {
         Self {
             next: self.next || other.next,
@@ -1387,9 +1277,8 @@ impl TintBehavior {
     }
 }
 
-/// Sequenced behavior of a block: statements after one that cannot fall
-/// through are unreachable and contribute nothing - the property the
-/// reachability-blind `contains_*` scans cannot express.
+/// A block's sequenced behavior: statements after one that cannot fall through contribute
+/// nothing, which the reachability-blind `contains_*` scans cannot express.
 fn tint_block_behavior(block: &naga::Block) -> TintBehavior {
     let mut acc = TintBehavior::NEXT_ONLY;
     for stmt in block.iter() {
@@ -1426,9 +1315,8 @@ fn tint_stmt_behavior(stmt: &naga::Statement) -> TintBehavior {
             tint_block_behavior(accept).union(tint_block_behavior(reject))
         }
         naga::Statement::Switch { cases, .. } => {
-            // Case `i` runs its body then, on `fall_through`, case `i + 1`'s,
-            // so effective behaviors fold right-to-left.  Falling past the
-            // last case, a case-level Break, and a selector matching no case
+            // Case `i` runs its body then, on `fall_through`, case `i + 1`'s: fold right-to-left.
+            // Falling past the last case, a case-level Break, and a selector matching no case
             // (no Default) all yield Next.
             let mut union = TintBehavior {
                 next: false,
@@ -1492,14 +1380,11 @@ fn tint_stmt_behavior(stmt: &naga::Statement) -> TintBehavior {
     }
 }
 
-/// Splicing `spliced` in place of a const-folded wrapper would deny the
-/// enclosing loop its tint-credited exit.  The wrapper's dead arm kept
-/// `Next` alive under tint's no-const-eval sequencing; the bare content is
-/// safe only if it still falls through (every following statement, e.g. a
-/// trailing `break`, stays reachable) or itself carries a credited exit: a
-/// `Return`, or a bare `Break` where one binds to the loop.  A `return`
-/// sequenced behind a `continue` is never credited and cannot rescue the
-/// splice.
+/// Splicing `spliced` in place of a const-folded wrapper would deny the enclosing loop its
+/// tint-credited exit: the wrapper's dead arm kept `Next` alive under tint's no-const-eval
+/// sequencing, so the bare content must still fall through (keeping a trailing `break` reachable)
+/// or carry a credited exit itself, a `Return` or a bare `Break` bound to the loop.  A `return`
+/// behind a `continue` is never credited.
 fn splice_loses_tint_loop_exit(spliced: &naga::Block, break_binds_to_loop: bool) -> bool {
     let b = tint_block_behavior(spliced);
     !(b.next || b.ret || (break_binds_to_loop && b.brk))
@@ -1525,26 +1410,15 @@ fn switch_chain_splice_loses_tint_loop_exit(
     !(b.next || b.ret || (break_binds_to_loop && b.brk))
 }
 
-// Redundant else-store elimination.  naga lowers `&&` / `||` chains to
-//
-//     var d: bool;                               // zero-init: false
-//     if (a)  { d = b; } else { d = false; }     // &&
-//     if (!a) { d = b; } else { d = true; }      // ||
-//
-// where an arm often stores what `d` already holds: with condition
-// `Load(d)`, `d` is false in the reject arm and true in the accept arm;
-// with `!Load(d)`, the reverse; and an unmodified zero-init `d` makes
-// `d = false` a no-op.  Such arms are emptied.
+// MARK: Redundant else-store elimination
 
-/// A value that a local variable is known to hold at a given program point.
+/// A value a local is known to hold at a program point.
 #[derive(Clone, Debug, PartialEq)]
 enum KnownValue {
     /// The type's zero/default value (matches any zero literal or `ZeroValue`).
     Zero,
     Literal(naga::Literal),
 }
-
-// MARK: Redundant else-store elimination
 
 /// WGSL zero-initialises locals without an initialiser; literal inits are
 /// known outright.
@@ -1575,11 +1449,9 @@ fn eliminate_redundant_else_stores_in_function(
     {
         known_values.insert(lh, kv);
     }
-    // Per local, its latest materialised `Load` with no store since.
-    // Condition narrowing is sound only on such a fresh load: a stale
-    // forwarded one (`let t = d; d = false; if t {..}`) reflects the
-    // pre-store value, and narrowing on it would clobber the post-store
-    // known value and drop a live branch.
+    // Per local, its latest materialised `Load` with no store since.  Narrowing is sound only on
+    // such a load: a stale one (`let t = d; d = false; if t {..}`) holds the pre-store value, and
+    // narrowing on it would clobber the post-store known value and drop a live branch.
     let mut fresh_loads = Default::default();
     eliminate_redundant_else_stores(
         &mut function.body,
@@ -1621,8 +1493,7 @@ fn condition_load_is_fresh(
     }
 }
 
-/// Recursively walk a block, tracking known values of locals, and clear
-/// branches that only store a value the variable already holds.
+/// Empty every `if` arm that only stores values its locals already hold; the count of rewrites.
 fn eliminate_redundant_else_stores(
     block: &mut naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -1639,12 +1510,9 @@ fn eliminate_redundant_else_stores(
                 accept,
                 reject,
             } => {
-                // Each arm: narrow, recurse, roll back to the narrowed entry
-                // for the redundancy check, then roll back to the pre-if
-                // state.  `cond_fresh` is decided once, up front: an
-                // accept-arm store must not perturb the reject decision.
-                // Written out per arm: one shared body needs the narrowing as
-                // a function pointer, which stops it inlining.
+                // An arm is judged against its narrowed entry state, not what its own stores
+                // left; `cond_fresh` is decided up front, so an accept-arm store cannot perturb
+                // the reject decision.
                 let cond_fresh = condition_load_is_fresh(condition, expressions, fresh_loads);
                 let cp_pre_if = known_values.checkpoint();
 
@@ -1669,8 +1537,6 @@ fn eliminate_redundant_else_stores(
                     );
                 known_values.rollback_to(cp_pre_if);
 
-                // Same shape for `reject`, and the same order for the same
-                // reason.
                 if cond_fresh {
                     narrow_for_reject(condition, expressions, known_values);
                 }
@@ -1701,8 +1567,7 @@ fn eliminate_redundant_else_stores(
                     changed += 1;
                 }
 
-                // A conditional store leaves the local unknown and its prior
-                // load stale; the removal is logged for outer rollback.
+                // A conditional store leaves its local unknown and its prior load stale.
                 let mut modified = Default::default();
                 collect_modified_locals(accept, expressions, &mut modified);
                 collect_modified_locals(reject, expressions, &mut modified);
@@ -1713,8 +1578,6 @@ fn eliminate_redundant_else_stores(
             }
 
             naga::Statement::Emit(range) => {
-                // Record the freshest load; every store arm below
-                // invalidates it.
                 for h in range.clone() {
                     if let naga::Expression::Load { pointer } = expressions[h]
                         && let naga::Expression::LocalVariable(d) = expressions[pointer]
@@ -1739,7 +1602,6 @@ fn eliminate_redundant_else_stores(
                         known_values.remove(&lh);
                     }
                 } else if let Some(lh) = root_local_var(*pointer, expressions) {
-                    // Partial store: value unknown.
                     known_values.remove(&lh);
                     fresh_loads.remove(lh);
                 }
@@ -1788,14 +1650,11 @@ fn eliminate_redundant_else_stores(
                     known_values,
                     fresh_loads,
                 );
-                // `continuing` is entered from every `continue` edge and the
-                // body's fall-through, not sequentially after its tail, so a
-                // fact the body set (e.g. `known[d] = true` before a `break`)
-                // may not hold there and inheriting it would delete a live
-                // continuing store.  Rolling back to the post-wipe state is a
-                // sound meet.  `fresh_loads` needs no reset: a surviving entry
-                // means `d` is unwritten since that load, which naga emits on
-                // every path into continuing.
+                // `continuing` is entered from every `continue` and the body's fall-through, so a
+                // fact the body walk ends with (`known[d] = true` before a `break`) may not hold
+                // there: restart from the post-wipe state.  `fresh_loads` needs no reset: a
+                // surviving entry means `d` is unwritten since that load, emitted on every path
+                // into `continuing`.
                 known_values.rollback_to(cp_loop);
                 changed += eliminate_redundant_else_stores(
                     continuing,
@@ -1817,7 +1676,6 @@ fn eliminate_redundant_else_stores(
                 );
             }
 
-            // Pointer writes by callees / atomics / ray / cooperative ops.
             other => crate::ir::visit::visit_statement_write_pointers(other, &mut |p| {
                 if let Some(lh) = root_local_var(p, expressions) {
                     known_values.remove(&lh);
@@ -1830,9 +1688,7 @@ fn eliminate_redundant_else_stores(
     changed
 }
 
-/// Accept-arm narrowing: `Load(d)` implies `d == true`, `!Load(d)` implies
-/// `d == false`.  Inserts go through `ScopedMap` so the caller's checkpoint
-/// rolls them back.
+/// Accept-arm narrowing: `Load(d)` implies `d == true`, `!Load(d)` implies `d == false`.
 fn narrow_for_accept(
     condition: &naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -1854,8 +1710,7 @@ fn narrow_for_accept(
     }
 }
 
-/// Reject-arm narrowing: `Load(d)` implies `d == false`, `!Load(d)` implies
-/// `d == true`.
+/// Reject-arm narrowing: `Load(d)` implies `d == false`, `!Load(d)` implies `d == true`.
 fn narrow_for_reject(
     condition: &naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -1932,12 +1787,9 @@ fn expr_matches_known(
     }
 }
 
-/// Literal value of `handle`, resolving `Constant` through `const_lits` (so
-/// folds fire before `const_fold` inlines named constants; abstract
-/// literals are filtered upstream).  `Override` is deliberately not
-/// resolved: its init is only a default the pipeline can replace at draw
-/// time, so folding through it would erase code on a value that changes
-/// post-compile.
+/// Literal value of `handle`, a `Constant` resolved through `const_lits` (so folds fire before
+/// `const_fold` inlines named constants).  Never an `Override`: its init is a default the
+/// pipeline can replace, and folding it would erase code on a value set after compilation.
 fn resolve_to_literal(
     expressions: &naga::Arena<naga::Expression>,
     handle: naga::Handle<naga::Expression>,
@@ -1965,17 +1817,13 @@ fn is_zero_value(
 
 // MARK: Tail void returns
 
-/// Normalise a void function's tail, `block` being in tail position: the
-/// trailing `return;`s go; the first guard `if c { S; return; } T` folds
-/// the rest of the block into its else (`if c { S } else { T }`: exact,
-/// since `T` ran only when the guard did not return, and shorter by the
-/// `return;`); then the last statement's own tails are normalised in turn -
-/// the tails the generator's `elide_tail_void_returns` prints without their
-/// returns, never a loop's, since a return inside one exits it and falling
-/// off the body does not.  naga's front-end re-synthesises the returns on
-/// every parse, so this keeps the shape the passes read equal to the text:
-/// the inliner's single-return splice sees a void helper whose `if` naga
-/// closed with returns.  The count of rewrites.
+/// Normalise a void function's tail, `block` being in tail position: drop the trailing
+/// `return;`s, fold the rest of the block after the first guard `if c { S; return; } T` into its
+/// else (`if c { S } else { T }`: `T` ran only when the guard did not return), then recurse into
+/// the last statement's tails, those the generator's `elide_tail_void_returns` prints without
+/// their returns (never a loop's: a return inside one exits it, falling off the body does not).
+/// naga's front-end re-synthesises the returns on every parse, so this keeps the IR the passes
+/// read equal to the text (the inliner's single-return splice included).  The count of rewrites.
 fn strip_tail_void_returns(block: &mut naga::Block) -> usize {
     let mut rewritten = 0;
     while let Some(naga::Statement::Return { value: None }) = block.last() {
@@ -2042,19 +1890,13 @@ fn strip_tail_void_returns(block: &mut naga::Block) -> usize {
 
 // MARK: Trailing return merging
 
-/// `[.., If { c, accept: [Emit*, Return a], reject: [] }, Emit*, Return b]`
-/// at a function's top level becomes `[.., Emit*, Emit*, Emit(s), Return s]`
-/// with `s = select(b, a, c)`, repeated inward while the shape holds; the
-/// count merged.  A pure early return spells three characters shorter as
-/// a `select`, and a body whose only `Return` is the trailing one is the
-/// shape the single-call splice takes.  The arm's `Emit`s ran only under
-/// the guard and the tail's only once it fell through; both now run
-/// unconditionally, so their expressions must be safe to speculate
-/// ([`emits_speculatable`]) and cheap enough to run for nothing
-/// ([`SPECULATED_ARITHMETIC_BOUND`]); what any of them reads was emitted at
-/// the top level before the guard, earlier on its own side (still ahead of
-/// it), or needs no `Emit`, so the move keeps naga's block scoping.
-/// `select` takes scalars and vectors only.
+/// `[.., If { c, accept: [Emit*, Return a], reject: [] }, Emit*, Return b]` at a function's top
+/// level becomes `[.., Emit*, Emit*, Emit(s), Return s]` with `s = select(b, a, c)`, repeated
+/// inward while the shape holds; the count merged.  Shorter, and a lone trailing `Return` is the
+/// shape the single-call splice takes.  Both `Emit` runs become unconditional, so they must be
+/// safe to speculate ([`emits_speculatable`]) and cheap ([`SPECULATED_ARITHMETIC_BOUND`]); what
+/// they read was emitted before the guard, earlier on their own side, or needs no `Emit`, so
+/// naga's block scoping holds.  `select` takes scalars and vectors only.
 fn merge_trailing_returns(function: &mut naga::Function, module: &naga::Module) -> usize {
     let selectable = function.result.as_ref().is_some_and(|result| {
         matches!(
@@ -2157,18 +1999,14 @@ fn merge_trailing_returns(function: &mut naga::Function, module: &naga::Module) 
     merged
 }
 
-/// Whether every expression the `Emit`s in `statements` introduce may run
-/// where its guard no longer decides.  naga expressions carry no effects,
-/// so only these answer no: [`ExprClass::NOT_SPECULATABLE`] - the convergent
-/// class or a cooperative-matrix op, tied to the guard's control flow by the
-/// uniformity rules; a ray-query read, tied to its object's state; an
-/// expensive op, whose evaluation is what the guard was saving (a guarded
-/// texture resolve became unconditional loads on the GPU) - and an
-/// integer `/` `%` `<<` `>>` by a runtime operand - defined by WGSL, yet a
-/// guarded division by zero is what such a guard exists for, so it keeps
-/// it.  Float `/` `%` are IEEE arithmetic on any operand.  The divisor test
-/// reads the LEAF's const-ness, not the cone's.  How much of the rest a
-/// merge may run for nothing is [`SPECULATED_ARITHMETIC_BOUND`]'s question.
+/// Every expression the `Emit`s in `statements` introduce may run where its guard no longer
+/// decides.  naga expressions carry no effects, so only these answer no: the
+/// [`ExprClass::NOT_SPECULATABLE`] classes (a convergent or cooperative-matrix op, tied to the
+/// guard's control flow by the uniformity rules; a ray-query read, tied to its object's state; an
+/// expensive op, the evaluation the guard saves) and an integer `/` `%` `<<` `>>` by a runtime
+/// operand: defined by WGSL, but a guarded division by zero is what such a guard exists for.
+/// Float `/` `%` are IEEE on any operand.  The divisor test reads the LEAF's const-ness, not the
+/// cone's.
 fn emits_speculatable<'a>(
     statements: impl Iterator<Item = &'a naga::Statement>,
     function: &naga::Function,
@@ -2214,14 +2052,10 @@ fn emits_speculatable<'a>(
     })
 }
 
-/// Arithmetic a merge may make unconditional on either side: a `select`
-/// runs both arms where a uniform guard ran one, and no backend turns it
-/// back into a branch, so the arm the guard skipped (a colour map's
-/// polynomial, the higher degrees an early return left out) is work every
-/// invocation pays.  Comparisons, the logical operators and earlier merges'
-/// `select`s are the guards' own work in either form and do not count, so
-/// a chain of cheap guarded returns still collapses whole; the bound sits
-/// where such chains pass and polynomial arms stop.
+/// Arithmetic a merge may make unconditional on either side: no backend turns a `select` back
+/// into a branch, so the arm a uniform guard skipped is work every invocation pays.  Comparisons,
+/// logical operators and earlier merges' `select`s are the guards' own work and do not count; the
+/// bound passes chains of cheap guarded returns and stops polynomial arms.
 const SPECULATED_ARITHMETIC_BOUND: usize = 16;
 
 /// The [`ExprClass::ARITHMETIC`] nodes the `Emit`s in `statements`

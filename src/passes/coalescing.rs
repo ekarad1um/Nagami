@@ -1,37 +1,28 @@
-//! Variable coalescing: same-typed locals with disjoint live ranges share
-//! one backing local, shrinking the declaration list and the rename
-//! alphabet.
+//! Variable coalescing: same-typed locals with disjoint live ranges share one backing local,
+//! shrinking the declaration list and the rename alphabet.
 //!
-//! Live ranges are `(first, last)` positions from a DFS statement walk; any
-//! overlap in traversal order counts as simultaneously live, so only
-//! unambiguously disjoint locals merge.  Locals with initialisers are
-//! excluded (the init would have to be re-materialised at every alias site).
+//! Live ranges are `(first, last)` positions of a DFS statement walk; any overlap in traversal
+//! order counts as simultaneously live, so only unambiguously disjoint locals merge. Locals with
+//! an initialiser are excluded (the init would have to be re-materialised at every alias site). A
+//! merge can turn a copy between its two locals into a store of the value the slot already holds
+//! (`let e = b; a = e;` with `a` on `b`'s slot); `load_dedup` retires those in the next sweep.
 //!
-//! A merge can turn a copy between its two locals into a store of the
-//! value the shared slot already holds (`let e = b; a = e;` with `a` on
-//! `b`'s slot); load_dedup retires those in the sweep after.
-//!
-//! DFS order alone misses two hazards: a loop body whose first touch of a
-//! local is a read (served by zero-init on iteration 1 and by the back edge
-//! afterwards), and an `if` whose one arm writes while the other reads.  A
-//! per-scope first-touch gate (`coalesce_safe`) therefore refuses any local
-//! whose first action in some control-flow scope is not a `Store`: such a
-//! local reads the slot's prior contents on some path, and aliasing would
-//! substitute another local's last value.  The gate is over-conservative
-//! (`x = 1.0; if c { let y = x; }` is refused although the outer store
-//! dominates) but correct without per-path dataflow.
+//! DFS order misses two hazards: a loop body whose first touch of a local is a read (zero-init on
+//! iteration 1, the back edge after), and an `if` whose one arm writes while the other reads. A
+//! per-scope first-touch gate (`coalesce_safe`) therefore refuses a local whose first action in
+//! some scope is not a `Store`: it reads the slot's prior contents on some path. The gate is
+//! over-conservative (`x = 1.0; if c { let y = x; }` is refused although the outer store
+//! dominates) but needs no per-path dataflow.
 //!
 //! # Partial writes to aggregates
 //!
-//! `v.x = ..` / `arr[0] = ..` write one element and leave the rest at WGSL's
-//! promised zero-init, so coalescing onto a prior local would leak its
-//! residue into the unwritten bytes even though the first touch IS a store.
-//! Each local carries an `ElementInit` bitset of written elements, and every
-//! read site refuses coalescing unless the elements it touches are written
-//! on every reaching path: `v.x=..; v.y=..; v.z=..; let p = v;` is covered
-//! and safe, `arr[0]=..; let v = arr[2];` is not.  `If` merges by
-//! intersection; `Switch` and `Loop` never propagate writes, since case
-//! fall-through and early-`break` paths would otherwise be mis-classified.
+//! `v.x = ..` / `arr[0] = ..` leave the other elements at WGSL's zero-init, so a shared slot would
+//! leak the prior local's residue there although the first touch is a store. Each local carries
+//! an `ElementInit` bitset of written elements, and a read refuses coalescing unless the elements
+//! it touches are written on every reaching path (`v.x=..; v.y=..; v.z=..; let p = v;` covers a
+//! `vec3`, `arr[0]=..; let v = arr[2];` does not). `If` merges by intersection; `Switch` and
+//! `Loop` never propagate writes, since fall-through and early-`break` paths would be
+//! mis-classified.
 
 use crate::error::Error;
 use crate::handle_set::{HandleMap, HandleSet};
@@ -42,12 +33,9 @@ use crate::pipeline::{Pass, PassContext};
 #[derive(Debug, Default)]
 pub struct CoalescingPass;
 
-/// Per-local liveness summary.  `coalesce_safe` stays `true` iff in every
-/// block scope touching the local the first touch is a write (a `Store` /
-/// `CooperativeStore` destination, or a child `If` / `Block` that
-/// unconditionally writes it) AND every read resolves to elements provably
-/// written on every reaching path; either gate failing means some execution
-/// reads the slot's pre-coalesce contents.
+/// Per-local liveness summary. `coalesce_safe` holds iff in every scope touching the local the
+/// first touch is a write (a `Store` / `CooperativeStore` destination, or a child `If` / `Block`
+/// writing it unconditionally) and every read is covered on every reaching path.
 #[derive(Debug, Clone, Copy)]
 struct LocalUse {
     ty: naga::Handle<naga::Type>,
@@ -56,20 +44,15 @@ struct LocalUse {
     used: bool,
     init_is_none: bool,
     coalesce_safe: bool,
-    /// A store writes only part of the local.  tint's uniformity analysis
-    /// keys on the VARIABLE and a member / index store depends on its current
-    /// value, so such an aggregate placed on a lane whose previous occupant
-    /// was non-uniform inherits that non-uniformity and a barrier or
-    /// derivative it gates is rejected: in a module holding anything that
-    /// analysis constrains it may open a lane but never joins one.  Values
-    /// are unaffected (the coverage gate is exact).
+    /// A store writes only part of the local. tint's uniformity analysis keys on the variable and
+    /// a partial store depends on its current value, so on a lane whose previous occupant was
+    /// non-uniform the local inherits the non-uniformity and a barrier or derivative it gates is
+    /// rejected: under a uniformity constraint it opens a lane but never joins one (values are
+    /// unaffected).
     partially_stored: bool,
 }
 
-/// Elements tracked per aggregate (one `u64` bit each).  Larger aggregates
-/// can never reach full coverage, so whole and dynamic-index reads of them
-/// refuse coalescing.  Covers every vector, matrix, typical struct and
-/// arrays up to length 64.
+/// Elements tracked per aggregate, one `u64` bit each.
 const MAX_TRACKED_ELEMENTS: u32 = 64;
 
 /// Which part of an aggregate local a pointer chain touches.
@@ -77,22 +60,17 @@ const MAX_TRACKED_ELEMENTS: u32 = 64;
 pub(crate) enum ElementSpec {
     /// The whole local: a full overwrite for a store, every byte for a load.
     Full,
-    /// One-level `AccessIndex(LocalVariable(L), i)`: element / member /
-    /// column `i`.
+    /// One-level `AccessIndex(LocalVariable(L), i)`: element, member or column `i`.
     Index(u32),
-    /// Runtime-indexed `Access` or a nested chain: reads demand full
-    /// coverage, writes add none.
+    /// Runtime-indexed `Access` or a nested chain: reads demand full coverage, writes add none.
     Dynamic,
 }
 
-/// Per-local written-element state; catches a partial store followed by an
-/// uncovered read, which the first-touch gate cannot see (the first touch
-/// IS a store, just a partial one).
+/// Per-local written-element state: the coverage gate.
 #[derive(Debug, Clone, Copy)]
 struct ElementInit {
-    /// `0` for untrackable types (runtime- / override-sized arrays, opaque
-    /// types) and `MAX_TRACKED_ELEMENTS + 1` for oversize aggregates; both
-    /// make full coverage reachable only through an explicit full store.
+    /// `0` for an untrackable type (runtime- / override-sized array, opaque type),
+    /// `MAX_TRACKED_ELEMENTS + 1` past the cap: only a whole store covers either.
     element_count: u32,
     /// Bit `i`: element `i` written through a one-level `AccessIndex` store.
     elements_written: u64,
@@ -134,9 +112,8 @@ impl ElementInit {
         (self.elements_written & (1u64 << idx)) != 0
     }
 
-    /// If-merge: only what BOTH arms wrote survives.  The inputs describe
-    /// one local, so `element_count` agrees by construction; `max` is a
-    /// no-op defence and the debug-assert catches drift.
+    /// If-merge: only what both arms wrote survives. Both describe one local, so `element_count`
+    /// agrees and `max` is a no-op defence.
     fn intersect(self, other: Self) -> Self {
         debug_assert!(
             self.element_count == other.element_count
@@ -159,10 +136,7 @@ impl ElementInit {
     }
 }
 
-/// Trackable element count of `ty`: `MAX_TRACKED_ELEMENTS + 1` for oversize
-/// aggregates (full coverage then needs a whole store) and `0` for types
-/// with no enumerable structure (pointers, images, samplers, runtime- /
-/// override-sized arrays, atomics).
+/// The `ElementInit::element_count` of a local of type `ty`.
 fn element_count_for_type(
     ty: naga::Handle<naga::Type>,
     types: &naga::UniqueArena<naga::Type>,
@@ -170,10 +144,8 @@ fn element_count_for_type(
     match types[ty].inner {
         naga::TypeInner::Scalar(_) => 1,
         naga::TypeInner::Vector { size, .. } => size as u32,
-        // Matrices are addressed by COLUMN (`AccessIndex(m, i)`, `i` in
-        // `0..columns`), so counting columns lets a column-built matrix
-        // reach full coverage; sub-column writes (`m[i].x`) are depth-2 and
-        // resolve to `Dynamic`, which still demands full coverage.
+        // Addressed by column, so a column-built matrix reaches full coverage; `m[i].x` is
+        // depth 2, `Dynamic`.
         naga::TypeInner::Matrix { columns, .. } => columns as u32,
         naga::TypeInner::Array {
             size: naga::ArraySize::Constant(n),
@@ -198,9 +170,7 @@ fn element_count_for_type(
     }
 }
 
-/// Root `LocalVariable` of a pointer chain plus which part of it the chain
-/// targets: a one-level constant `AccessIndex` is `Index`, a runtime
-/// `Access` or deeper chain is `Dynamic`.
+/// Root `LocalVariable` of a pointer chain and the [`ElementSpec`] it targets.
 pub(crate) fn resolve_local_and_element(
     expr: naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -209,10 +179,8 @@ pub(crate) fn resolve_local_and_element(
         naga::Expression::LocalVariable(lh) => Some((lh, ElementSpec::Full)),
         naga::Expression::AccessIndex { base, index } => {
             let (local, parent) = resolve_local_and_element(base, expressions)?;
-            // The flat bitset cannot describe an element of an element, so
-            // only a one-level `AccessIndex` off the local is tracked;
-            // nested aggregates (struct of struct, array of struct) coalesce
-            // only when overwritten whole.
+            // A flat bitset cannot describe an element of an element: nested aggregates are
+            // covered only by a whole store.
             let spec = if matches!(parent, ElementSpec::Full) {
                 ElementSpec::Index(index)
             } else {
@@ -228,16 +196,13 @@ pub(crate) fn resolve_local_and_element(
     }
 }
 
-/// A chain of disjoint live windows sharing one representative; `last` is
-/// the chain's current end.
+/// Disjoint live windows sharing one representative; `last` is where the chain ends.
 #[derive(Debug, Clone, Copy)]
 struct Lane {
     representative: naga::Handle<naga::LocalVariable>,
     last: usize,
 }
 
-/// Sorted by `(ty, first, last, handle)` so lane packing sees a
-/// deterministic, live-range-ordered input.
 #[derive(Debug, Clone, Copy)]
 struct LocalSpan {
     handle: naga::Handle<naga::LocalVariable>,
@@ -319,9 +284,6 @@ fn collect_local_usage(
         })
         .collect::<HandleMap<_, _>>();
 
-    // Loads are pre-resolved to `(root_local, element_spec)` so the DFS never
-    // re-walks pointer chains; arena handles are dense, so a `Vec` indexed
-    // by `handle.index()` beats a hash map.
     let mut load_to_local_and_element: Vec<
         Option<(naga::Handle<naga::LocalVariable>, ElementSpec)>,
     > = vec![None; function.expressions.len()];
@@ -354,8 +316,6 @@ fn collect_local_usage(
     usage
 }
 
-/// Widen `local`'s `(first, last)` window.  `coalesce_safe` is tracked
-/// separately, per block, so the gate is independent of DFS position order.
 fn mark_used(
     usage: &mut HandleMap<naga::LocalVariable, LocalUse>,
     local: naga::Handle<naga::LocalVariable>,
@@ -373,9 +333,8 @@ fn mark_used(
     }
 }
 
-/// First-touch gate: a scope's first touch of `local` that is not a store
-/// clears `coalesce_safe`.  `block_seen` is fresh per scope (function body,
-/// each If arm, case body, loop body / continuing, nested block).
+/// First-touch gate: a scope's first touch of `local` that is not a store clears
+/// `coalesce_safe` (`block_seen` is per scope).
 fn mark_block_first(
     usage: &mut HandleMap<naga::LocalVariable, LocalUse>,
     block_seen: &mut HandleSet<naga::LocalVariable>,
@@ -390,12 +349,9 @@ fn mark_block_first(
     }
 }
 
-/// A store into `local`.  Only a whole-local store claims the slot for
-/// `block_writes`; a partial one leaves the other bytes as they were, yet
-/// still counts as a store-first touch: the gate exists for reads of
-/// zero-init / loop-carried bytes, and the coverage check at the next read
-/// decides whether the partial stores suffice (else `v.x=..; v.y=..; v.z=..;`
-/// before a read would be refused).
+/// A store into `local`. Only a whole store joins `block_writes`; a partial one still counts as
+/// a store-first touch, since the coverage check at the next read decides whether the partial
+/// stores suffice (else `v.x=..; v.y=..; v.z=..;` before a read would be refused).
 #[allow(clippy::too_many_arguments)]
 fn mark_store(
     usage: &mut HandleMap<naga::LocalVariable, LocalUse>,
@@ -425,10 +381,8 @@ fn mark_store(
     }
 }
 
-/// A read of `local`'s existing bytes - every non-`Store` pointer use is one:
-/// widen the live range, run the first-touch gate, and refuse coalescing
-/// unless the bytes `spec` names are written on every reaching path, since
-/// otherwise they are the predecessor local's residue.
+/// A read of `local`'s existing bytes (every non-`Store` pointer use is one): refuses coalescing
+/// unless the bytes `spec` names are written on every reaching path.
 fn mark_covered_read(
     usage: &mut HandleMap<naga::LocalVariable, LocalUse>,
     block_seen: &mut HandleSet<naga::LocalVariable>,
@@ -446,15 +400,11 @@ fn mark_covered_read(
     }
 }
 
-/// DFS attributing every read, store, call argument and pointer operand to
-/// its root local, widening live ranges and running the first-touch and
-/// element-coverage gates with a fresh `block_seen` per scope.
-///
-/// Returns the locals every path through `block` stores whole before its
-/// end.  A child `If` (both arms) or `Block` that unconditionally writes a
-/// local counts as a store-first touch of the parent scope, so
-/// `if c { x = a; } else { x = b; } let y = x;` keeps `x` coalescable even
-/// though the parent's syntactic first touch is the post-If load.
+/// DFS attributing every read, store, call argument and pointer operand to its root local,
+/// widening live ranges and running both gates with a fresh `block_seen` per scope; the locals
+/// every path through `block` stores whole. A child `If` (both arms) or `Block` writing a local
+/// unconditionally is a store-first touch of the parent scope, so
+/// `if c { x = a; } else { x = b; } let y = x;` keeps `x` coalescable.
 fn scan_block_usage(
     block: &naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -465,9 +415,7 @@ fn scan_block_usage(
     local_init: &mut HandleMap<naga::LocalVariable, ElementInit>,
 ) -> HandleSet<naga::LocalVariable> {
     let mut block_seen: HandleSet<naga::LocalVariable> = Default::default();
-    // Locals stored whole on every path so far.  `Switch` / `Loop` never
-    // contribute: a switch needs default + fall-through + per-case analysis,
-    // and a loop body's writes count only when it provably runs to the end.
+    // Locals stored whole on every path so far; `Switch` / `Loop` never contribute.
     let mut block_writes: HandleSet<naga::LocalVariable> = Default::default();
 
     for stmt in block {
@@ -475,9 +423,6 @@ fn scan_block_usage(
         *pos += 1;
         match stmt {
             naga::Statement::Emit(range) => {
-                // Loads: first-touch gate plus coverage - an element not
-                // provably written on every reaching path would read the
-                // predecessor local's residue.
                 for h in range.clone() {
                     if let Some(&(local, spec)) = load_to_local_and_element
                         .get(h.index())
@@ -502,10 +447,7 @@ fn scan_block_usage(
                 }
             }
             naga::Statement::Call { arguments, .. } => {
-                // The callee may read through the pointer before writing (or
-                // never write): a coverage-gated read.  The gate matters
-                // because a partial store followed by the escape is the
-                // scope's first touch, so the first-touch gate never fires.
+                // The callee may read through the pointer before writing, or never write.
                 for &arg in arguments {
                     if let Some((local, spec)) = resolve_local_and_element(arg, expressions) {
                         mark_covered_read(usage, &mut block_seen, local_init, local, spec, current);
@@ -532,11 +474,8 @@ fn scan_block_usage(
                 }
             }
             naga::Statement::CooperativeStore { target, data } => {
-                // `target` must be a `CooperativeMatrix` value, which the
-                // pointer-chain resolver never matches on validator-clean
-                // IR; kept as defence in depth (over-extending a range is
-                // safe, under-tracking miscompiles).  `data.pointer` is the
-                // write destination: a regular store touch.
+                // `target` is a `CooperativeMatrix` value the resolver never matches on valid IR,
+                // kept as defence in depth; `data.pointer` is the write destination.
                 if let Some((local, spec)) = resolve_local_and_element(*target, expressions) {
                     mark_covered_read(usage, &mut block_seen, local_init, local, spec, current);
                 }
@@ -554,10 +493,6 @@ fn scan_block_usage(
                 }
             }
             naga::Statement::If { accept, reject, .. } => {
-                // Each arm runs on a copy of the entry state; the post-states
-                // merge by intersection so only guarantees holding on BOTH
-                // paths survive (accept writes `v.x`, reject `v.y`: neither
-                // bit survives).
                 let entry_init = local_init.clone();
                 let accept_writes = scan_block_usage(
                     accept,
@@ -582,24 +517,20 @@ fn scan_block_usage(
 
                 let newly_fully_covered = merge_inits_into(local_init, accept_init, reject_init);
 
-                // Locals stored whole on both arms are unconditional writes
-                // of the If itself: a store-first touch here, propagated up.
+                // Stored whole on both arms: the If's own unconditional write, propagated up.
                 for &local in accept_writes.intersection(&reject_writes) {
                     mark_block_first(usage, &mut block_seen, local, /*is_store=*/ true);
                     block_writes.insert(local);
                 }
-                // Likewise aggregates whose partial stores reached full
-                // coverage on both arms.
+                // Likewise an aggregate whose partial stores reached full coverage on both arms.
                 for local in newly_fully_covered {
                     mark_block_first(usage, &mut block_seen, local, /*is_store=*/ true);
                     block_writes.insert(local);
                 }
             }
             naga::Statement::Switch { cases, .. } => {
-                // Deliberately conservative: each case runs on the entry
-                // state and nothing merges or propagates.  A precise meet
-                // needs Default + fall-through analysis, and mis-classifying
-                // an arm miscompiles.
+                // Conservative: each case starts from the entry state and nothing propagates; a
+                // precise meet needs default and fall-through analysis.
                 let entry_init = local_init.clone();
                 for case in cases {
                     *local_init = entry_init.clone();
@@ -618,13 +549,10 @@ fn scan_block_usage(
             naga::Statement::Loop {
                 body, continuing, ..
             } => {
-                // Nothing propagates out (an early break / Return bypasses
-                // later writes), and body / continuing start from EMPTY
-                // coverage: pre-loop coverage does not survive the back edge,
-                // and a loop-carried read of a partially initialised
-                // aggregate judged covered would keep the local coalesce-safe
-                // while an aliased local clobbers the carried value.  Empty
-                // is the sound meet over entry edges.
+                // Nothing propagates out (an early `break` / `return` skips later writes), and
+                // body and continuing start from empty coverage, the sound meet over entry edges:
+                // pre-loop coverage does not survive the back edge, where an aliased local could
+                // clobber a loop-carried partial aggregate judged covered.
                 let entry_init = local_init.clone();
                 local_init.clear();
                 let _ = scan_block_usage(
@@ -649,8 +577,7 @@ fn scan_block_usage(
                 *local_init = entry_init;
             }
             naga::Statement::Block(inner) => {
-                // A nested block is a flat passthrough: coverage and
-                // unconditional writes flow through unchanged.
+                // A flat passthrough: coverage and unconditional writes flow through.
                 let inner_writes = scan_block_usage(
                     inner,
                     expressions,
@@ -665,12 +592,9 @@ fn scan_block_usage(
                     block_writes.insert(local);
                 }
             }
-            // No catch-all: a new pointer-bearing naga variant must fail to
-            // compile here rather than bypass the analysis.  Break / Continue
-            // / Return / Kill / barriers touch no local; the rest take their
-            // operands through a preceding `Emit`, whose loads are already
-            // attributed above (`WorkGroupUniformLoad` requires a
-            // `ptr<workgroup>`, never a function local).
+            // No catch-all: a new pointer-bearing naga variant must fail to compile here. The
+            // rest touch no local or take their operands through an `Emit` attributed above
+            // (`WorkGroupUniformLoad` requires a `ptr<workgroup>`).
             naga::Statement::Break
             | naga::Statement::Continue
             | naga::Statement::Return { .. }
@@ -715,11 +639,8 @@ fn load_covers(init: Option<&ElementInit>, spec: ElementSpec) -> bool {
     }
 }
 
-/// If-merge into the parent's `local_init`: a local is initialised post-If
-/// only where BOTH arms agree; locals touched on one arm only keep the
-/// parent's entry state.  Returns the locals the merge made fully covered,
-/// which the caller treats as store-first touches so a post-If load is not
-/// mis-flagged.
+/// If-merge into the parent's `local_init`: entry state plus what both arms wrote; the locals
+/// the merge made fully covered, which the caller counts as store-first touches.
 fn merge_inits_into(
     local_init: &mut HandleMap<naga::LocalVariable, ElementInit>,
     accept: HandleMap<naga::LocalVariable, ElementInit>,
@@ -736,7 +657,6 @@ fn merge_inits_into(
                 .get(local)
                 .map(|i| i.is_fully_covered())
                 .unwrap_or(false);
-            // Post-If knowledge = entry knowledge + what both arms added.
             local_init
                 .entry(local)
                 .and_modify(|existing| {
@@ -758,14 +678,10 @@ fn merge_inits_into(
     newly_fully_covered
 }
 
-/// Pack disjoint live ranges into type-keyed lanes; the result maps each
-/// coalesced local to its lane representative.
-///
-/// Only `used && init_is_none && coalesce_safe` locals participate, so a
-/// local's first observed value always comes from its own write and neither
-/// an initialiser nor a zero-init / loop-carried read can leak across slots.
-/// Within a type, a local joins the lane whose `last` is latest yet still
-/// before its `first`, greedily reusing hot lanes.
+/// Pack disjoint live ranges into type-keyed lanes, mapping each coalesced local to its lane's
+/// representative. Only `used && init_is_none && coalesce_safe` locals take part, so a local's
+/// first observed value is its own write. A local joins the lane whose `last` is latest yet
+/// before its `first`.
 fn build_alias_map(
     usage: &HandleMap<naga::LocalVariable, LocalUse>,
     uniformity_constrained: bool,
@@ -888,9 +804,7 @@ fn fs_main() -> @location(0) vec4f {
         );
     }
 
-    /// A member-built uniform aggregate on a dead non-uniform lane makes the
-    /// barrier it gates non-uniform for tint (Dawn rejects, naga cannot see
-    /// it): such a local keeps its own declaration.
+    /// Dawn rejects the barrier, naga's validator cannot see it: the local count is the check.
     #[test]
     fn partially_stored_aggregate_never_joins_a_lane() {
         let source = r#"
@@ -910,8 +824,7 @@ fn fs_main() -> @location(0) vec4f {
             "a partially stored aggregate must not take the earlier local's lane"
         );
 
-        // Whole-value stores carry only their right-hand side: those still
-        // coalesce.
+        // Whole-value stores carry only their right-hand side, so they still coalesce.
         let whole = r#"
 @group(0) @binding(0) var<storage, read_write> out: array<u32>;
 @group(0) @binding(1) var<uniform> U: vec2<u32>;
@@ -1060,8 +973,6 @@ fn fs_main() -> @location(0) vec4f {
         assert!(!changed, "locals both live in loop should not coalesce");
     }
 
-    /// Distinct `LocalVariable` handles still referenced; each coalesced
-    /// victim lowers it by one.
     fn distinct_local_handles_referenced(module: &naga::Module) -> usize {
         module.entry_points[0]
             .function
@@ -1077,10 +988,7 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn no_coalesce_loop_carried_local_with_inner_only_local() {
-        // `carried`'s first touch in the loop body is a read (zero-init on
-        // iteration 1, the back edge afterwards).  DFS order alone puts
-        // `inner.first` after `carried.last`, and a shared slot would make
-        // iteration 2 read `inner`'s value.
+        // DFS order alone puts `inner.first` after `carried.last`.
         let source = r#"
 @fragment
 fn fs_main() -> @location(0) vec4f {
@@ -1111,9 +1019,7 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn no_coalesce_when_branch_arm_reads_before_any_outer_store() {
-        // DFS order sees `b`'s store (accept) before its read (reject), but
-        // the cond=false path reads `b`'s zero-init; aliasing onto `a` would
-        // substitute `1.0`.
+        // DFS order sees `b`'s store (accept) before its read (reject).
         let source = r#"
 @fragment
 fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
@@ -1142,9 +1048,6 @@ fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
 
     #[test]
     fn coalesces_local_written_unconditionally_in_both_if_arms() {
-        // Both arms store `b` whole, so the post-If read never sees the
-        // pre-If slot: the parent's syntactic first touch being that read
-        // must not refuse `b`.
         let source = r#"
 @fragment
 fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
@@ -1175,8 +1078,6 @@ fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
 
     #[test]
     fn no_coalesce_partial_write_followed_by_uncovered_element_read() {
-        // `arr[2]` must read WGSL's zero-init; sharing `l_full`'s slot would
-        // read `l_full[2]`.
         let source = r#"
 @fragment
 fn fs_main() -> @location(0) vec4f {
@@ -1203,9 +1104,6 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn no_coalesce_partial_write_then_pointer_escape_via_call() {
-        // The uncovered read happens inside the callee, and the partial
-        // store is the scope's first touch, so only the coverage gate on the
-        // pointer-escape arm catches it.
         let source = r#"
 fn sink(p: ptr<function, array<f32, 4>>) -> f32 { return (*p)[2]; }
 @fragment
@@ -1232,8 +1130,6 @@ fn fs_main(@location(0) idx: f32) -> @location(0) vec4f {
 
     #[test]
     fn coalesces_fully_written_aggregate_escaping_by_pointer() {
-        // The coverage gate is precise: a fully written escapee exposes no
-        // residue.
         let source = r#"
 fn sink(p: ptr<function, array<f32, 4>>) -> f32 { return (*p)[2]; }
 @fragment
@@ -1263,7 +1159,6 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn coalesces_matrix_fully_written_by_columns() {
-        // Coverage is per column, so column-wise writes reach full coverage.
         let source = r#"
 @fragment
 fn fs_main() -> @location(0) vec4f {
@@ -1290,7 +1185,6 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn no_coalesce_matrix_partially_written_by_columns() {
-        // `m[1]` reads zero-init.
         let source = r#"
 @fragment
 fn fs_main() -> @location(0) vec4f {
@@ -1316,7 +1210,6 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn coalesces_aggregate_fully_initialised_via_partial_writes() {
-        // Four element stores cover all four bits before the first read.
         let source = r#"
 @fragment
 fn fs_main() -> @location(0) vec4f {
@@ -1349,8 +1242,6 @@ fn fs_main() -> @location(0) vec4f {
 
     #[test]
     fn no_coalesce_partial_write_in_only_one_if_arm_then_full_read() {
-        // Post-If coverage is the intersection {x} & {y} = {}, so the read
-        // of `v` is uncovered.
         let source = r#"
 @fragment
 fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
@@ -1381,7 +1272,6 @@ fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
 
     #[test]
     fn coalesces_aggregate_fully_initialised_in_both_if_arms() {
-        // Both arms fully cover `second`, so the intersection is still full.
         let source = r#"
 @fragment
 fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
@@ -1413,8 +1303,7 @@ fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
 
     #[test]
     fn trace_ray_payload_extends_local_live_range() {
-        // `a` is the TraceRay payload between the two locals' direct uses;
-        // untracked, `a.last` would end before `b.first`.
+        // `a` is the TraceRay payload between the two locals' direct uses.
 
         let mut module = naga::Module::default();
 
@@ -1562,8 +1451,7 @@ fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
 
     #[test]
     fn cooperative_store_extends_local_live_range() {
-        // `a` is the CooperativeStore target between the two locals' direct
-        // uses.
+        // `a` is the CooperativeStore target between the two locals' direct uses.
 
         let mut module = naga::Module::default();
 
@@ -1651,8 +1539,7 @@ fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
             naga::Span::UNDEFINED,
         );
 
-        // Store(a); Emit(load_a); Store(b); CooperativeStore(target = a);
-        // Emit(load_b)
+        // Store(a); Emit(load_a); Store(b); CooperativeStore(target = a); Emit(load_b)
         let mut body = naga::Block::new();
         body.push(
             naga::Statement::Store {
@@ -1709,10 +1596,8 @@ fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
 
     #[test]
     fn cooperative_store_data_pointer_extends_destination_local_live_range() {
-        // `data.pointer` is a write destination: `other`'s range starts
-        // after `dest`'s last direct touch but before the cooperative store
-        // into `dest`, so a shared slot would let that store clobber `other`
-        // before its final read.
+        // `other` starts after `dest`'s last direct touch but before the cooperative store into
+        // `dest`, which would clobber it on a shared slot.
         let mut module = naga::Module::default();
 
         let f32_scalar = naga::Scalar::F32;
@@ -1793,9 +1678,8 @@ fn fs_main(@location(0) cond: f32) -> @location(0) vec4f {
             naga::Span::UNDEFINED,
         );
 
-        // Store(src); Emit(load_src); Store(dest); Emit(load_dest);
-        // Store(other); Emit(load_other_a);
-        // CooperativeStore(target = src, data.pointer = dest);
+        // Store(src); Emit(load_src); Store(dest); Emit(load_dest); Store(other);
+        // Emit(load_other_a); CooperativeStore(target = src, data.pointer = dest);
         // Emit(load_other_b)
         let mut body = naga::Block::new();
         body.push(

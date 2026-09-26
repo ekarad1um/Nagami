@@ -1,11 +1,7 @@
-//! `#[path]` child of `text.rs`, so `use super::*` reaches private items.
-
 use super::*;
 
 #[test]
 fn compact_wgsl_text_is_token_safe_and_idempotent() {
-    // Comments become whitespace; runs collapse; ident-ident keeps one
-    // space; token-fusing pairs keep one space; the rest joins.
     let src = "enable f16;  // trailing comment\n\
                    /* block */ fn  m ( a : f32 , p : ptr<function, f32> ) {\n\
                      let b = a - -a;\n\
@@ -16,7 +12,6 @@ fn compact_wgsl_text_is_token_safe_and_idempotent() {
         compacted,
         "enable f16;fn m(a:f32,p:ptr<function,f32>){let b=a- -a;let c=b/ *p;}"
     );
-    // `- -` must not fuse into the reserved `--`, nor `/ *` into `/*`.
     assert!(!compacted.contains("--") && !compacted.contains("/*"));
     assert_eq!(compact_wgsl_text(&compacted), compacted);
 }
@@ -39,8 +34,6 @@ fn split_directives_handles_comments_and_blanks() {
 
 #[test]
 fn split_directives_terminator_scan_ignores_semicolon_in_block_comment() {
-    // Splitting at the comment's `;` would splice the preamble into the
-    // comment.
     let src = "diagnostic /* a;b */ (off, derivative_uniformity);\n\
                    @fragment fn main() -> @location(0) vec4f { return vec4f(0.); }\n";
     let (dirs, rest) = split_directives(src);
@@ -77,9 +70,6 @@ fn split_directives_diagnostic() {
 
 #[test]
 fn split_directives_line_comment_ends_at_vertical_tab() {
-    // A `//` comment ends at any WGSL line break (VT/CR/FF), so a directive
-    // after one must still hoist; otherwise the preamble path ships it after
-    // the preamble's declarations (invalid, exit 0).
     for brk in ["\u{0b}", "\r", "\u{0c}"] {
         let src = format!("//x{brk}diagnostic(off, derivative_uniformity);\nfn f() {{}}\n");
         let (dirs, rest) = split_directives(&src);
@@ -93,17 +83,12 @@ fn split_directives_line_comment_ends_at_vertical_tab() {
 
 #[test]
 fn has_enable_directive_accepts_line_break_after_keyword() {
-    // `enable\nf16;` is valid WGSL; reading it as an identifier misses the
-    // directive and spuriously fires the f16 preamble guard.
     assert!(has_enable_directive("enable\nf16;", "f16"));
     assert!(has_enable_directive("enable\r\nf16;", "f16"));
     assert!(has_enable_directive("enable f16;", "f16"));
     assert!(!has_enable_directive("enablef16;", "f16"));
 }
 
-/// A fragment without a trailing newline (a source ending in a directive)
-/// spliced before the preamble's directives would glue them into one syntax
-/// error.
 #[test]
 fn join_with_newline_inserts_separator_between_fragments() {
     let joined = join_with_newline(&["enable f16;", "enable subgroups;\n", "fn body() {}\n"]);
@@ -122,8 +107,6 @@ fn join_with_newline_keeps_existing_trailing_newline() {
     assert_eq!(joined, "enable f16;\nfn body() {}\n");
 }
 
-/// `ends_with('\n')` matches the LF of `\r\n`, so no extra newline follows a
-/// CRLF-ending fragment.
 #[test]
 fn join_with_newline_preserves_crlf_fragments() {
     let joined = join_with_newline(&["enable f16;\r\n", "fn body() {}\r\n"]);
@@ -171,8 +154,6 @@ fn split_directives_empty_source() {
 
 #[test]
 fn split_directives_compact_single_line() {
-    // Compact output is one physical line; the splitter must stop after the
-    // directive's `;`.
     let src = "enable f16;@group(0)@binding(0)var<storage,read_write>A:f16;\
                    @compute @workgroup_size(1) fn m(){A=1h;}";
     let (dirs, body) = split_directives(src);
@@ -182,7 +163,6 @@ fn split_directives_compact_single_line() {
         "@group(0)@binding(0)var<storage,read_write>A:f16;\
              @compute @workgroup_size(1) fn m(){A=1h;}"
     );
-    // Directives run together on one line are all consumed.
     let (dirs, body) =
         split_directives("enable f16;enable dual_source_blending;@fragment fn m(){}");
     assert_eq!(dirs, "enable f16;enable dual_source_blending;");
@@ -206,9 +186,52 @@ fn split_directives_word_boundary_single_line() {
 }
 
 #[test]
+fn split_directives_keyword_ends_at_a_comment() {
+    assert_eq!(
+        split_directives("enable/* c */f16;fn m(){}"),
+        ("enable/* c */f16;", "fn m(){}")
+    );
+    assert_eq!(
+        split_directives("diagnostic/**/(off, derivative_uniformity);fn m(){}"),
+        ("diagnostic/**/(off, derivative_uniformity);", "fn m(){}")
+    );
+}
+
+/// Rust's `trim` keeps LRM and RLM, which WGSL counts as blankspace.
+#[test]
+fn has_enable_directive_trims_wgsl_blankspace() {
+    assert!(has_enable_directive("enable\u{200E}f16;", "f16"));
+    assert!(has_enable_directive(
+        "enable f16,\u{200F}clip_distances\u{200E};",
+        "clip_distances"
+    ));
+}
+
+#[test]
+fn token_scans_read_wgsl_identifiers() {
+    assert!(!references_f16_token("var<private> éf16: f32;"));
+    assert!(!references_f16_token("var<private> f16é: f32;"));
+    assert!(references_f16_token("var<private> x: f16\u{200E}= 1h;"));
+    assert!(!cleaned_references_whole_token(
+        "var<private> ébinding_array: u32;",
+        "binding_array"
+    ));
+    assert!(cleaned_references_whole_token(
+        "var t: binding_array<texture_2d<f32>, 2>;",
+        "binding_array"
+    ));
+}
+
+#[test]
 fn references_f16_token_ignores_identifiers() {
     assert!(!references_f16_token("var myf16var: i32;"));
     assert!(!references_f16_token("fn f16_test() {}"));
+    assert!(references_f16_token("let a = 1.h;"));
+    assert!(references_f16_token("let a = 1.e4h;"));
+    assert!(references_f16_token("let a = 0x1.p2h;"));
+    assert!(!references_f16_token(
+        "let a = x.h; let b = a[1].h; let c = s.f1.h;"
+    ));
     assert!(!references_f16_token("let x = ff16;"));
 }
 
@@ -221,18 +244,15 @@ fn references_f16_token_detects_real_use() {
 
 #[test]
 fn references_f16_token_detects_aliases_and_suffix() {
-    // Predeclared half-precision aliases (no `f16` substring).
     assert!(references_f16_token("var v: vec2h = vec2h(1.0h, 2.0h);"));
     assert!(references_f16_token("let v = vec3h(0h);"));
     assert!(references_f16_token("var m: mat4x4h;"));
     assert!(references_f16_token("let m = mat2x3h();"));
-    // `h` suffix spellings, no alias or keyword.
     assert!(references_f16_token("let x = 1.0h + 2.0h;"));
     assert!(references_f16_token("let x = 0h;"));
     assert!(references_f16_token("let x = 1.5e2h;"));
     assert!(references_f16_token("let x = 1.0e-3h;"));
     assert!(references_f16_token("let x = 0x1p2h;"));
-    // Negatives.
     assert!(!references_f16_token("var width: f32; var height: f32;"));
     assert!(!references_f16_token("let mesh = 1.0;"));
     assert!(!references_f16_token("var vec2hh: i32;"));
@@ -266,7 +286,6 @@ fn references_f16_token_ignores_nested_block_comments() {
 #[test]
 fn normalize_line_endings_handles_lone_cr() {
     assert_eq!(normalize_line_endings("a\rb\rc"), "a\nb\nc");
-    // `\r\n` stays: `str::lines` handles it.
     assert_eq!(normalize_line_endings("a\r\nb\r\nc"), "a\r\nb\r\nc");
     assert_eq!(normalize_line_endings("a\rb\r\nc\nd"), "a\nb\r\nc\nd");
     assert_eq!(normalize_line_endings("a\nb\nc"), "a\nb\nc");
@@ -300,7 +319,6 @@ fn has_enable_f16_directive_rejects_non_directive() {
 
 #[test]
 fn has_enable_f16_directive_matches_comma_separated_list() {
-    // A false negative hard-errors the preamble guard in `run` on valid input.
     assert!(has_enable_f16_directive("enable f16, clip_distances;\n"));
     assert!(has_enable_f16_directive("enable clip_distances, f16;\n"));
     assert!(has_enable_f16_directive(
@@ -313,7 +331,6 @@ fn has_enable_f16_directive_matches_comma_separated_list() {
 
 #[test]
 fn has_enable_f16_directive_matches_second_directive_on_same_line() {
-    // Several directives may share one physical line.
     assert!(has_enable_f16_directive(
         "enable dual_source_blending; enable f16;"
     ));
@@ -346,8 +363,6 @@ fn split_directives_recognizes_space_diagnostic() {
 
 #[test]
 fn split_directives_does_not_capture_diagnostic_prefixed_identifier() {
-    // A line opening with a `diagnostic_`-prefixed identifier is pathological
-    // (top-level WGSL starts with a keyword) but must still not hoist.
     let source = "diagnostic_counter_alias\nfn main(){}\n";
     let (dirs, body) = split_directives(source);
     assert_eq!(
@@ -362,7 +377,7 @@ fn requires_entry_spans_blank_the_directive_or_one_entry() {
     let ext = "unrestricted_pointer_parameters";
     let blank = |src: &str| -> String {
         let mut out = src.to_string();
-        for span in requires_entry_spans(src, ext) {
+        for span in requires_entry_spans(src, &|e| e == ext) {
             out.replace_range(span.clone(), &" ".repeat(span.len()));
         }
         out
@@ -376,8 +391,7 @@ fn requires_entry_spans_blank_the_directive_or_one_entry() {
         blank("requires unrestricted_pointer_parameters,;"),
         " ".repeat(42)
     );
-    // Listed with others: through to the next entry, or back to the previous
-    // one and on to the `;` (a trailing comma goes with it).
+    // Listed with others: through to the next entry, or from the previous one to the `;`.
     assert_eq!(
         blank("requires unrestricted_pointer_parameters, pointer_composite_access;"),
         format!("requires {}pointer_composite_access;", " ".repeat(33))
@@ -390,18 +404,22 @@ fn requires_entry_spans_blank_the_directive_or_one_entry() {
         blank("requires pointer_composite_access, unrestricted_pointer_parameters,;"),
         format!("requires pointer_composite_access{};", " ".repeat(34))
     );
-    // Longer identifiers, and directives after a declaration, are left alone.
-    assert!(requires_entry_spans("requires unrestricted_pointer_parameters_v2;", ext).is_empty());
     assert!(
-        requires_entry_spans("fn f() {}\nrequires unrestricted_pointer_parameters;", ext)
-            .is_empty()
+        requires_entry_spans("requires unrestricted_pointer_parameters_v2;", &|e| e
+            == ext)
+        .is_empty()
+    );
+    assert!(
+        requires_entry_spans(
+            "fn f() {}\nrequires unrestricted_pointer_parameters;",
+            &|e| { e == ext }
+        )
+        .is_empty()
     );
 }
 
 #[test]
 fn vertical_tab_separates_a_directive_keyword() {
-    // WGSL blankspace includes VT and FF, which `is_ascii_whitespace` and a
-    // hand-written space list both miss; tint accepts `enable<VT>f16;`.
     for sep in ['\u{0B}', '\u{0C}', ' ', '\t', '\n'] {
         let src = format!("enable{sep}f16;");
         assert!(
@@ -423,16 +441,132 @@ fn vertical_tab_separates_a_directive_keyword() {
 fn vertical_tab_separates_a_requires_entry() {
     let src = "requires\u{0B}unrestricted_pointer_parameters;";
     assert_eq!(
-        requires_entry_spans(src, "unrestricted_pointer_parameters").len(),
+        requires_entry_spans(src, &|e| e == "unrestricted_pointer_parameters").len(),
         1
     );
 }
 
 #[test]
 fn split_directives_skips_non_ascii_blankspace() {
-    // U+2028 is WGSL blankspace; a directive behind it is still leading.
     let src = "\u{2028}enable f16;\nfn f() {}\n";
     let (dirs, rest) = split_directives(src);
     assert!(dirs.contains("enable f16;"), "{dirs:?}");
     assert_eq!(rest, "fn f() {}\n");
+}
+
+/// Each depth checked against tint's accept / reject boundary on its shape.
+#[test]
+fn statement_depth_counts_as_tint_does() {
+    for (body, depth) in [
+        ("x = 1;", 2),
+        ("if c { x = 1; }", 4),
+        ("if a {} else if b { x = 1; }", 5),
+        ("if a {} else { if b { x = 1; } }", 6),
+        ("if a {} else if b {} else if c {} else { x = 1; }", 6),
+        ("loop { x = 1; continuing { break if c; } }", 5),
+        ("for (var i = 0; i < 2; i++) { x = 1; }", 4),
+        ("while c { x = 1; }", 4),
+        ("switch x { case 1: { y = 1; } default {} }", 5),
+        ("{ { x = 1; } }", 4),
+        ("/* { { { */ x = 1; // }\n", 2),
+    ] {
+        let src = format!("struct S {{ a: f32 }} fn f() {{ {body} }}");
+        assert_eq!(statement_depth(&src), depth, "{body}");
+    }
+    let nested = |n: usize| {
+        format!(
+            "fn f() {{ {}x = 1;{} }}",
+            "if c { ".repeat(n),
+            " }".repeat(n)
+        )
+    };
+    // tint accepts 62 nested `if`s and rejects 63.
+    assert!(statement_depth(&nested(62)) <= TINT_MAX_STATEMENT_DEPTH);
+    assert!(statement_depth(&nested(63)) > TINT_MAX_STATEMENT_DEPTH);
+}
+
+#[test]
+fn a_break_if_opens_no_body() {
+    let nested = |n: usize| {
+        let mut body = String::from("x = 1;");
+        for _ in 0..n {
+            body = format!("loop {{ {body} continuing {{ break if c; }} }}");
+        }
+        format!("fn f() {{ {body} }}")
+    };
+    // Each loop adds its statement and its body; the innermost `break if`
+    // sits one below the innermost body's statements.
+    assert_eq!(statement_depth(&nested(1)), 5);
+    assert_eq!(statement_depth(&nested(40)), 2 + 2 * 40 + 1);
+    for tail in ["if a { x = 1; }", "if a {} else if b { x = 1; }"] {
+        let src = format!("fn f() {{ loop {{ continuing {{ break if c; }} }} {tail} }}");
+        assert_eq!(statement_depth(&src), 5, "{tail}");
+    }
+    let src = "fn f() { loop { continuing { break if c; } } } struct S { a: f32 }";
+    assert_eq!(statement_depth(src), 5);
+}
+
+#[test]
+fn statement_depth_reads_identifiers_and_blankspace_as_wgsl_does() {
+    assert_eq!(statement_depth("fn f() { let éif = 1; { } }"), 2);
+    assert_eq!(statement_depth("fn f() { let ifé = 1; { } }"), 2);
+    for sep in ["\u{0B}", "\u{85}", "\u{2028}"] {
+        let src = format!("fn f() {{ if a {{}}{sep}else{sep}if b {{ x = 1; }} }}");
+        assert_eq!(statement_depth(&src), 5, "{sep:?}");
+    }
+}
+
+/// Each depth checked against the `tint` binary's accept / reject boundary on its shape.
+#[test]
+fn parse_depth_counts_as_tint_does() {
+    for (body, depth) in [
+        ("x = 1;", 2),
+        ("o[1] = sin(sin(x));", 4),
+        ("o[1] = -(-x);", 5),
+        ("return -x;", 3),
+        ("x = a - -b;", 3),
+        ("o[1] = f32(a && !b);", 4),
+        ("let c = a < b && c > d;", 2),
+        ("let v = bitcast<vec4<f32>>(x);", 4),
+        ("*p = 1;", 3),
+        ("{ { x = 1; } } /* ( ( ( */", 4),
+        ("if !c { { x = 1; } }", 4),
+        (
+            "if u.texture_scale < x { x = 1; } if u.texture_scale < x { x = 1; }",
+            3,
+        ),
+        ("if u.vec2 < x { if u.vec2 < x { x = 1; } }", 4),
+        ("let t = texture_scale < 1; let n = 1 > x;", 2),
+    ] {
+        let src = format!("fn f() {{ {body} }}");
+        assert_eq!(parse_depth(&src), depth, "{body}");
+    }
+    let nested = |blocks: usize, calls: usize, negations: usize| {
+        format!(
+            "fn f() {{ {}o[1] = {}{}x{};{} }}",
+            "{ ".repeat(blocks),
+            "sin(".repeat(calls),
+            "-".repeat(negations),
+            ")".repeat(calls),
+            " }".repeat(blocks)
+        )
+    };
+    // tint accepts 26 nested calls inside 100 blocks and rejects 27, and a
+    // statement of 126 negations but not 127.
+    assert!(parse_depth(&nested(100, 26, 0)) <= TINT_MAX_PARSE_DEPTH);
+    assert!(parse_depth(&nested(100, 27, 0)) > TINT_MAX_PARSE_DEPTH);
+    assert!(parse_depth(&nested(0, 0, 126)) <= TINT_MAX_PARSE_DEPTH);
+    assert!(parse_depth(&nested(0, 0, 127)) > TINT_MAX_PARSE_DEPTH);
+}
+
+#[test]
+fn module_const_names_reads_the_module_scope_only() {
+    let src = "const A = 1.0; // const NOT_A = 2;\n\
+               /* const NOT_B = 3; /* nested */ */\n\
+               const B: f32 = 2.0;\n\
+               struct S { a: f32 }\n\
+               const_assert A < 2.0;\n\
+               fn f() -> f32 { const LOCAL = 3.0; return LOCAL + A; }\n\
+               const\u{2028}Ñame = vec3(1.0);\n";
+    assert_eq!(module_const_names(src), ["A", "B", "Ñame"]);
 }

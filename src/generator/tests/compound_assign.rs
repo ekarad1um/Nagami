@@ -1,7 +1,3 @@
-//! Compound-assignment folding (`x = x + y` -> `x += y`), increment and
-//! decrement, and the empty-accept branch flip with its NaN gate on float
-//! ordered comparisons.
-
 use super::helpers::*;
 
 // MARK: Compound assignment
@@ -231,7 +227,6 @@ fn empty_accept_flips_not_equal() {
 
 #[test]
 fn negated_float_comparison_preserves_nan_semantics() {
-    // !(x < y) is not x >= y under NaN.
     let src = r#"
         @group(0) @binding(0) var<storage, read_write> buf: array<f32, 4>;
         @compute @workgroup_size(1)
@@ -384,7 +379,6 @@ fn increment_storage_array_element() {
 
 #[test]
 fn no_increment_for_vector_plus_one() {
-    // `v++` is not valid WGSL for vectors.
     let out = compact(
         r#"
         @group(0) @binding(0) var<storage, read_write> buf: array<i32>;

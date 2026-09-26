@@ -1,22 +1,17 @@
-//! Load / store dataflow cleanup.  Four phases run per function on
-//! every sweep:
+//! Load / store dataflow cleanup, four phases per function:
 //!
-//! 1. Dead-store removal: whole-variable `Store`s overwritten before any
-//!    read in the same block, or still pending at a `Return` or where
-//!    control falls off the function's end.
-//! 2. Load deduplication: repeated `Load`s forward to the most recent
-//!    dominating stored (or init) value through a `ScopedMap`; aliasing
-//!    stores and calls invalidate, and a loop starts from an empty
-//!    cache because its iteration count is unknown.  A store of the value
-//!    the map holds for its place writes nothing and is retired.
-//! 3. Write-only-local elimination: every store, whole or partial, to a
-//!    local nothing ever observes.
-//! 4. Dead-init removal: inits overwritten before any surviving read,
-//!    plus zero inits, which WGSL supplies implicitly.
+//! 1. Dead-store removal: whole-variable `Store`s overwritten before any read in the same block,
+//!    or still pending at a `Return` or where control falls off the function's end.
+//! 2. Load deduplication: a `Load` forwards to the most recent dominating stored (or init) value
+//!    through a `ScopedMap`; aliasing stores and calls invalidate, and a loop starts from an empty
+//!    cache.  A store of the value its place holds writes nothing and is retired, unless a branch
+//!    stored the value there and the module holds something tint's uniformity analysis
+//!    constrains (`Forwards::meets`).
+//! 3. Write-only-local elimination: every store, whole or partial, to a local nothing observes.
+//! 4. Dead-init removal: inits overwritten before any surviving read, and zero inits.
 //!
-//! The order is load-bearing: phase 1 keeps never-read stores out of
-//! the dominance map, and phase 4 relies on the seeded loads phase 2
-//! has already forwarded and dropped.
+//! The order is load-bearing: phase 1 keeps never-read stores out of the dominance map, and
+//! phase 4's sequential scan relies on phase 2 having dropped the init-seeded loads.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::marker::PhantomData;
@@ -25,11 +20,11 @@ use crate::analysis::ExprClass;
 use crate::error::Error;
 use crate::pipeline::{Pass, PassContext};
 
-use super::expr_util::has_negative_zero_leaf;
 use super::expr_util::{
     LEAF_FLOAT, LEAF_FLOAT_ZERO, const_sign_changes, float_leaf_bits, is_integer_zero_literal,
     is_sign_sensitive_op, root_local_var, shift_amount_is_static_error,
 };
+use super::expr_util::{has_negative_zero_leaf, is_zero_literal};
 use super::scoped_map::ScopedMap;
 use crate::handle_set::{HandleMap, HandleSet};
 use crate::ir::rewrite::{Rewrite, flatten_replacement_chains, follow, rewrite_block};
@@ -51,12 +46,19 @@ impl Pass for LoadDedupPass {
     fn run(&mut self, module: &mut naga::Module, ctx: &PassContext<'_>) -> Result<bool, Error> {
         let mut changed = false;
         let const_literals = super::const_fold::constant_literals(module);
+        let uniformity = super::expr_util::module_has_uniformity_constraint(module);
         crate::ir::visit::for_each_function_taken(module, &mut |body, f, module| {
             // Sized before the rewrites, which keep every `Access` and its
             // base's type.
             let access_lens = ctx.access_lens(body, f, module);
             changed |= remove_dead_stores_in_function(f);
-            changed |= dedup_loads_in_function(f, &module.types, &const_literals, &access_lens);
+            changed |= dedup_loads_in_function(
+                f,
+                &module.types,
+                &const_literals,
+                &access_lens,
+                uniformity,
+            );
             changed |= eliminate_write_only_locals(f);
             changed |= remove_dead_inits(f);
         });
@@ -85,24 +87,30 @@ struct Forwards {
     /// Every load rooted at a local, whole or partial, by local: the
     /// liveness census the dead-local and retired-store judgements read.
     all_loads: HandleMap<naga::LocalVariable, Vec<naga::Handle<naga::Expression>>>,
-    /// Forwarded load -> the `(pointer, value)` identity of the Store that
-    /// seeded its canonical, so the pricing step can retire a Store once
+    /// Forwarded load -> the Store that seeded its canonical, so pricing can retire a Store once
     /// every load it seeded is covered.
     seeded_by_store: HandleMap<naga::Expression, StoreInfo>,
-    /// Every Store by identity: how many statements carry it, and how many
-    /// of those store the value their place already holds.
     stores: FxHashMap<StoreId, StoreTally>,
+    /// `(place, followed value)` entries a branch meet established; `None` when nothing in the
+    /// module is uniformity-constrained.  tint's uniformity analysis reads a place both arms stored
+    /// as depending on the branch's condition until a store outside the branch re-establishes it:
+    /// that store writes nothing, yet it keeps a barrier or implicit-LOD sample it guards in
+    /// uniform control flow, so it is no identity store.  An arm re-storing the value its place
+    /// held adds the place too ([`note_restored`]).
+    meets: Option<FxHashSet<(PointerKey, naga::Handle<naga::Expression>)>>,
+    /// The local of each identity store, in walk order, while `meets` is
+    /// on; a branch reads the ones its arms added.
+    restored: Vec<naga::Handle<naga::LocalVariable>>,
 }
 
-/// One Store identity's statements, and the identity stores among them.
+/// A Store identity's statement count, and how many of those store what their place holds.
 #[derive(Default, Clone, Copy)]
 struct StoreTally {
     seen: u32,
     identity: u32,
 }
 
-/// Forwardable location within a local: the whole variable, one
-/// `AccessIndex` field, or one `Access` element.
+/// A forwardable place: a whole local, one `AccessIndex` field, or one `Access` element.
 #[derive(Hash, Eq, PartialEq, Clone)]
 enum PointerKey {
     Local(naga::Handle<naga::LocalVariable>),
@@ -115,43 +123,19 @@ enum PointerKey {
 
 // MARK: Expression scope index
 
-/// Per-function DFS position index, built once before load forwarding.
-/// Answers in O(1) whether handle `h` is emitted inside block `B`'s
-/// subtree (the scope-carry filter at every Block / If / Switch) and
-/// whether a live load sits at a later execution position than a Store
-/// (the last-store-inlining gate); per-probe subtree walks would
-/// otherwise multiply across up to 16 sweeps.
+/// Per-function DFS position index, built once before load forwarding: O(1) answers to whether
+/// `h` is emitted inside block `B`'s subtree (the scope-carry filter at every Block / If / Switch)
+/// and whether a live load executes after a Store (the last-store-inlining gate).
 ///
-/// One DFS assigns every statement a monotonic `u32` position:
+/// * `handle_pos`: an `Emit` range shares its statement's position, and so does a statement result
+///   (naga `let`-binds it at the statement, so it must join the subtree check or a value bound
+///   inside a block could be forwarded past it); pre-emit expressions have none.
+/// * `store_pos`: the MINIMUM position when two Stores share an identity, so a load between them
+///   is never misread as "no later live load".
+/// * `block_interval[B] = [enter, exit)`: the positions of `B`'s descendant statements.
 ///
-/// * `handle_pos[h.index()]`: every handle in an `Emit` range shares the
-///   Emit's position (the range materialises atomically), and the
-///   statement-bound results (`Call`, `Atomic`, `WorkGroupUniformLoad`,
-///   `SubgroupBallot`, `SubgroupGather`, `SubgroupCollectiveOperation`,
-///   `RayQueryFunction::Proceed`) take their statement's position: naga
-///   `let`-binds them at the statement site, so they must join the
-///   subtree check or store-scope leaks reappear.  A dense `Vec` because
-///   arena handles are dense.  Pre-emit expressions (`Literal`,
-///   `Constant`, `Override`, `ZeroValue`, `FunctionArgument`,
-///   `GlobalVariable`, `LocalVariable`) have no position, so
-///   `is_in_subtree` answers `false`; callers that must keep them
-///   through a scope-narrowing filter pair the probe with
-///   `needs_pre_emit()`.
-/// * `store_pos[(ptr, val)]`: the MINIMUM position when two Stores share
-///   an identity, so a load between them is never misread as "no later
-///   live load" (over-keeping is the conservative direction).
-/// * `block_interval[B] = [enter, exit)`: the positions of every
-///   descendant statement; `h` is in `B`'s subtree iff its position lies
-///   inside.
-///
-/// # Safety: `*const naga::Block` keys
-///
-/// Blocks have no intrinsic id, so they are keyed by address.  Every
-/// block is owned by `Function::body`, the `PhantomData<&'body Block>`
-/// holds an immutable borrow of that body for the index's lifetime, and
-/// the producer drops the index before its mutation phase.  Without the
-/// borrow a moved block would miss the map and the fallback would
-/// mis-classify the handle - sound but cache-poisoning.
+/// Blocks are keyed by address: the `PhantomData<&'body Block>` borrow keeps every block in place
+/// for the index's lifetime (a moved one would miss the map and hit `is_in_subtree`'s fallback).
 struct ExpressionScopeIndex<'body> {
     handle_pos: Vec<Option<u32>>,
     store_pos: FxHashMap<StoreId, u32>,
@@ -160,7 +144,6 @@ struct ExpressionScopeIndex<'body> {
 }
 
 impl<'body> ExpressionScopeIndex<'body> {
-    /// `expressions` only sizes `handle_pos`; the arena is not retained.
     fn build(body: &'body naga::Block, expressions: &naga::Arena<naga::Expression>) -> Self {
         let mut builder = IndexBuilder {
             idx: ExpressionScopeIndex {
@@ -187,15 +170,13 @@ impl<'body> ExpressionScopeIndex<'body> {
         self.store_pos.get(&id).copied()
     }
 
-    /// `false` for pre-emit handles (in scope everywhere) and for dead
-    /// handles no statement reached.
+    /// `false` for pre-emit handles (in scope everywhere: a filter that must keep them pairs this
+    /// with `needs_pre_emit()`) and for dead handles no statement reached.
     fn is_in_subtree(&self, block: &naga::Block, h: naga::Handle<naga::Expression>) -> bool {
         let key = block as *const naga::Block;
         let Some(&(enter, exit)) = self.block_interval.get(&key) else {
-            // Unreachable unless the body was mutated under the index.
-            // `true` is the safe answer: callers use this as a drop
-            // filter, and `false` would forward a handle whose `let`
-            // exits with the block.
+            // Only a body mutated under the index gets here.  `true` is safe: callers drop what
+            // is inside, and `false` would forward a handle whose `let` exits with the block.
             debug_assert!(
                 false,
                 "ExpressionScopeIndex: block address not in index - \
@@ -208,11 +189,9 @@ impl<'body> ExpressionScopeIndex<'body> {
     }
 }
 
-/// The walk that numbers statements in pre-order and records where each
-/// handle and block lands.
 struct IndexBuilder<'body> {
     idx: ExpressionScopeIndex<'body>,
-    /// The next statement's position; the current one's.
+    /// The next statement's position; `here` is the current one's.
     pos: u32,
     here: u32,
     /// Entry positions of the blocks being walked, innermost last.
@@ -231,9 +210,8 @@ impl Visitor for IndexBuilder<'_> {
     }
     fn stmt(&mut self, stmt: &naga::Statement, _: Scope) -> bool {
         self.here = self.pos;
-        // Panics in release too: a wrapped position would corrupt
-        // both interval membership and store / load ordering, and
-        // 2^32 statements is a bug, not a workload.
+        // Panics in release too: a wrapped position corrupts interval membership and store /
+        // load order, and 2^32 statements is a bug, not a workload.
         self.pos = self
             .pos
             .checked_add(1)
@@ -261,10 +239,7 @@ impl Visitor for IndexBuilder<'_> {
 
 // MARK: Dead-init removal
 
-/// Drop zero inits (WGSL zero-initialises locals) and inits overwritten
-/// before any surviving read.  Runs after load forwarding has dropped
-/// init-seeded loads, so the sequential scan meets the overwriting
-/// `Store` first.
+/// Drop zero inits (WGSL zero-initialises locals) and inits overwritten before any surviving read.
 fn remove_dead_inits(function: &mut naga::Function) -> bool {
     let mut changed = false;
 
@@ -308,25 +283,8 @@ pub(crate) fn is_zero_init(
     }
 }
 
-/// Bit-exact: `-0.0` is not the implicit zero init.
-pub(crate) fn is_zero_literal(lit: &naga::Literal) -> bool {
-    match lit {
-        naga::Literal::Bool(false) => true,
-        naga::Literal::I16(0) | naga::Literal::U16(0) => true,
-        naga::Literal::I32(0) | naga::Literal::U32(0) => true,
-        naga::Literal::I64(0) | naga::Literal::U64(0) => true,
-        naga::Literal::AbstractInt(0) => true,
-        naga::Literal::F32(v) => v.to_bits() == 0,
-        naga::Literal::F64(v) => v.to_bits() == 0,
-        naga::Literal::F16(v) => v.to_bits() == 0,
-        naga::Literal::AbstractFloat(v) => v.to_bits() == 0,
-        _ => false,
-    }
-}
-
-/// Inits overwritten before any read on the top-level sequential path.
-/// A local touched inside any nested block leaves tracking, since that
-/// block may not run.
+/// Inits overwritten before any read on the top-level sequential path; a local touched in a
+/// nested block, which may not run, leaves tracking.
 fn find_dead_inits(
     body: &naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -395,8 +353,7 @@ fn invalidate_involved(
     }
 }
 
-/// Reads count too - a merely-read init is still observed - which is
-/// why this is not `collect_modified_locals`.
+/// Reads count too, unlike `collect_modified_locals`: a merely-read init is still observed.
 fn collect_touched_locals(
     block: &naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -430,13 +387,10 @@ fn remove_dead_stores_in_function(function: &mut naga::Function) -> bool {
     )
 }
 
-/// Drop every store, whole or partial, to a local nothing observes.
-/// Sound because a local qualifies only when its every reference is a
-/// `Store` pointer: any `Load` / `CooperativeLoad` rooted at it, any
-/// pointer handed to a callee, and any atomic / workgroup-uniform-load
-/// pointer marks it used.  Side effects that produced the stored values
-/// live in their own statements and survive; later DCE drops the
-/// declaration.
+/// Drop every store, whole or partial, to a local whose every reference is a `Store` pointer: a
+/// rooted `Load` / `CooperativeLoad`, a pointer handed to a callee, or an atomic /
+/// workgroup-uniform-load pointer marks it used.  The stored values' side effects live in their
+/// own statements; normalization drops the declaration.
 fn eliminate_write_only_locals(function: &mut naga::Function) -> bool {
     let exprs = &function.expressions;
     let mut used: HandleSet<naga::LocalVariable> = Default::default();
@@ -456,8 +410,7 @@ fn eliminate_write_only_locals(function: &mut naga::Function) -> bool {
             used.insert(local);
         }
     }
-    // The partial-store set is irrelevant here: with no loads and no
-    // escapes the local is dead whether its stores are whole or partial.
+    // With no load and no escape, a local is dead whatever its stores cover.
     let mut partially_stored_unused = Default::default();
     collect_escaped_and_partially_stored(
         &function.body,
@@ -483,10 +436,8 @@ fn collect_nonstore_pointer_locals(
         let pointer = match stmt {
             naga::Statement::Atomic { pointer, .. }
             | naga::Statement::WorkGroupUniformLoad { pointer, .. } => *pointer,
-            // `Store` is the write being proven dead; call / ray / cooperative
-            // escapes belong to the escape walk.  No `_` arm: a new
-            // pointer-reading variant must trip the build, not ship a dropped
-            // store.
+            // `Store` is the write being proven dead; call / ray / cooperative escapes are the
+            // escape walk's.  No `_` arm: a new pointer-reading variant must break the build.
             naga::Statement::Emit(_)
             | naga::Statement::Block(_)
             | naga::Statement::If { .. }
@@ -534,11 +485,10 @@ fn remove_stores_to_dead_locals(
     changed
 }
 
-/// A whole-variable Store overwritten by another before any Load of the
-/// local, or still pending at a terminator, is dead.  `tail` says `block`
-/// ends the function by falling off - the body, or an if-arm, block or
-/// non-fall-through switch case in tail position - where a pending store
-/// is as dead as at a `Return` (a void body carries no trailing one).
+/// A whole-variable Store overwritten before any Load of its local, or still pending at a
+/// `Return`, is dead.  `tail`: `block` ends the function by falling off (the body, or an if-arm,
+/// block or non-fall-through case in tail position), where a pending store is as dead as at a
+/// `Return` (a void body carries no trailing one).
 fn remove_dead_stores_in_block(
     block: &mut naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -596,15 +546,13 @@ fn remove_dead_stores_in_block(
                     pending_store.remove(local);
                 }
             }
-            // Nothing observes a local after Return.
             naga::Statement::Return { .. } => {
                 for (_, prev_idx) in pending_store.drain() {
                     dead_indices.push(prev_idx);
                 }
             }
-            // `discard` demotes the invocation to a helper and execution goes
-            // on: later reads, and the quad through derivatives, still see
-            // the local.
+            // `discard` demotes to a helper and execution goes on: later reads, and the quad
+            // through derivatives, still see the local.
             naga::Statement::Kill => {}
             // A boundary or jump may join paths that read the local.
             naga::Statement::If { .. }
@@ -629,9 +577,8 @@ fn remove_dead_stores_in_block(
     }
 
     if !dead_indices.is_empty() {
-        // Descending so earlier indices stay valid; contiguous runs cull as
-        // one `Vec::drain` (each is an O(N) tail shift), and the common
-        // `x=a; x=b;` pattern is a single run.
+        // Descending, so earlier indices stay valid; each contiguous run is one `cull`, one O(N)
+        // tail shift.
         dead_indices.sort_unstable_by(|a, b| b.cmp(a));
         let mut iter = dead_indices.iter().copied();
         let mut hi = iter.next().expect("non-empty checked above");
@@ -654,12 +601,9 @@ fn remove_dead_stores_in_block(
 
 // MARK: Load deduplication
 
-/// Per-handle "reads as a const-expression once the forwards are applied",
-/// the question the whole guard turns on: a runtime slot cannot be a
-/// shader-creation error however its arithmetic falls out.  Children precede
-/// their parent in a naga arena, so one forward pass fills it - except where
-/// a forward TARGETS a later handle (short-circuit re-sugaring appends),
-/// which reads as const, the direction that declines.
+/// Per handle, "reads as a const-expression once the forwards apply": a runtime slot is never a
+/// shader-creation error.  One arena-order pass (children precede parents), except that a forward
+/// to a LATER handle reads const, the direction that declines.
 fn const_after_forwarding(
     expressions: &naga::Arena<naga::Expression>,
     replacements: &HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
@@ -688,10 +632,9 @@ fn sign_sensitive_slots(
         .collect()
 }
 
-/// Push every forward inside the operator at `root`, as the arena will read
-/// after the rewrite, onto `out`.  The caller walks only operators that
-/// DECLINE, so a handle another one already collected needs no second visit -
-/// which is what lets `interior_seen` stay shared, as [`SlotWalk`] wants.
+/// Push every forward inside the operator at `root`, read through the forwards, onto `out`.  Only
+/// declining operators are walked, so a handle one already collected needs no second visit and
+/// [`SlotWalk`]'s `interior_seen` stays shared.
 fn collect_slot_forwards(
     expressions: &naga::Arena<naga::Expression>,
     replacements: &HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
@@ -715,11 +658,9 @@ fn collect_slot_forwards(
     }
 }
 
-/// The [`float_leaf_bits`] reachable from each handle, as the arena will read
-/// after the rewrite - the only thing that lets a slot carry a value the
-/// crossing changes.  One forward pass, mirroring [`const_after_forwarding`]
-/// including its forward-reference case, so the per-slot walk only has to run
-/// where the guard actually declines.
+/// The [`float_leaf_bits`] reachable from each handle once the forwards apply, the only way a slot
+/// carries a value the crossing changes.  One pass, forward references as in
+/// [`const_after_forwarding`], so only a declining slot is walked.
 fn float_leaves_after_forwarding(
     expressions: &naga::Arena<naga::Expression>,
     types: &naga::UniqueArena<naga::Type>,
@@ -742,19 +683,14 @@ fn float_leaves_after_forwarding(
     leaves
 }
 
-/// Drop forwards that turn an [`is_sign_sensitive_op`] operand into a
-/// const-expression the input's was not: `var v = 1f;
-/// v = -select(0f, v, false);` stores `-0.0`, and the same text with `v`
-/// forwarded to its init - now wholly const - stores `+0.0`; `var a = 0x1p25f;
-/// var b = 3f; a % b` is `0` on the GPU and `2` once tint const-evaluates
-/// it.  The forwarding half of the guard `const_fold` applies through
-/// `ROLE_IN_SIGN_SENSITIVE_SLOT`.  Runs before the dead-local scan, as
-/// [`decline_static_error_forwards`] does: a declined load stays live.
+/// Drop forwards that make an [`is_sign_sensitive_op`] operand a const-expression the input's was
+/// not: `var v = 1f; v = -select(0f, v, false);` stores `-0.0`, and with `v` forwarded to its
+/// init, now wholly const, `+0.0`.  The forwarding half of `const_fold`'s
+/// `ROLE_IN_SIGN_SENSITIVE_SLOT` guard.  Must precede the dead-local scan: a declined load stays
+/// live.
 ///
-/// Returns the handles it dropped, so a caller that also DELETES the store
-/// behind a forward (register promotion) can keep the ones it must not.  Any
-/// map of load -> value over this arena works, so register promotion shares
-/// it rather than carrying a second copy.
+/// Returns the dropped handles, whose stores a caller deleting the store behind each forward
+/// (register promotion) must keep; any load -> value map over this arena works.
 pub(super) fn decline_sign_sensitive_forwards(
     expressions: &naga::Arena<naga::Expression>,
     types: &naga::UniqueArena<naga::Type>,
@@ -796,12 +732,10 @@ pub(super) fn decline_sign_sensitive_forwards(
     drop_forwards(expressions, replacements, to_decline)
 }
 
-/// Drop the forwards of `declined`, except one to a load that stays a
-/// load: the slot reads the same runtime value through it, so it makes
-/// none of the crossings the two guards decline, and a `var`'s later
-/// loads chain to its first as they do after an init - the guards
-/// collect every forward of a slot, the load-to-load ones with the
-/// const-making one.  Returns what was dropped.
+/// Drop the forwards of `declined` but one to a load that stays a load: the slot reads the same
+/// runtime value through it, crossing nothing, and a `var`'s later loads still chain to its first
+/// (the guards collect a slot's load-to-load forwards with the const-making one).  Returns the
+/// dropped ones.
 fn drop_forwards(
     expressions: &naga::Arena<naga::Expression>,
     replacements: &mut HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
@@ -821,17 +755,13 @@ fn drop_forwards(
     dropped
 }
 
-/// Drop forwards that would make a static-error slot (the RHS of an
-/// integer `/` `%` `<<` `>>`, the index of an `Access` `access_lens` bounds)
-/// a const-expression and turn a legal RUNTIME operation into a
-/// shader-creation error (integer divide / modulo by zero, shift `>=` bit
-/// width, index outside the base).  No emitter-side `let` hides it (naga's
-/// front-end folds a `let` whose initializer is const) and the driver's
-/// validation ([`super::const_fold::module_static_error_slot`]) rolls the
-/// whole pass back - every forward lost, not just this one.  MUST precede
-/// the dead-local scan: a declined load stays live, so its store must not
-/// be classed dead.  Returns the declined loads, as
-/// [`decline_sign_sensitive_forwards`] does and for the same reason.
+/// Drop forwards that make a static-error slot (the RHS of an integer `/` `%` `<<` `>>`, an
+/// `Access` index `access_lens` bounds) a const-expression, turning a legal RUNTIME operation into
+/// a shader-creation error (divide / modulo by zero, shift `>=` bit width, index out of bounds).
+/// No emitted `let` hides it (naga's front-end folds a `let` with a const initializer), and
+/// validation ([`super::const_fold::module_static_error_slot`]) would roll the whole pass back.
+/// Must precede the dead-local scan: a declined load stays live, so its store is not dead.
+/// Returns the dropped loads, as [`decline_sign_sensitive_forwards`] does.
 pub(super) fn decline_static_error_forwards(
     expressions: &naga::Arena<naga::Expression>,
     types: &naga::UniqueArena<naga::Type>,
@@ -840,24 +770,28 @@ pub(super) fn decline_static_error_forwards(
     replacements: &mut HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
 ) -> Vec<naga::Handle<naga::Expression>> {
     let mut to_decline: Vec<naga::Handle<naga::Expression>> = Vec::new();
-    // Most arenas hold no failable slot and the vector is O(arena): build
-    // it on the first one, never again.
+    // O(arena), and most arenas hold no failable slot: built at the first.
     let mut is_const: Option<Vec<bool>> = None;
     let mut walk = SlotWalk::default();
     for (h, expr) in expressions.iter() {
+        let mut lane_role = None;
         let (operand, is_dangerous): (_, &dyn Fn(&naga::Literal) -> bool) = match expr {
-            naga::Expression::Binary { op, right, .. } => match op {
-                naga::BinaryOperator::Divide | naga::BinaryOperator::Modulo => {
-                    (*right, &is_integer_zero_literal)
+            naga::Expression::Binary { op, right, .. } => {
+                lane_role = super::const_fold::failable_op_role(*op);
+                match op {
+                    naga::BinaryOperator::Divide | naga::BinaryOperator::Modulo => {
+                        (*right, &is_integer_zero_literal)
+                    }
+                    naga::BinaryOperator::ShiftLeft | naga::BinaryOperator::ShiftRight => {
+                        (*right, &|lit: &naga::Literal| {
+                            shift_amount_is_static_error(lit, 0)
+                        })
+                    }
+                    _ => continue,
                 }
-                naga::BinaryOperator::ShiftLeft | naga::BinaryOperator::ShiftRight => {
-                    (*right, &shift_amount_is_static_error)
-                }
-                _ => continue,
-            },
-            // An index is judged on its forwarded VALUE, not by the interior
-            // rule: `a[i + 1]` with `i` forwarded is the common shape, and
-            // `operand_is_static_error` sizes it exactly.
+            }
+            // An index is judged on its forwarded VALUE, which `operand_is_static_error` sizes
+            // exactly, not by the interior rule: `a[i + 1]` with `i` forwarded is common.
             naga::Expression::Access { index, .. } => match access_lens.get(h.index()) {
                 Some(Some(bound)) => {
                     let is_const = is_const
@@ -892,6 +826,35 @@ pub(super) fn decline_static_error_forwards(
         // runtime, and re-reading it as const merely walks it again.
         let is_const =
             is_const.get_or_insert_with(|| const_after_forwarding(expressions, replacements));
+        if let Some(role) = lane_role {
+            let lane_fails = |lane: naga::Handle<naga::Expression>| {
+                let mut scratch = naga::Arena::new();
+                let value = forwarded_cone(
+                    expressions,
+                    replacements,
+                    lane,
+                    &mut scratch,
+                    &mut HandleMap::default(),
+                );
+                super::const_fold::operand_is_static_error(
+                    types,
+                    const_literals,
+                    &scratch,
+                    role,
+                    value,
+                )
+            };
+            decline_lane_forwards(
+                expressions,
+                replacements,
+                is_const,
+                operand,
+                None,
+                &lane_fails,
+                &mut walk,
+                &mut to_decline,
+            );
+        }
         decline_slot_forwards(
             expressions,
             replacements,
@@ -905,9 +868,61 @@ pub(super) fn decline_static_error_forwards(
     drop_forwards(expressions, replacements, to_decline)
 }
 
-/// `root`'s cone as it will read once `replacements` are applied, cloned
-/// into `scratch` (memoised in `memo` by source handle, so a shared
-/// sub-DAG stays shared); the clone of `root`.
+/// naga's validator judges each lane of a constructor slot, const or not as a whole (`d %
+/// vec2i(d.x, 0)` divides by zero), nested constructors included: a const lane of a runtime
+/// constructor whose forwarded value `fails` declines the forwards that reach it, or `carrier`,
+/// the innermost forward that brought its constructor in.
+#[allow(clippy::too_many_arguments)]
+fn decline_lane_forwards(
+    expressions: &naga::Arena<naga::Expression>,
+    replacements: &HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
+    is_const: &[bool],
+    root: naga::Handle<naga::Expression>,
+    carrier: Option<naga::Handle<naga::Expression>>,
+    fails: &dyn Fn(naga::Handle<naga::Expression>) -> bool,
+    walk: &mut SlotWalk,
+    out: &mut Vec<naga::Handle<naga::Expression>>,
+) {
+    if is_const[root.index()] {
+        return;
+    }
+    let target = follow(replacements, root);
+    let carrier = if target == root { carrier } else { Some(root) };
+    let naga::Expression::Compose { components, .. } = &expressions[target] else {
+        return;
+    };
+    for &lane in components.iter() {
+        if !is_const[lane.index()] {
+            decline_lane_forwards(
+                expressions,
+                replacements,
+                is_const,
+                lane,
+                carrier,
+                fails,
+                walk,
+                out,
+            );
+        } else if fails(lane) {
+            if let Some(forward) = carrier {
+                out.push(forward);
+                return;
+            }
+            decline_slot_forwards(
+                expressions,
+                replacements,
+                is_const,
+                lane,
+                &|_| true,
+                walk,
+                out,
+            );
+        }
+    }
+}
+
+/// Clone `root`'s cone, read through `replacements`, into `scratch`; the clone of `root`.  `memo`
+/// (by source handle) keeps a shared sub-DAG shared.
 fn forwarded_cone(
     expressions: &naga::Arena<naga::Expression>,
     replacements: &HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
@@ -934,12 +949,10 @@ fn forwarded_cone(
     cloned
 }
 
-/// Scratch reused across one function's slots.  `interior_seen` is shared
-/// because the interior rule is the same for every slot kind, and without
-/// it a shared subexpression is re-walked per parent - exponential on a
-/// shared-subexpression DAG.  The value walk needs no such set: it expands
-/// only `Splat` / `Compose`, whose nesting the operand's TYPE bounds, not the
-/// shader.
+/// Scratch reused across one function's slots.  `interior_seen` is shared (the interior rule is
+/// the same for every slot kind), or a shared subexpression is re-walked per parent: exponential
+/// on a DAG.  The value walk (`lanes`) needs no such set: it expands only `Splat` / `Compose`,
+/// whose nesting the operand's TYPE bounds.
 #[derive(Default)]
 struct SlotWalk {
     lanes: Vec<naga::Handle<naga::Expression>>,
@@ -947,21 +960,14 @@ struct SlotWalk {
     interior_seen: HandleSet<naga::Expression>,
 }
 
-/// Walk the slot at `root` AS IT WILL READ after the rewrite - every handle
-/// resolved through its forward chain - and decline the forwards that make
-/// it const.
-///
-/// Only the VALUE position (the root, and each `Splat` / `Compose` lane,
-/// since one offending lane condemns a componentwise op) can be judged
-/// exactly: the slot IS that literal, and a safe one must survive or the
-/// guard costs the dedups this pass exists for.  Deeper, the value proves
-/// nothing alone - `x / (s - 1u)` errors when `s` brings `1u`,
-/// `x / (s + 1u - 1u)` when it brings `0u` - and a COMPOUND target offers
-/// no literal at all, `d = u32(length(vec2f()))` being const the moment
-/// `d` is inlined.
-/// So every forward but the exact one goes, the OUTERMOST first: it keeps
-/// the walk linear, and always suffices because a forward is keyed on a
-/// `Load`, which is never a const-expression.
+/// Walk the slot at `root` as it will read after the rewrite and decline the forwards that make
+/// it const.  Only the VALUE position (the root, and each `Splat` / `Compose` lane: one offending
+/// lane condemns a componentwise op) is judged exactly: the slot IS that literal, and a safe one
+/// must survive or the guard costs the dedups this pass exists for.  Deeper, the value proves
+/// nothing (`x / (s - 1u)` errors when `s` brings `1u`), and a COMPOUND target offers no literal
+/// (`d = u32(length(vec2f()))` is const once `d` is inlined), so every other forward goes, the
+/// OUTERMOST first: that keeps the walk linear and always suffices, since a forward is keyed on a
+/// `Load`, never a const-expression.
 fn decline_slot_forwards(
     expressions: &naga::Arena<naga::Expression>,
     replacements: &HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
@@ -971,8 +977,6 @@ fn decline_slot_forwards(
     walk: &mut SlotWalk,
     out: &mut Vec<naga::Handle<naga::Expression>>,
 ) {
-    // A runtime slot raises no error, so nothing in it needs declining -
-    // which is also what keeps a dedup under `a[i] / n` out of the walk.
     if !is_const[root.index()] {
         return;
     }
@@ -1013,17 +1017,15 @@ fn decline_slot_forwards(
     }
 }
 
-/// What one walk settled on: the loads to rewrite, the locals every load
-/// of which is forwarded, the stores retired with them, and the stores of
-/// the value their place already holds.
+/// The walk's verdict: loads to rewrite, locals whose every load is forwarded, the stores retired
+/// with them, and the identity stores.
 #[derive(Default)]
 struct ForwardPlan {
     replacements: HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
     dead_locals: HandleSet<naga::LocalVariable>,
     dead_store_ids: FxHashSet<StoreId>,
-    /// Store identities every statement of which stores what its place
-    /// holds.  Retired wherever they stand, a loop included: each
-    /// iteration writes back what it just read.
+    /// Identities whose every statement stores what its place holds: retired anywhere, a loop
+    /// included (each iteration writes back what it just read).
     identity_stores: FxHashSet<StoreId>,
 }
 
@@ -1038,15 +1040,15 @@ impl ForwardPlan {
     }
 }
 
-/// Phase 2 driver: plan (collect forwards, prune the unsafe and
-/// unprofitable ones, judge the stores), then rewrite.
+/// Phase 2: [`plan_forwards`], then rewrite.
 fn dedup_loads_in_function(
     function: &mut naga::Function,
     types: &naga::UniqueArena<naga::Type>,
     const_literals: &super::const_fold::ConstantLiterals,
     access_lens: &[Option<super::expr_util::IndexBound>],
+    uniformity: bool,
 ) -> bool {
-    let Some(plan) = plan_forwards(function, types, const_literals, access_lens) else {
+    let Some(plan) = plan_forwards(function, types, const_literals, access_lens, uniformity) else {
         return false;
     };
 
@@ -1059,9 +1061,8 @@ fn dedup_loads_in_function(
     // so they go before the rewrite touches either.
     drop_retired_stores(&mut function.body, &plan, &function.expressions);
 
-    // `backward_only` blocks illegal forward references (`dead_locals`
-    // mirrors the same guard); a replaced load's `Emit` slot and name go
-    // with it, or the binding would dangle.
+    // `dead_locals` mirrors `backward_only`'s guard; a replaced load's `Emit` slot and name must
+    // go with it, or its binding would dangle.
     if !plan.replacements.is_empty() {
         Rewrite {
             map: &plan.replacements,
@@ -1081,16 +1082,18 @@ fn plan_forwards(
     types: &naga::UniqueArena<naga::Type>,
     const_literals: &super::const_fold::ConstantLiterals,
     access_lens: &[Option<super::expr_util::IndexBound>],
+    uniformity: bool,
 ) -> Option<ForwardPlan> {
-    let mut fw = Forwards::default();
+    let mut fw = Forwards {
+        meets: uniformity.then(FxHashSet::default),
+        ..Forwards::default()
+    };
     let mut cache: ScopedMap<PointerKey, naga::Handle<naga::Expression>> = ScopedMap::new();
 
-    // Inits are const-evaluable (runtime inits lower to Stores), so loads
-    // can forward to them.  Compose inits are skipped: a renamed variable
-    // is shorter than a repeated constructor.
+    // Inits are const-evaluable (runtime inits lower to Stores), so loads may forward to them,
+    // a constructor's included: the emitter binds a repeated one where that is shorter.
     for (lh, lvar) in function.local_variables.iter() {
         if let Some(init) = lvar.init
-            && !matches!(function.expressions[init], naga::Expression::Compose { .. })
             && !has_negative_zero_leaf(&function.expressions, init)
         {
             cache.insert(PointerKey::Local(lh), init);
@@ -1113,6 +1116,8 @@ fn plan_forwards(
         all_loads,
         seeded_by_store,
         stores,
+        meets: _,
+        restored: _,
     } = fw;
     let identity_stores: FxHashSet<StoreId> = stores
         .iter()
@@ -1124,8 +1129,6 @@ fn plan_forwards(
         return ForwardPlan::retiring(identity_stores);
     }
 
-    // Ordering: a declined load stays live, so this must precede the
-    // dead-local scan.
     decline_static_error_forwards(
         &function.expressions,
         types,
@@ -1152,13 +1155,10 @@ fn plan_forwards(
         &mut partially_stored,
     );
 
-    // A local is dead when every Load rooted at it (whole or partial) has
-    // an EFFECTIVE replacement, `r < load`: the arena walk blocks forward
-    // references, so a target appended later (e.g. by short-circuit
-    // re-sugaring) leaves the Load live and its Store must survive.
-    // `escaped` locals are excluded (the callee reads through the pointer
-    // at any time); `partially_stored` needs no exclusion because an
-    // un-forwarded partial Load already fails the all-loads gate.
+    // Dead: unescaped (a callee reads through the pointer at any time), and every Load rooted at
+    // it has an EFFECTIVE replacement, `r < load` (the rewrite skips forward references, so a
+    // later-appended target leaves its Load live).  `partially_stored` needs no test: an
+    // un-forwarded partial Load already fails.
     let dead_locals: HandleSet<naga::LocalVariable> = all_loads
         .iter()
         .filter(|(lh, loads)| {
@@ -1170,12 +1170,10 @@ fn plan_forwards(
         .map(|(lh, _)| *lh)
         .collect();
 
-    // Pricing: forwarding a complex value into a surviving local's loads
-    // shares an Emit and inflates output, so such forwards are undone
-    // unless they retire something - the whole local (dead), or by
-    // last-store inlining the seeding Store, once every load it seeded
-    // has an effective replacement even though earlier loads keep the
-    // local.  Simple values (`ExprClass::SIMPLE_FORWARD`) never inflate.
+    // Pricing: a complex value forwarded into a surviving local's loads inflates the output, so
+    // the forward is undone unless it retires the whole local or, by last-store inlining, the
+    // seeding Store (every load it seeded effectively replaced, though earlier loads keep the
+    // local).  `ExprClass::SIMPLE_FORWARD` values never inflate.
 
     // Loop-internal Stores are never removal candidates: the back edge
     // reads them.
@@ -1196,8 +1194,7 @@ fn plan_forwards(
                 if dead_locals.contains(local) {
                     return None;
                 }
-                // Sign-of-zero is not filtered here: the seeds this chooses
-                // among already passed `has_negative_zero_leaf`.
+                // No sign-of-zero test: every seed passed `has_negative_zero_leaf`.
                 if ExprClass::node(&function.expressions[replacement_h])
                     .any(ExprClass::SIMPLE_FORWARD)
                 {
@@ -1210,9 +1207,8 @@ fn plan_forwards(
         })
         .collect();
 
-    // A Store retires when it is whole-variable, its local has no partial
-    // store (that reads the whole value) and never escapes, every load it
-    // seeded has an effective replacement, and no live load follows it.
+    // A Store retires when whole-variable, its local unescaped and never partially stored (that
+    // reads the whole value), every load it seeded effectively replaced, and no live load after.
 
     let max_live_load_pos = build_max_live_load_positions(&all_loads, &replacements, &scope_idx);
     let mut dead_store_ids: FxHashSet<StoreId> = Default::default();
@@ -1240,16 +1236,12 @@ fn plan_forwards(
         if !all_valid {
             continue;
         }
-        // A later live (un-replaced) Load may observe this Store on a path
-        // the seeded-load cache never saw, e.g. a loop body after the
-        // cache was cleared.  Execution order is the statement DFS
-        // position (arena order is unreliable once `inlining` appends to
-        // the tail); liveness is `r >= load_h` in arena order, exact
-        // because the apply walk iterates the arena and blocks forward
-        // references.  INVARIANT, the other half being the cache-promotion
-        // gate: a canonical that is itself a Load is never rebound, so
-        // producer-Loads stay out of `replacements` and keep their Store
-        // alive here.  A Store with no recorded position is kept.
+        // A later live Load may observe this Store on a path the cache never saw (a loop body
+        // after the cache was cleared).  Order is the statement DFS position (arena order breaks
+        // once `inlining` appends); live is `r >= load_h`, exact since the rewrite skips forward
+        // references.  INVARIANT, with the cache-promotion gate: a Load canonical is never
+        // rebound, so a producer Load stays out of `replacements` and keeps its Store alive here.
+        // A Store with no position is kept.
         let Some(store_pos) = scope_idx.store_position(store_id) else {
             continue;
         };
@@ -1271,15 +1263,12 @@ fn plan_forwards(
         replacements.remove(h);
     }
 
-    // `dead_store_ids` was judged against the pre-undo replacements; an
-    // undone forward resurrects a load, and removing its Store would make
-    // that load read the zero-init.  Re-judge against the post-undo set
-    // (undo only ever adds live loads, so the maxima must be rebuilt).
+    // An undone forward resurrects a load that would read the zero-init if its Store went:
+    // re-judge `dead_store_ids` against the post-undo maxima.
     let max_live_load_pos = build_max_live_load_positions(&all_loads, &replacements, &scope_idx);
     dead_store_ids.retain(|&store_id| {
         let (store_ptr, _) = store_id;
-        // A lookup miss keeps the Store (`false` drops it from the dead
-        // set), the safe direction.
+        // A lookup miss keeps the Store.
         let Some(local) = root_local_var(store_ptr, &function.expressions) else {
             return false;
         };
@@ -1292,8 +1281,7 @@ fn plan_forwards(
         !regained_live_load
     });
 
-    // Undo may have emptied the map; reporting a change would block
-    // convergence.
+    // Undo may have emptied the map; a reported change would block convergence.
     if replacements.is_empty() {
         return ForwardPlan::retiring(identity_stores);
     }
@@ -1302,13 +1290,10 @@ fn plan_forwards(
     // the arena walk resolves one level.
     flatten_replacement_chains(&mut replacements);
 
-    // Keep only forwards effective at EVERY use.  The arena walk rewrites
-    // a use only where `target < use`, and a use always outranks its
-    // load, so `target < load` is the exact condition.  A target that
-    // trails the load (an init `inlining` appended after it) applies
-    // nowhere: keeping it would drop the load's `let` while its uses still
-    // read the bare, possibly since-mutated load (a miscompile past a
-    // write to the place, e.g. a loop `break_if`), and would report a
+    // Keep only forwards effective at EVERY use: the rewrite maps a use only where
+    // `target < use`, and a use outranks its load, so `target < load` is exact.  A trailing target
+    // (an init `inlining` appended) applies nowhere; kept, it would retire the load's `let` while
+    // its uses read the bare, possibly since-mutated load (past a loop `break_if`), and report a
     // change every sweep.
     replacements.retain(|load, target| *target < *load);
     if replacements.is_empty() {
@@ -1349,11 +1334,8 @@ fn get_pointer_key(
     }
 }
 
-/// Per local, the maximum DFS position of a live load, so every Store's
-/// later-live-load guard is O(1) rather than O(loads) - quadratic on
-/// machine-generated single-accumulator functions.  Live means no
-/// effective replacement (`r < load_h`); loads without a position
-/// contribute nothing.
+/// Per local, the maximum DFS position of a live load (no effective replacement `r < load_h`), so
+/// each Store's later-live-load test is O(1).
 fn build_max_live_load_positions(
     all_loads: &HandleMap<naga::LocalVariable, Vec<naga::Handle<naga::Expression>>>,
     replacements: &HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
@@ -1374,25 +1356,18 @@ fn build_max_live_load_positions(
     max_pos
 }
 
-/// Ceiling on a store-seeded value's effective (post-forwarding) tree
-/// depth.  Forwarding a value that absorbed the previous store's tree
-/// grows flat reassignment chains without bound (`a = a*2.0+1.0;` x9000
-/// -> an 18k-deep tree) and overflows every recursive consumer:
-/// `render_depth`, naga's writer, and wasm's ~1 MB stack that the CLI's
-/// big-stack worker does not cover - and the tree ships in the OUTPUT,
-/// so every re-minification pays again.  128 is far above hand-written
-/// depth and far below any consumer's budget.
+/// Ceiling on a store-seeded value's effective (post-forwarding) tree depth.  Forwarding a value
+/// that absorbed the previous store's tree grows a flat reassignment chain (`a = a*2.0+1.0;`
+/// repeated) into an unbounded tree that ships in the OUTPUT and overflows every recursive
+/// consumer: `render_depth`, naga's writer, the wasm stack the CLI's big-stack worker does not
+/// cover.  Far above hand-written depth, far below any consumer's budget.
 const SUBSTITUTION_DEPTH_CAP: u32 = 128;
 
-/// Effective depth of `value` reading through `replacements`: a
-/// forwarded `Load` counts as its replacement's tree, an un-forwarded one
-/// as its pointer chain, whose subscripts can absorb a previous
-/// iteration's tree (`x = a[x & 3] + 1;`).  BFS saturating at `cap + 1`.
-/// The shared visited set yields SHORTEST-path depth, under-counting a
-/// diamond against the longest path recursive consumers stack; that is
-/// unreachable here because forwarding never synthesises sharing
-/// (re-absorption grows both paths in lockstep) and the naga parser
-/// bounds pre-existing input.
+/// Depth of `value` read through `replacements`: a forwarded `Load` counts as its replacement's
+/// tree, an un-forwarded one as its pointer chain, whose subscripts can absorb a previous
+/// iteration's tree (`x = a[x & 3] + 1;`).  BFS saturating at `cap + 1`; its shared visited set
+/// yields SHORTEST-path depth, under-counting a diamond, which forwarding never synthesises
+/// (re-absorption grows both paths in lockstep) and the naga parser bounds in the input.
 fn effective_forwarded_depth(
     value: naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -1491,13 +1466,11 @@ fn count_stores_recursive(
                 }
             }
             naga::Statement::Atomic { pointer, .. } => {
-                // Read-modify-write counts as a store.
                 if let Some(lh) = root_local_var(*pointer, expressions) {
                     *counts.entry(lh).or_insert(0) += 1;
                 }
             }
             naga::Statement::RayQuery { query, .. } => {
-                // Initialize / Proceed mutate through the query pointer.
                 if let Some(lh) = root_local_var(*query, expressions) {
                     *counts.entry(lh).or_insert(0) += 1;
                 }
@@ -1510,22 +1483,41 @@ fn count_stores_recursive(
     }
 }
 
-/// Dominance-aware walker: threads `cache` (`PointerKey` -> canonical
-/// value) through the statement tree, accumulating into `fw` each
-/// forwardable `Load`, every load rooted at a local, and the Store that
-/// seeded each forwarded load's canonical.
-///
-/// Every control-flow boundary is a checkpoint: each arm runs from the
-/// pre-boundary state and rolls back, then entries for every local
-/// written in ANY arm are invalidated (logged, so an outer rollback
-/// undoes that too).  A loop's body and continuing each start from an
-/// empty cache - an iteration cannot rely on pre-loop values, nor
-/// post-loop code on in-loop ones - via a logged drain the outer
-/// rollback reverses.
-///
-/// `modified_out` receives every local `block` (recursively) may write;
-/// each arm collects its own set during the same walk, so the meet and
-/// the invalidation need no separate `collect_modified_locals` pass.
+/// Records a branch meet's entry in [`Forwards::meets`] when the rule is
+/// on.
+fn note_meet(fw: &mut Forwards, key: &PointerKey, value: naga::Handle<naga::Expression>) {
+    let value = follow(&fw.replacements, value);
+    if let Some(meets) = fw.meets.as_mut() {
+        meets.insert((key.clone(), value));
+    }
+}
+
+/// Records a meet for every place `cache` holds of a local an arm just re-stored with its held
+/// value (`Forwards::restored` from `mark`).  That store writes nothing, but it survives while a
+/// real write shares its identity, and tint then reads the whole local as written under the
+/// branch's condition: a value-equal store after the branch is what makes it uniform again.
+fn note_restored(
+    fw: &mut Forwards,
+    cache: &ScopedMap<PointerKey, naga::Handle<naga::Expression>>,
+    mark: usize,
+) {
+    if fw.restored.len() == mark {
+        return;
+    }
+    let locals: HandleSet<naga::LocalVariable> = fw.restored[mark..].iter().copied().collect();
+    for (key, &value) in cache.as_map() {
+        if pointer_key_involves_any_local(key, &locals) {
+            note_meet(fw, key, value);
+        }
+    }
+}
+
+/// Dominance-aware walker: threads `cache` (`PointerKey` -> canonical value) through the statement
+/// tree, accumulating into `fw`.  Each arm of a boundary starts from the pre-boundary state and
+/// rolls back; then every local written in ANY arm is invalidated (logged, so an outer rollback
+/// undoes it) but for the entries a total branch's arms agree on.  A loop's body and continuing
+/// each start from an empty cache: an iteration cannot rely on pre-loop values, nor post-loop code
+/// on in-loop ones.  `modified_out` receives every local `block` may write, collected in the walk.
 fn collect_redundant_loads<'body>(
     block: &'body naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -1535,8 +1527,7 @@ fn collect_redundant_loads<'body>(
     in_loop: bool,
     modified_out: &mut HandleSet<naga::LocalVariable>,
 ) {
-    // Store-seeded keys only.  Block-local scratch that never crosses a
-    // branch, hence a plain map rather than a `ScopedMap`.
+    // Store-seeded keys -> their Store; block-local, so a plain map rather than a `ScopedMap`.
     let mut store_source: FxHashMap<PointerKey, StoreInfo> = Default::default();
     for statement in block {
         match statement {
@@ -1553,11 +1544,9 @@ fn collect_redundant_loads<'body>(
                         }
                         continue;
                     };
-                    // Every load rooted at a local feeds the liveness sets,
-                    // even the depth>=2 chains (`e.a.x`) `get_pointer_key`
-                    // cannot forward: otherwise their local could be judged
-                    // dead, its Store dropped, and the surviving load left
-                    // reading the zero-default.
+                    // Every rooted load feeds the liveness census, even a depth>=2 chain
+                    // (`e.a.x`) `get_pointer_key` cannot forward, or its local could be judged
+                    // dead and the load left reading the zero-default.
                     if let Some(local) = root_local_var(*pointer, expressions) {
                         fw.all_loads.entry(local).or_default().push(handle);
                     }
@@ -1567,15 +1556,11 @@ fn collect_redundant_loads<'body>(
                             if let Some(&store_id) = store_source.get(&key) {
                                 fw.seeded_by_store.insert(handle, store_id);
                             }
-                            // Promote the cache to this Load so later
-                            // Load-to-Load forwarding chains through a
-                            // surviving Emit - unless the canonical IS a
-                            // Load.  INVARIANT, the other half being the
-                            // later-live-load guard: a producer-Load stays
-                            // the canonical, hence out of `replacements`,
-                            // or its Store would be judged dead across a
-                            // loop / branch boundary where the cache was
-                            // cleared.
+                            // Promote the cache to this Load, so later loads chain through a
+                            // surviving `Emit`, unless the canonical IS a Load.  INVARIANT,
+                            // with the later-live-load guard: a producer Load stays the
+                            // canonical, out of `replacements`, or its Store is judged dead
+                            // across a loop / branch boundary that cleared the cache.
                             if !matches!(expressions[canonical], naga::Expression::Load { .. }) {
                                 cache.insert(key, handle);
                             }
@@ -1592,28 +1577,31 @@ fn collect_redundant_loads<'body>(
                     continue;
                 };
                 let key = get_pointer_key(expressions, *pointer);
-                // A store of the value its place already holds writes
-                // nothing: the cache stands, the local is not modified, and
-                // the statement is retired once every statement of its
-                // identity proves the same.  Compared by value: a handle
-                // and the canonical it forwards to are one value whether or
-                // not the forward is applied in the end.
+                // A store of the value its place holds writes nothing: the cache stands, the
+                // local is not modified, and the identity retires once all its statements prove
+                // the same.  Compared through `follow`: a handle and its canonical are one value
+                // whether or not the forward is applied.
                 if let Some(key) = &key
                     && let Some(&held) = cache.get(key)
-                    && follow(&fw.replacements, held) == follow(&fw.replacements, *value)
+                    && let held = follow(&fw.replacements, held)
+                    && held == follow(&fw.replacements, *value)
+                    && !fw
+                        .meets
+                        .as_ref()
+                        .is_some_and(|meets| meets.contains(&(key.clone(), held)))
                 {
                     tally.identity += 1;
+                    if fw.meets.is_some() {
+                        fw.restored.push(local);
+                    }
                     continue;
                 }
                 modified_out.insert(local);
                 invalidate_cache_for_local(cache, local);
                 invalidate_store_source_for_local(&mut store_source, local);
-                // Seed with the stored value; the pricing step later
-                // undoes complex forwards on surviving locals.  A value
-                // deeper than `SUBSTITUTION_DEPTH_CAP` stays unseeded
-                // (the stale entry is already gone, so later loads keep
-                // the variable read), or reassignment chains grow
-                // without bound.
+                // Seed with the stored value (pricing undoes complex forwards later); a value
+                // deeper than `SUBSTITUTION_DEPTH_CAP` stays unseeded, so later loads read the
+                // variable.
                 if let Some(key) = key {
                     let resolved = follow(&fw.replacements, *value);
                     if effective_forwarded_depth(
@@ -1630,24 +1618,15 @@ fn collect_redundant_loads<'body>(
                 }
             }
             naga::Statement::Block(inner) => {
-                // A nested `{ }` is a lexical scope in the output: a
-                // handle `let`-bound inside it (Emit or statement result)
-                // is out of scope afterwards, so a post-block read
-                // forwarded to it fails the round-trip and the pass
-                // silently rolls back - hence the `is_in_subtree` filter
-                // on `carry` (pre-emit values are in scope everywhere and
-                // exempt).  An arena-index highwater would be a no-op:
-                // this pass never appends expressions, so position-based
-                // membership is the only check that fires.  Rollback also
-                // resurrects pre-block entries, including init seeds
-                // (`Local(F) -> false`) the block made stale; those are
-                // invalidated from `block_modified` after the rollback,
-                // else a later `Load(F)` forwards to the init and drops
-                // F's accumulated state (`F = false | X` for `F |= X`).
+                // A nested `{ }` is a lexical scope in the output: a handle `let`-bound inside it
+                // is out of scope after it, so `carry` keeps only values from outside it or
+                // pre-emit ones (by statement position: this pass appends no expressions, so an
+                // arena-index highwater would test nothing).  The rollback resurrects pre-block
+                // entries the block made stale, init seeds included: `block_modified` invalidates
+                // them, or a later `Load(F)` forwards to the init and drops the block's `F |= X`.
                 let cp_pre_block = cache.checkpoint();
 
-                // Own set: the invalidation must cover only writes inside
-                // the block, not siblings' writes already in `modified_out`.
+                // Own set: invalidate the block's writes, not siblings' in `modified_out`.
                 let mut block_modified = Default::default();
                 collect_redundant_loads(
                     inner,
@@ -1680,6 +1659,7 @@ fn collect_redundant_loads<'body>(
             }
             naga::Statement::If { accept, reject, .. } => {
                 let cp_pre_if = cache.checkpoint();
+                let restored_mark = fw.restored.len();
 
                 // A handle `let`-bound inside a branch is out of scope after
                 // the if; pre-emit values are in scope everywhere.
@@ -1697,10 +1677,8 @@ fn collect_redundant_loads<'body>(
                     in_loop,
                     &mut accept_modified,
                 );
-                // Meet candidates: keys `accept` modified, at accept's final
-                // value.  A key `accept` left alone but `reject` re-stored
-                // to the pre-if value is not carried (it merely cache-misses
-                // later); one branch's set avoids a second full walk.
+                // Meet candidates: keys `accept` modified, at its final value; a key only
+                // `reject` re-stored merely cache-misses later.
                 let mut meet: FxHashMap<PointerKey, naga::Handle<naga::Expression>> = cache
                     .as_map()
                     .iter()
@@ -1729,37 +1707,30 @@ fn collect_redundant_loads<'body>(
                     invalidate_cache_for_local(cache, *local);
                 }
 
-                // Meet: `if/else` is total, so an entry both arms end with
-                // under the same canonical is sound after the if.  An arm
-                // that exits early may end with entries never reached
-                // post-if; harmless, since the meet only introduces agreed
-                // entries and those are read solely on paths that fall
-                // through the whole if.
+                // `if/else` is total, so an entry both arms end with is sound after it; an arm
+                // that exits early is harmless, as only paths falling through the `if` read it.
                 for (k, v) in meet {
+                    note_meet(fw, &k, v);
                     cache.insert(k, v);
                 }
+                note_restored(fw, cache, restored_mark);
 
                 modified_out.extend(accept_modified);
                 modified_out.extend(reject_modified);
             }
             naga::Statement::Switch { cases, .. } => {
                 let cp_pre_switch = cache.checkpoint();
-                // Same scope rule as `If`: a handle `let`-bound inside a case
-                // is out of scope after the switch.
+                let restored_mark = fw.restored.len();
                 let in_cases = |v: naga::Handle<naga::Expression>| {
                     cases
                         .iter()
                         .any(|case| scope_idx.is_in_subtree(&case.body, v))
                 };
 
-                // The meet needs exactly one case per path and fall-off as
-                // the only exit: a `Default` (total), no `fall_through` (a
-                // case's final state would include later cases' writes),
-                // and no bare `break`, which reaches post-switch code with
-                // the PRE-break state - the SPIR-V structurizer idiom
-                // `switch(0u){default:{ if(c){x=1; break;} x=2; }}` exits
-                // with x=1, which a fall-end meet (x=2) never sees;
-                // forwarding it deletes live stores.
+                // The meet needs one case per path and fall-off as the only exit: a `Default`, no
+                // `fall_through` (a case's final state would hold later cases' writes), and no
+                // bare `break`, which leaves with the PRE-break state: the SPIR-V structurizer's
+                // `switch(0u){default:{if(c){x=1;break;} x=2;}}` exits with x=1, not the meet's.
                 let has_default = cases
                     .iter()
                     .any(|c| matches!(c.value, naga::SwitchValue::Default));
@@ -1816,14 +1787,14 @@ fn collect_redundant_loads<'body>(
                 }
 
                 if let Some(m) = meet {
-                    // With bare breaks excluded, the remaining early exits
-                    // (Return / Kill / Continue) never reach post-switch
-                    // code, so every path that does fell off a case end and
-                    // agrees with the meet.
+                    // Bare breaks excluded, the other exits (`Return`, `Continue`; `Kill` is none)
+                    // skip post-switch code: every path reaching it fell off a case end.
                     for (k, v) in m {
+                        note_meet(fw, &k, v);
                         cache.insert(k, v);
                     }
                 }
+                note_restored(fw, cache, restored_mark);
 
                 modified_out.extend(total_modified);
             }
@@ -1863,10 +1834,8 @@ fn collect_redundant_loads<'body>(
 
                 modified_out.extend(loop_modified);
             }
-            // A callee / atomic / ray / cooperative write invalidates `cache`
-            // and `store_source` together: a stale `store_source` entry
-            // outliving a cache miss mis-classifies its Store's forwarded
-            // loads.
+            // A callee / atomic / ray / cooperative write: `store_source` goes with `cache`, or a
+            // stale entry outliving a cache miss mis-classifies its Store's forwarded loads.
             other => visit_statement_write_pointers(other, &mut |p| {
                 if let Some(local) = root_local_var(p, expressions) {
                     modified_out.insert(local);
@@ -1945,13 +1914,11 @@ fn collect_escaped_locals(
                 }
             }
             naga::Statement::CooperativeStore { data, .. } => {
-                // `data.pointer` is the write side.
                 if let Some(local) = root_local_var(data.pointer, expressions) {
                     escaped.insert(local);
                 }
             }
             naga::Statement::RayQuery { query, .. } => {
-                // The runtime mutates through the query pointer.
                 if let Some(local) = root_local_var(*query, expressions) {
                     escaped.insert(local);
                 }
@@ -1964,8 +1931,7 @@ fn collect_escaped_locals(
     }
 }
 
-/// Locals any statement in `block` may write; `dead_branch` shares the
-/// predicate.
+/// Locals any statement in `block` may write.
 pub(crate) fn collect_modified_locals(
     block: &naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -1982,14 +1948,10 @@ pub(crate) fn collect_modified_locals(
 
 // MARK: Replacement application
 
-/// Drop the stores the plan retired: every store to a dead local, the dead
-/// `(pointer, value)` stores outside loops, and the identity stores
-/// anywhere.  `dead_store_ids` keys by `(pointer, value)` alone, and an
-/// in-loop Store can share that identity with the retired out-of-loop one
-/// (`x = e` before and inside the loop); in-loop Stores are never
-/// candidates, so a match there is a collision the back edge still reads.
-/// An identity is retired only once every statement carrying it was judged
-/// an identity store, so those need no scope guard.
+/// Drop the stores the plan retired: every store to a dead local, the identity stores anywhere
+/// (every statement of the identity was judged one), and the dead `(pointer, value)` stores
+/// outside loops only: an in-loop Store can share a retired identity (`x = e` before and inside
+/// the loop), and the back edge reads it.
 fn drop_retired_stores(
     block: &mut naga::Block,
     plan: &ForwardPlan,

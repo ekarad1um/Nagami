@@ -1,26 +1,19 @@
 //! Function inlining: one clone routine, two eligibility rules.
 //!
-//! * A function called exactly once is SPLICED: its statements, locals and
-//!   trailing `Return` value move into the caller at the call's position
-//!   and the definition is compacted away (LLVM's last-call bonus: deleting
-//!   the definition is the whole gain, so no size cap applies).  Eligible is
-//!   any body whose only `Return` is the trailing top-level statement.
-//!   Nothing is duplicated, so no effect count or convergence position
-//!   changes.
-//! * A function called at several sites is cloned into each - every site
-//!   or none, a definition kept beside its clones being pure loss - only
-//!   when its body is an expression DAG (`[Emit*, Return { value }]` with
-//!   no locals, stores or calls) and the copies render shorter than the
-//!   definition plus the calls (`paying_clones`: the generator's own
-//!   prices shortlist, rendering the module with the clone applied
-//!   confirms); `max_node_count` caps the DAG, `max_call_sites` the reuse.
+//! * A function called once is spliced: its statements, locals and trailing `Return` value move
+//!   into the caller at the call and the definition is compacted away, so no size cap applies.
+//!   Eligible is any body whose only `Return` is the trailing top-level one; nothing is
+//!   duplicated, so no effect count or convergence position changes.
+//! * A function called at several sites is cloned into every site or none (a definition kept
+//!   beside its clones is pure loss), only when its body is an expression DAG
+//!   (`[Emit*, Return { value }]`, no locals, stores or calls) and the copies render shorter than
+//!   the definition plus the calls (`paying_clones`); `max_node_count` caps the DAG,
+//!   `max_call_sites` the reuse.
 //!
-//! Every site substitutes the caller's argument handles for the parameter
-//! reads and the callee's returned value for the call's result, and passes
-//! the same gates in both directions: a `-0.0` literal argument, and a
-//! const-ness crossing into a sign-sensitive operator or into a static-error
-//! slot (an integer divisor, a shift amount, a bounded index) - the callee's
-//! by an argument, the caller's by the value.
+//! Every site substitutes the caller's argument handles for the parameter reads and the returned
+//! value for the call's result, and declines a `-0.0` literal argument or a const-ness crossing
+//! into a sign-sensitive operator or a static-error slot (an integer divisor, a shift amount, a
+//! bounded index): the callee's by an argument, the caller's by the value.
 
 use crate::error::Error;
 use crate::handle_set::{HandleMap, HandleSet};
@@ -33,7 +26,8 @@ use super::const_fold::{
 use super::expr_util::{
     LEAF_FLOAT, LEAF_FLOAT_ZERO, access_static_lengths, const_expression_leaf, const_sign_changes,
     expression_needs_emit, float_leaf_bits, has_negative_zero_leaf_through,
-    is_disallowed_inline_expression, is_library_module, is_sign_sensitive_op, zero_value_is_float,
+    is_disallowed_inline_expression, is_library_module, is_sign_sensitive_op, slot_lanes,
+    zero_value_is_float,
 };
 use crate::generator::price::{FunctionPricer, Pricer};
 use crate::ir::rewrite::{
@@ -42,17 +36,15 @@ use crate::ir::rewrite::{
 };
 use crate::ir::visit::{
     Scope, all_functions, contains_return, for_each_function_mut, for_each_statement,
-    nested_blocks, try_map_expression_handles_in_place, visit_expression_children,
+    try_map_expression_handles_in_place, visit_expression_children,
     visit_statement_expression_handles,
 };
-use crate::name_gen::{function_local_names, module_scope_names, type_names};
+use crate::name_gen::{for_each_local_name, for_each_module_name};
 use std::collections::HashSet;
 
-/// Const-ness of a caller argument and the [`float_leaf_bits`] its cone
-/// reaches, read through `replacements`: a call result an earlier splice
-/// replaced counts as the value it becomes, not as the runtime read the
-/// statement still spells (`h(f() + 0.0)` with `f` spliced first hands `h`
-/// a const `0.0 + 0.0`).
+/// Const-ness of a caller argument and the [`float_leaf_bits`] its cone reaches, read through
+/// `replacements`: a call result an earlier splice replaced counts as its value (`h(f() + 0.0)`
+/// with `f` spliced first hands `h` a const `0.0 + 0.0`).
 fn argument_facts(
     caller: &naga::Arena<naga::Expression>,
     types: &naga::UniqueArena<naga::Type>,
@@ -78,11 +70,9 @@ fn argument_facts(
     (is_const, leaves)
 }
 
-/// Const-ness of every callee expression with the parameter reads left
-/// runtime (`before`, the call's own meaning) and with the arguments
-/// substituted (`after`), plus the float leaves each cone reaches.  A
-/// parameter read is runtime by construction, so inlining is the moment
-/// const-ness can appear; both crossing gates read this one walk.
+/// Const-ness of every callee expression with the parameter reads runtime (`before`, the call's
+/// own meaning) and with the arguments substituted (`after`), plus the float leaves each cone
+/// reaches; both crossing gates read this one walk.
 struct SubstitutionFacts {
     before: Vec<bool>,
     after: Vec<bool>,
@@ -148,11 +138,8 @@ impl SubstitutionFacts {
     }
 }
 
-/// One site's clone of the two arenas a [`SpliceView`] reads, with the
-/// constant table its evaluations need: shared by the three gates, so a
-/// node any of them reaches is cloned once, and the table - O(module
-/// constants) - is built at the first slot that actually crosses, which
-/// most sites never reach.
+/// One site's clone of the arenas a [`SpliceView`] reads, shared by the three gates so a node is
+/// cloned once; the constant table, O(module constants), is built at the first crossing slot.
 #[derive(Default)]
 struct SiteScratch {
     arena: naga::Arena<naga::Expression>,
@@ -160,11 +147,9 @@ struct SiteScratch {
     const_literals: Option<ConstantLiterals>,
 }
 
-/// `true` when substituting the arguments turns one of the callee's
-/// `sign_sensitive_ops` ([`is_sign_sensitive_op`] nodes) from runtime into
-/// a const-expression that reads differently ([`const_sign_changes`]);
-/// rooted at the operator as the predicate is, so `fn g(a: f32) -> f32 {
-/// return a * 0.; }` called as `g(-1.)` is seen through the sibling zero.
+/// `true` when substituting the arguments turns one of `sign_sensitive_ops` from runtime into a
+/// const-expression that reads differently ([`const_sign_changes`]), judged at the operator so
+/// `a * 0.` with `a = -1.` substituted is seen through the sibling zero.
 fn crosses_sign_sensitive(
     facts: &SubstitutionFacts,
     view: &SpliceView<'_>,
@@ -188,10 +173,8 @@ fn crosses_sign_sensitive(
     })
 }
 
-/// `true` when substituting the arguments makes one of the callee's `slots`
-/// ([`static_error_slots`]) read as a const-expression that is a
-/// shader-creation error: [`operand_is_static_error`] asked of the operand
-/// as the [`SpliceView`] clones it.
+/// `true` when substituting the arguments makes one of the callee's [`static_error_slots`] a
+/// const-expression that is a shader-creation error ([`operand_is_static_error`] on the clone).
 fn crosses_failable_slot(
     facts: &SubstitutionFacts,
     view: &SpliceView<'_>,
@@ -214,21 +197,15 @@ fn crosses_failable_slot(
     })
 }
 
-/// The caller's own sign-sensitive operators and static-error slots a
-/// splice can make const, keyed by the `CallResult` each one's cone reads:
-/// `(root, None)` for an [`is_sign_sensitive_op`] node, `(operand, role)`
-/// for a slot.  The returned value is the other direction const-ness enters
-/// by (`a[idx()]`, `-nz()`), which the argument gates never see: they walk
-/// the callee.
+/// Per `CallResult`, the caller's sign-sensitive operators `(root, None)` and static-error slots
+/// `(operand, Some(role))` whose cone reads it: the returned value's way into const-ness
+/// (`a[idx()]`, `-nz()`), which the argument gates, walking the callee, never see.
 type ResultSlots = HandleMap<naga::Expression, Vec<(naga::Handle<naga::Expression>, Option<Role>)>>;
 
-/// [`ResultSlots`] of `caller`.  Only a cone whose every runtime leaf is a
-/// call result can turn const, so one bottom-up pass prunes the rest and
-/// the collecting walk runs on the few that remain.
+/// [`ResultSlots`] of `caller`. Only a cone whose every runtime leaf is a call result can turn
+/// const, so a bottom-up pass prunes the rest before the collecting walk.
 fn caller_result_slots(caller: &naga::Function, module: &naga::Module) -> ResultSlots {
     let arena = &caller.expressions;
-    // Per handle: the cone reads a call result / its runtime leaves are
-    // all call results.
     let (mut reads_call, mut only_calls) = (vec![false; arena.len()], vec![true; arena.len()]);
     for (h, expr) in arena.iter() {
         let i = h.index();
@@ -245,12 +222,14 @@ fn caller_result_slots(caller: &naga::Function, module: &naga::Module) -> Result
         }
     }
     let mut slots = ResultSlots::default();
+    // One set for every root: a fresh one per root grows to the root's index, quadratic in roots.
+    let (mut seen, mut stack) = (HandleSet::default(), Vec::new());
     let mut file = |root: naga::Handle<naga::Expression>, role: Option<Role>| {
         if !(reads_call[root.index()] && only_calls[root.index()]) {
             return;
         }
-        let mut seen = HandleSet::default();
-        let mut stack = vec![root];
+        seen.clear();
+        stack.push(root);
         while let Some(h) = stack.pop() {
             if !seen.insert(h) {
                 continue;
@@ -258,7 +237,11 @@ fn caller_result_slots(caller: &naga::Function, module: &naga::Module) -> Result
             if matches!(arena[h], naga::Expression::CallResult(_)) {
                 slots.entry(h).or_default().push((root, role));
             } else {
-                visit_expression_children(&arena[h], |c| stack.push(c));
+                visit_expression_children(&arena[h], |c| {
+                    if reads_call[c.index()] {
+                        stack.push(c);
+                    }
+                });
             }
         }
     };
@@ -267,23 +250,28 @@ fn caller_result_slots(caller: &naga::Function, module: &naga::Module) -> Result
             file(h, None);
         }
     }
-    for (operand, role) in static_error_slots(arena, &access_static_lengths(caller, module)) {
-        file(operand, Some(role));
+    // naga judges a constructor slot lane by lane, so a call result in one lane files the lane.
+    let mut lanes = Vec::new();
+    for (operand, role) in
+        static_error_slots(arena, &access_static_lengths(caller, module, None), &|_| 0)
+    {
+        lanes.clear();
+        slot_lanes(arena, operand, role.nested_lanes(), &|_| false, &mut lanes);
+        for &lane in &lanes {
+            file(lane, Some(role));
+        }
     }
     slots
 }
 
-/// The two arenas of one call as the splice will leave them, read through
-/// the original handles: in the callee a parameter read stands for its
-/// argument, in the caller an earlier splice's result is the value it was
-/// replaced by, and the call's own `result` is the callee's `value`.  Every
-/// gate clones its root through here into a scratch arena for the const
-/// evaluator, so the two directions and the nested case share one reading.
+/// The two arenas of one call as the splice will leave them, read through the original handles:
+/// a callee parameter read is its argument, a caller result an earlier splice replaced is its
+/// value, and the call's own `result` is the callee's `value`. Every gate clones its root through
+/// here for the const evaluator, so both directions and nested calls share one reading.
 struct SpliceView<'a> {
     caller: &'a naga::Arena<naga::Expression>,
     replacements: &'a HandleMap<naga::Expression, naga::Handle<naga::Expression>>,
-    /// The call's result and the callee's returned value, when a caller
-    /// slot reads the result.
+    /// `(result, value)` when a caller slot reads the call's result.
     result: Option<(
         naga::Handle<naga::Expression>,
         naga::Handle<naga::Expression>,
@@ -347,13 +335,10 @@ impl SpliceView<'_> {
     }
 }
 
-/// `true` when the returned value makes one of the caller's `slots` (the
-/// [`caller_result_slots`] entry for this call's result) a const-expression
-/// that changes meaning: a sign-sensitive operator that reads differently
-/// ([`const_sign_changes`]), a static-error slot evaluating to the error.
-/// Each root reads as runtime before the splice - its cone holds this call's
-/// result - so const-ness after is the crossing, judged with the argument
-/// gates' tests on the [`SpliceView`].
+/// `true` when the returned value makes one of the caller's `slots` (this result's
+/// [`caller_result_slots`] entry) a const-expression that changes meaning: a sign-sensitive
+/// operator reading differently, a static-error slot evaluating to the error. Each root is
+/// runtime before the splice (its cone reads the result), so const-ness after is the crossing.
 fn result_crosses(
     slots: &[(naga::Handle<naga::Expression>, Option<Role>)],
     view: &SpliceView<'_>,
@@ -384,10 +369,8 @@ fn result_crosses(
     })
 }
 
-/// A `--preserve-symbol` function: its declaration is an external contract
-/// (a `--preamble` stub whose real body the consumer supplies, a
-/// host-callable helper) honoured only through intact call sites, so no
-/// call to one is deleted or spliced.
+/// A `--preserve-symbol` function is an external contract (a `--preamble` stub the consumer
+/// implements, a host-callable helper) kept by intact calls: none is deleted or spliced.
 fn is_preserved(function: &naga::Function, preserve: &[String]) -> bool {
     function
         .name
@@ -395,13 +378,13 @@ fn is_preserved(function: &naga::Function, preserve: &[String]) -> bool {
         .is_some_and(|n| preserve.iter().any(|p| p == n))
 }
 
-/// Default inlining budgets (used by [`super::Profile::Aggressive`]).
+/// Multi-site clone node budget under [`super::Profile::Aggressive`].
 pub const DEFAULT_MAX_INLINE_NODE_COUNT: usize = 24;
-/// Default inlining call-site budget (used by [`super::Profile::Aggressive`]).
+/// Multi-site clone call-site budget under [`super::Profile::Aggressive`].
 pub const DEFAULT_MAX_INLINE_CALL_SITES: usize = 3;
-/// Widened node budget when running under [`super::Profile::Max`].
+/// Multi-site clone node budget under [`super::Profile::Max`].
 pub const MAX_PROFILE_MAX_INLINE_NODE_COUNT: usize = 48;
-/// Widened call-site budget when running under [`super::Profile::Max`].
+/// Multi-site clone call-site budget under [`super::Profile::Max`].
 pub const MAX_PROFILE_MAX_INLINE_CALL_SITES: usize = 6;
 
 /// Inlining pass with per-run node and call-site budgets.
@@ -437,18 +420,14 @@ impl Pass for InliningPass {
     }
 
     fn run(&mut self, module: &mut naga::Module, ctx: &PassContext<'_>) -> Result<bool, Error> {
-        // A call to an empty function is a no-op, but a void function with
-        // several call sites is never cloned, so without this `fn e(){} ...
-        // e(); e();` survives every pass, pinned alive by its own call
-        // sites.
         let mut changed = delete_calls_to_empty_functions(module, &ctx.config.preserve_symbols);
         changed |= splice_calls(module, ctx, self.max_node_count, self.max_call_sites)? > 0;
         Ok(changed)
     }
 }
 
-/// Remove every `Call` to a function whose body is empty (or a lone bare
-/// `return;`), so the next compaction can drop the callee itself.
+/// Drop every call to a void function whose body is empty or a bare `return;`: a multi-site one
+/// is never cloned, so it would survive every pass, pinned alive by its own no-op calls.
 fn delete_calls_to_empty_functions(module: &mut naga::Module, preserve: &[String]) -> bool {
     let empty: HandleSet<naga::Function> = module
         .functions
@@ -493,28 +472,22 @@ fn drop_empty_calls_in_block(block: &mut naga::Block, empty: &HandleSet<naga::Fu
 
 // MARK: Splice driver
 
-/// Splice every eligible call - a single-call function into its one
-/// caller, a clonable expression body into each of its callers; the number
-/// of splices.  Definitions left without a call are compacted away before
-/// returning: left for the next sweep's `compact`, every later pass of this
-/// sweep would see two copies of each body (`const_hoist` counted their
-/// literals twice and hoisted single-use vectors).
+/// Splice every eligible call; the number of splices. Definitions left without a call are
+/// compacted away here, or every later pass of the sweep would see each body twice (`const_hoist`
+/// would count its literals twice).
 fn splice_calls(
     module: &mut naga::Module,
     ctx: &PassContext<'_>,
     max_node_count: usize,
     max_call_sites: usize,
 ) -> Result<usize, Error> {
-    // A library module keeps every function: a splice would only add a
-    // second copy of the body.
     if is_library_module(module) {
         return Ok(0);
     }
     let preserve = &ctx.config.preserve_symbols;
     let call_sites = collect_call_sites(module);
     let callers: Vec<&naga::Function> = all_functions(module).collect();
-    // Lazily: only a caller with a multi-site candidate's call pays the
-    // typifier walk.
+    // Lazy: only a caller hosting a multi-site candidate pays the typifier walk.
     let mut result_slots: Vec<Option<ResultSlots>> = callers.iter().map(|_| None).collect();
     let no_replacements = HandleMap::default();
     let mut candidates: HandleSet<naga::Function> = HandleSet::default();
@@ -526,11 +499,9 @@ fn splice_calls(
         if is_preserved(f, preserve) {
             continue;
         }
-        // A body is checked under its `@diagnostic` filter scope; moved
-        // under another (its own filter, or a caller's), a derivative or
-        // texture builtin can turn an accepted input into a uniformity
-        // error.  naga hands every function the module's leaf, so the
-        // usual case is equal leaves and the splice is free.
+        // A body is checked under its `@diagnostic` filter scope; moved under another, a
+        // derivative or texture builtin can turn an accepted input into a uniformity error.
+        // naga gives every unfiltered function the module's leaf, so leaves usually match.
         if sites
             .iter()
             .any(|site| callers[site.caller].diagnostic_filter_leaf != f.diagnostic_filter_leaf)
@@ -541,8 +512,6 @@ fn splice_calls(
             candidates.insert(h);
             continue;
         }
-        // Multi-site: every site must admit the clone, or the definition
-        // stays and the clones made are pure loss against the pricing.
         if sites.len() > max_call_sites {
             continue;
         }
@@ -568,11 +537,10 @@ fn splice_calls(
         }
     }
     // Every name in scope at a splice point besides the caller's own.
-    let scope_names: HashSet<String> = module_scope_names(module)
-        .chain(type_names(module))
-        .map(str::to_string)
-        .chain(preserve.iter().cloned())
-        .collect();
+    let mut scope_names: HashSet<String> = preserve.iter().cloned().collect();
+    for_each_module_name(module, true, &mut |name| {
+        scope_names.insert(name.to_string());
+    });
     if !clonable.is_empty() {
         candidates.extend(paying_clones(
             module,
@@ -587,13 +555,11 @@ fn splice_calls(
         return Ok(0);
     }
 
-    // The pre-check judged each multi-site clone on the caller before any
-    // splice, the gate at the site reads the caller through its earlier
-    // splices, and the two can disagree (`dot(f(), f())` turns const at the
-    // second site): such a candidate is withdrawn and the run redone from
-    // the snapshot - rare enough that the copy beats a per-site undo, and
-    // finite, since withdrawing a splice only makes the other gates' cones
-    // less const.
+    // The pre-check judged each multi-site clone before any splice, the site gate reads the
+    // caller through its earlier splices, and the two can disagree (`dot(f(), f())` turns const
+    // at the second site): the candidate is withdrawn and the run redone from the snapshot, rare
+    // enough that the copy beats a per-site undo, and finite, since a withdrawal only makes the
+    // other gates' cones less const.
     let mut multi: HandleSet<naga::Function> = candidates
         .iter()
         .filter(|&&h| call_sites[h].len() > 1)
@@ -606,8 +572,7 @@ fn splice_calls(
         let withdrawn: Vec<_> = if multi.is_empty() {
             Vec::new()
         } else {
-            // Every site of a candidate is attempted, so a call left is a
-            // site that declined.
+            // Every site is attempted, so a call left is a site that declined.
             let remaining = collect_call_sites(module);
             multi
                 .iter()
@@ -636,10 +601,9 @@ fn splice_calls(
     }
 }
 
-/// One splicing run over every caller; the number of splices.  Callers go
-/// in arena order, entry points last: naga orders callees before callers,
-/// so a helper chain flattens bottom-up in one run, each callee read live
-/// after its own splices.
+/// One splicing run over every caller, in arena order with entry points last; the number of
+/// splices. naga orders callees before callers, so a helper chain flattens bottom-up in one run,
+/// each callee read after its own splices.
 fn splice_into_callers(
     module: &mut naga::Module,
     candidates: &HandleSet<naga::Function>,
@@ -648,8 +612,7 @@ fn splice_into_callers(
     let mut spliced = 0;
     let callers: Vec<_> = module.functions.iter().map(|(h, _)| h).collect();
     for h in callers {
-        // Out of the arena while rewritten, so the callee bodies can be
-        // read from the module.
+        // Taken out so the callee bodies stay readable from the module.
         let mut caller = std::mem::take(&mut module.functions[h]);
         spliced += splice_calls_in_function(&mut caller, module, candidates, scope_names);
         module.functions[h] = caller;
@@ -662,35 +625,32 @@ fn splice_into_callers(
     spliced
 }
 
-/// Splice the candidate calls of `caller` (taken out of `module`); the
-/// count.  Results are mapped once over the whole function - a call's
-/// result flows into later statements at any depth - and the arena is
-/// rebuilt: clones are appended behind the consumers of the results they
-/// replace.
+/// Splice the candidate calls of `caller` (taken out of `module`); the count. Results are mapped
+/// once over the whole function, since one flows into later statements at any depth, and the
+/// arena is rebuilt because clones land behind the consumers of the results they replace.
 fn splice_calls_in_function(
     caller: &mut naga::Function,
     module: &naga::Module,
     candidates: &HandleSet<naga::Function>,
     scope_names: &HashSet<String>,
 ) -> usize {
-    let mut calls_candidate = false;
-    for_each_statement(&caller.body, &mut |stmt| {
-        if let naga::Statement::Call { function, .. } = stmt {
-            calls_candidate |= candidates.contains(*function);
-        }
-    });
+    let calls_candidate = crate::ir::visit::any_statement(
+        &caller.body,
+        &mut |stmt| matches!(stmt, naga::Statement::Call { function, .. } if candidates.contains(*function)),
+    );
     if !calls_candidate {
         return 0;
     }
 
     let mut used_names = scope_names.clone();
-    used_names.extend(function_local_names(caller).map(str::to_string));
+    for_each_local_name(caller, &mut |name| {
+        used_names.insert(name.to_string());
+    });
     let mut splicer = Splicer {
         module,
         candidates,
         used_names,
-        // Over the arena before any splice: a spliced body reads only the
-        // arguments it was handed, never a later call's result.
+        // Before any splice: a spliced body reads only its arguments, never a later call's result.
         result_slots: caller_result_slots(caller, module),
         replacements: HandleMap::default(),
     };
@@ -710,9 +670,7 @@ fn splice_calls_in_function(
     spliced
 }
 
-/// The state of one caller's splices: the names taken at its splice
-/// points, its [`caller_result_slots`], and the result-to-value map of the
-/// splices made so far.
+/// One caller's splice state; `replacements` maps each spliced call's result to its value.
 struct Splicer<'a> {
     module: &'a naga::Module,
     candidates: &'a HandleSet<naga::Function>,
@@ -722,11 +680,9 @@ struct Splicer<'a> {
 }
 
 impl Splicer<'_> {
-    /// Replace each candidate `Call` in `block` (nested blocks included)
-    /// by its callee's body; `scope` says whether `block` runs more than
-    /// once per caller invocation.  Cloned statements are not rescanned: a
-    /// callee's own single-call helpers were spliced when the callee was
-    /// the caller.
+    /// Replace each candidate `Call` in `block`, nested blocks included, by its callee's body.
+    /// Cloned statements are not rescanned: a callee's own helpers were spliced when it was the
+    /// caller.
     fn splice_block(
         &mut self,
         block: &mut naga::Block,
@@ -741,10 +697,7 @@ impl Splicer<'_> {
                 result,
             } = &statement
                 && self.candidates.contains(*function)
-                // Each argument as this function's earlier splices leave
-                // it: `f(g(1))` hands `f` the value `g` spliced, not its
-                // `CallResult`, so the gates judge the const-ness that
-                // arrives rather than the runtime read the rewrite replaces.
+                // `f(g(1))` hands `f` the value `g` spliced, not its `CallResult`.
                 && let Some((body, value)) = self.splice_body(
                     &self.module.functions[*function],
                     &arguments
@@ -768,8 +721,7 @@ impl Splicer<'_> {
         spliced
     }
 
-    /// [`splice_body`] for the call of `callee` whose result is `result`,
-    /// with this caller's result slots and replacements.
+    /// [`splice_body`] with this caller's result slots and replacements.
     fn splice_body(
         &mut self,
         callee: &naga::Function,
@@ -796,10 +748,8 @@ impl Splicer<'_> {
     }
 }
 
-/// The number of leading statements to splice and the returned value of a
-/// body whose only `Return` is the trailing top-level one - required for a
-/// function with a result, an optional bare `return;` otherwise; `None` for
-/// every other shape.
+/// The leading statement count to splice and the returned value, for a body whose only `Return`
+/// is the trailing top-level one (optional for a void function); `None` for any other shape.
 fn splice_shape(
     callee: &naga::Function,
 ) -> Option<(usize, Option<naga::Handle<naga::Expression>>)> {
@@ -813,10 +763,8 @@ fn splice_shape(
     (!contains_return(&callee.body[..keep])).then_some((keep, value))
 }
 
-/// `name`, or `name_<n>` for the first free `n`, entered into `used`.
-/// `rename` reassigns local names in every profile, but a preserved name
-/// survives it, and two preserved `t`s in one function would declare twice;
-/// the module-scope names keep a trace dump readable.
+/// `name`, or `name_<n>` for the first free `n`, entered into `used`: a run cut before `rename`
+/// (`opt_bisect_limit`) ships these names verbatim, and a trace dump stays readable.
 fn unique_local_name(name: &str, used: &mut HashSet<String>) -> String {
     let mut candidate = name.to_string();
     let mut n = 1usize;
@@ -828,18 +776,15 @@ fn unique_local_name(name: &str, used: &mut HashSet<String>) -> String {
     candidate
 }
 
-/// The caller side of a call whose result some caller slot reads: the
-/// `CallResult` handle and its [`caller_result_slots`] entry.
+/// A `CallResult` some caller slot reads, with its [`caller_result_slots`] entry.
 struct ResultSite<'a> {
     result: naga::Handle<naga::Expression>,
     slots: &'a [(naga::Handle<naga::Expression>, Option<Role>)],
 }
 
-/// The per-site gates of the module header: `arguments` may stand in for
-/// the callee's parameter reads and `value`, the callee's returned
-/// expression, for the call's result; `replacements` are the caller's
-/// earlier splices (empty at the multi-site pre-check, which precedes every
-/// splice), which every read of the caller's arena goes through.
+/// The per-site gates of the module doc: may `arguments` stand in for the callee's parameter
+/// reads and `value` for the call's result? Every read of the caller's arena goes through
+/// `replacements`, its earlier splices (empty at the multi-site pre-check).
 fn site_admits(
     callee: &naga::Function,
     module: &naga::Module,
@@ -879,7 +824,11 @@ fn site_admits(
         .filter(|(_, expr)| is_sign_sensitive_op(expr))
         .map(|(h, _)| h)
         .collect();
-    let slots = static_error_slots(&callee.expressions, &access_static_lengths(callee, module));
+    let slots = static_error_slots(
+        &callee.expressions,
+        &access_static_lengths(callee, module, None),
+        &|_| 0,
+    );
     if sign_sensitive_ops.is_empty() && slots.is_empty() {
         return true;
     }
@@ -889,11 +838,8 @@ fn site_admits(
         && !crosses_failable_slot(&facts, &view, &slots, module, &mut scratch)
 }
 
-/// The callee's body cloned into `caller` for a call passing `arguments`
-/// (`replacements`: the caller's earlier splices; `site`: the result's
-/// caller side, when a caller slot reads it): the statements to splice and
-/// the returned value's caller handle.  `None` (nothing appended) when the
-/// shape or a call-site gate declines.
+/// The callee's body cloned into `caller`: the statements to splice and the returned value's
+/// caller handle; `None`, with nothing appended, when the shape or a site gate declines.
 #[allow(clippy::too_many_arguments)]
 fn splice_body(
     callee: &naga::Function,
@@ -969,15 +915,10 @@ fn splice_body(
         clone_expression_handle(v, &callee.expressions, &mut caller.expressions, &mut map)
     });
 
-    // naga initialises a local once, at function entry.  Outside a loop the
-    // splice point runs at most once per invocation and nothing touches the
-    // local before it, so the callee's init carries over.  Inside a loop
-    // every iteration re-entered the callee, so the init (WGSL's zero value
-    // without one) becomes a store - naga's own lowering of a loop-scoped
-    // `var`, which it places directly before the first statement touching
-    // the variable; `place_local_inits` does the same, because a counter's
-    // store is recovered as the `for` initializer only when it is adjacent
-    // to its loop, and tint proves a loop finite only in that shape.
+    // naga initialises a local once, at function entry. Outside a loop the splice point runs at
+    // most once per invocation and nothing touches the local before it, so the init carries over;
+    // inside one every iteration re-entered the callee, so the init (the zero value without one)
+    // becomes a store, naga's own lowering of a loop-scoped `var`.
     let mut inits: Vec<(naga::Handle<naga::LocalVariable>, naga::Block)> = Vec::new();
     for (lh, local) in callee.local_variables.iter() {
         let moved = locals[lh];
@@ -1028,15 +969,13 @@ fn splice_body(
     Some((place_local_inits(inits, body, &caller.expressions), value))
 }
 
-/// Weave each spliced local's initialising statements into `body` directly
-/// before the first top-level statement that references the local (in its
-/// operands, its `Emit` cones or its nested blocks); a local nothing
-/// references leads.  Exact because the value is a fresh constant or
-/// override clone or a zero value (naga sets a local's `init` only for
-/// those), so no skipped statement can observe or feed it.  Locals first
-/// touched by one `Loop` keep arena order except the one its `continuing`
-/// stores whole - the counter - which goes last: `[Store acc, Store i,
-/// Loop]` renders `var acc=0;for(var i=0;...)`.
+/// Weave each spliced local's init statements into `body` directly before the first top-level
+/// statement referencing the local (operands, `Emit` cones, nested blocks), as naga places a
+/// loop-scoped `var`; an unreferenced one leads. Exact because the value is a fresh constant or
+/// override clone or a zero value (naga sets `init` only for those), so no skipped statement
+/// observes or feeds it. Of the locals first touched by one `Loop`, the one its `continuing`
+/// stores whole (the counter) goes last: only a store adjacent to its loop becomes the `for`
+/// initializer, the one shape in which tint proves a loop finite.
 fn place_local_inits(
     mut inits: Vec<(naga::Handle<naga::LocalVariable>, naga::Block)>,
     body: naga::Block,
@@ -1047,22 +986,14 @@ fn place_local_inits(
     }
     let mut first: Vec<Option<usize>> = vec![None; inits.len()];
     let mut locals = HandleSet::default();
-    // One memo over the whole body: only the FIRST statement reaching a
-    // local matters, so a cone met earlier is already attributed.  A helper
-    // chain splices bottom-up into one body of one `Emit` run per splice,
-    // each reading the previous; a memo wiped per statement re-walked the
-    // whole prefix - cubic in the chain.
+    // One memo for the whole body is exact, since only the first statement reaching a local
+    // counts; a memo per statement re-walks a spliced helper chain's prefix, cubic in the chain.
     let mut seen = HandleSet::default();
     for (i, stmt) in body.iter().enumerate() {
-        let mut walk = |s: &naga::Statement| {
-            visit_statement_expression_handles(s, true, &mut |h| {
-                cone_locals(h, expressions, &mut seen, &mut locals);
-            });
-        };
-        walk(stmt);
-        for nested in nested_blocks(stmt) {
-            for_each_statement(nested, &mut walk);
-        }
+        // Nested blocks included: the handle walk descends.
+        visit_statement_expression_handles(stmt, true, &mut |h| {
+            cone_locals(h, expressions, &mut seen, &mut locals);
+        });
         for (k, (local, _)) in inits.iter().enumerate() {
             if first[k].is_none() && locals.contains(*local) {
                 first[k] = Some(i);
@@ -1097,7 +1028,6 @@ fn place_local_inits(
     out
 }
 
-/// Add every `LocalVariable` in `h`'s cone to `locals`.
 fn cone_locals(
     h: naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
@@ -1117,12 +1047,9 @@ fn cone_locals(
 
 // MARK: Multi-site eligibility and pricing
 
-/// The returned value of a body that may be cloned into each of its call
-/// sites, `None` otherwise.  The soundness rule is a body of exactly
-/// `[Emit*, Return { value }]` with no locals, statement results or other
-/// side-effecting statements, so the expression DAG lands in a caller
-/// without disturbing any assumption about stores or control flow between
-/// statements; `max_node_count` caps the DAG as the render-depth safety.
+/// The returned value of a body clonable into every call site: no locals and exactly
+/// `[Emit*, Return { value }]`, so the DAG lands in a caller without disturbing stores or control
+/// flow; `max_node_count` caps the DAG as the render-depth safety.
 fn clonable_body(
     function: &naga::Function,
     max_node_count: usize,
@@ -1131,8 +1058,6 @@ fn clonable_body(
         return None;
     }
     let value = extract_inline_return_expression(&function.body)?;
-    // Dense over the callee's arena and re-checked at every node, so a
-    // `Vec<bool>` beats a hash set.
     let mut visited = vec![false; function.expressions.len()];
     let node_count = analyze_inline_expression(
         value,
@@ -1143,24 +1068,18 @@ fn clonable_body(
     (node_count > 0 && node_count <= max_node_count).then_some(value)
 }
 
-/// How far past its definition's bytes a clone may price and still be
-/// tried: what the model cannot see (`paying_clones`) is worth about this
-/// much on a small helper.  Calibrated on the corpora: no clone the render
-/// confirmed priced further past its definition, and none priced further
-/// passed its trial; the ones confirmed past the model were calls the
-/// vanished `Call` statements let the emitter stash and a literal the
-/// second copy pushed over extraction.
+/// How far past its definition's length a clone may price and still be tried: what the model
+/// cannot see (`paying_clones`) is worth about this much on a small helper. Calibrated on the
+/// corpora: no clone priced further past its definition passed its render trial.
 const CLONE_TRIAL_SLACK: isize = 15;
 
-/// A multi-site candidate: the function and the value its body returns.
 struct Clonable {
     function: naga::Handle<naga::Function>,
     value: naga::Handle<naga::Expression>,
 }
 
-/// One callee as it renders: its declaration, and its body - the `let`s
-/// it binds plus the returned value - with each parameter read counted per
-/// rendering (a bound root renders once, then as its name).
+/// A callee's rendered lengths: `definition`, `body` (its `let`s plus the returned value), and per
+/// parameter its reads as rendered (a bound root renders once, then as its name) and name length.
 struct CalleePrice {
     definition: usize,
     body: usize,
@@ -1168,8 +1087,7 @@ struct CalleePrice {
     parameter_names: Vec<usize>,
 }
 
-/// The reads of each parameter the rendering of `h` spells, `bound` roots
-/// standing for their names.
+/// Count the parameter reads the rendering of `h` spells, a `bound` root standing for its name.
 fn parameter_reads(
     h: naga::Handle<naga::Expression>,
     arena: &naga::Arena<naga::Expression>,
@@ -1187,8 +1105,7 @@ fn parameter_reads(
     });
 }
 
-// Out of line: inlined into the candidate loop it is a large copy that
-// saves no call.
+// Out of line: inlined into the candidate loop it is a large copy saving no call.
 #[inline(never)]
 fn price_callee(
     pricer: &mut FunctionPricer<'_, '_>,
@@ -1224,22 +1141,15 @@ fn price_callee(
     })
 }
 
-/// The candidates whose clones render shorter than the definition plus
-/// the calls.  Shortlisted by the generator's own prices - per site, the
-/// body as the callee renders it with the caller's arguments in place of
-/// the parameter names (an argument read several times at the cheaper of
-/// its copies and a `let`) against the call `N(a,b)` and the `let` a call
-/// pays that an inlined value does not, summed over the sites against the
-/// declaration - and confirmed by rendering the module with the clones
-/// applied (`splice_into_callers`, then [`super::shipped_len`]) against
-/// the base render, since what the model cannot see is module-wide: the
-/// alias or extracted literal the deleted declaration stopped paying for,
-/// the literal the copies start paying to extract, the name the slot
-/// frees, the calls the vanished `Call` statements let the emitter stash,
-/// the parentheses an argument takes in its new place.  A site that
-/// declines the clone fails the trial as it would the run; a tie keeps the
-/// function; a candidate the model rejects by more than
-/// [`CLONE_TRIAL_SLACK`] is not tried (a render is the cost of a function).
+/// The candidates whose clones render shorter than the definition plus the calls. The generator's
+/// own prices shortlist: per site, the body with the arguments in place of the parameter names
+/// (an argument read several times at the cheaper of its copies and a `let`) against the call
+/// `N(a,b)` plus the `let` a call pays and an inlined value does not, summed over the sites
+/// against the declaration. A [`super::shipped_len`] render with the clones applied confirms,
+/// since what the model cannot see is module-wide: aliases and extracted literals gained or lost,
+/// the name the slot frees, the calls the vanished `Call`s let the emitter stash, an argument's
+/// new parentheses. A declining site fails the trial, a tie keeps the function, and a candidate
+/// the model rejects by more than [`CLONE_TRIAL_SLACK`] is not tried.
 fn paying_clones(
     module: &naga::Module,
     clonable: &[Clonable],
@@ -1249,9 +1159,8 @@ fn paying_clones(
     ctx: &PassContext<'_>,
 ) -> Result<Vec<naga::Handle<naga::Function>>, Error> {
     let preserve: HashSet<String> = ctx.config.preserve_symbols.iter().cloned().collect();
-    // The empty-call deletion before this removed statements only, so the
-    // info of the module as handed in and as it is now agree on every
-    // arena, and either prices it.
+    // The empty-call deletion removed statements only, so the info of the module as handed in
+    // and as it is now agree on every arena.
     let info = ctx.info(module)?;
     let plan = super::rename::plan_names(module, &preserve, ctx.config.mangle());
     let renamed = plan.applied(module);
@@ -1268,8 +1177,7 @@ fn paying_clones(
         })
         .collect();
 
-    // Each caller is priced in one visit, over every site it hosts (a
-    // callee hosts none: its body has no `Call`).
+    // One visit per caller over every site it hosts (a callee hosts none: its body has no `Call`).
     let function_handles: Vec<_> = module.functions.iter().map(|(h, _)| h).collect();
     let mut hosted: Vec<Vec<(usize, usize)>> = callers.iter().map(|_| Vec::new()).collect();
     for (i, c) in clonable.iter().enumerate() {
@@ -1277,8 +1185,7 @@ fn paying_clones(
             hosted[site.caller].push((i, s));
         }
     }
-    // Per candidate, what its clones cost beyond its calls; `None` where a
-    // site does not price.
+    // Per candidate, its clones' cost beyond its calls; `None` once a site does not price.
     let mut clone_cost: Vec<Option<isize>> =
         callees.iter().map(|b| b.as_ref().map(|_| 0)).collect();
     for (caller, sites) in hosted.iter().enumerate() {
@@ -1297,11 +1204,9 @@ fn paying_clones(
             };
             let site = &call_sites[clonable[i].function][s];
             let result_reads = site.result.map_or(0, |r| fp.uses(r));
-            // `N(a,b)` as the emitter renders it, plus the `let` binding its
-            // result when the result is read once but not stashed (an
-            // inlined value moves to its use instead); a result read more
-            // than once is bound either way, one read by nothing dies with
-            // the call.
+            // `N(a,b)` as rendered, plus the `let` binding a result read once but not stashed
+            // (an inlined value moves to its use); a result read more is bound either way, an
+            // unread one dies with the call.
             let Some(mut call) = fp
                 .call_len(clonable[i].function, &site.arguments)
                 .map(|len| len as isize)
@@ -1310,8 +1215,7 @@ fn paying_clones(
                 continue;
             };
             if result_reads == 1 && site.result.is_some_and(|r| !fp.stashed(r)) {
-                // The `let N=...;` around the call text and the `N` its one
-                // use spells, which the clone's value stands in for.
+                // `let N=...;` around the call text plus the `N` its use spells.
                 call += fp.let_cost(1, let_len, 0) as isize;
             }
             let mut clone = if result_reads == 0 {
@@ -1325,8 +1229,7 @@ fn paying_clones(
                     priced = false;
                     break;
                 };
-                // Bound in the caller already: both sides spell its name
-                // (and its own text, shared, could be long to render).
+                // Bound in the caller already: both sides spell its name.
                 let bound = expression_needs_emit(&arena[argument]) && fp.binds(argument);
                 let len = if bound {
                     call += let_len as isize - rendered as isize;
@@ -1369,8 +1272,7 @@ fn paying_clones(
     let Some(base_len) = super::shipped_len(module.clone(), ctx) else {
         return Ok(Vec::new());
     };
-    // Whether `module` with `set` cloned renders shorter; a site that
-    // declines one of them fails the set.
+    // `module` with `set` cloned renders shorter; a declining site fails the set.
     let pays = |set: &[naga::Handle<naga::Function>]| {
         let mut trial = module.clone();
         let set: HandleSet<naga::Function> = set.iter().copied().collect();
@@ -1378,13 +1280,11 @@ fn paying_clones(
         splice_into_callers(&mut trial, &set, scope_names) == sites
             && super::shipped_len(trial, ctx).is_some_and(|len| len < base_len)
     };
-    // The model's own verdicts are tried together (one render where they
-    // all pay, the common case) and each alone otherwise; a candidate
-    // admitted on slack is tried alone, so it cannot ride on the others.
-    // A wrong verdict can still ride on the rest's surplus in the joint
-    // render, which bounds the miss; a render per clone on every sweep
-    // would cost more, and would miss the same way in reverse (two clones
-    // that each pay alone are not confirmed together).
+    // The model's verdicts are tried together (one render in the common case) and each alone
+    // otherwise; one admitted on slack is tried alone so it cannot ride on the others. A wrong
+    // verdict can still ride on the rest's surplus in the joint render, a bounded miss; a render
+    // per clone would cost more and miss the same way in reverse (clones that each pay alone are
+    // not confirmed together).
     let paying: Vec<_> = paying.into_iter().map(|(h, _)| h).collect();
     let mut confirmed = if paying.len() > 1 && pays(&paying) {
         paying
@@ -1395,8 +1295,7 @@ fn paying_clones(
     Ok(confirmed)
 }
 
-/// One call of a candidate: the caller (its position in [`all_functions`]
-/// order) and the argument and result handles in the caller's arena.
+/// One call: `caller` is the position in [`all_functions`] order; the handles are its arena's.
 struct CallSite {
     caller: usize,
     arguments: Vec<naga::Handle<naga::Expression>>,
@@ -1468,8 +1367,6 @@ fn analyze_inline_expression(
         return ((*index as usize) < argument_count).then_some(1);
     }
 
-    // `ok` stops descending siblings after a failure, so the `visited` marks
-    // match an early-return walk exactly.
     let mut total = 1usize;
     let mut ok = true;
     visit_expression_children(expr, |child| {
@@ -1515,8 +1412,6 @@ mod tests {
             .expect("function should exist")
     }
 
-    /// The splice compacts its callee away, so a spliced helper is proven
-    /// by its absence: no function of that name, and no call left in `block`.
     fn assert_spliced(module: &naga::Module, name: &str, block: &naga::Block) {
         assert!(
             module
@@ -1587,13 +1482,6 @@ fn main_color() -> vec4f { return helper(); }
         assert_eq!(count_calls_to_function(&caller.body, helper), 1);
     }
 
-    /// A call-site literal substituted into a clonable body's runtime
-    /// `v[i]` can manufacture a statically out-of-bounds index naga rejects;
-    /// the clone must decline (call kept) instead of rolling the whole pass
-    /// back.  `run_pass` validates, and the run with both sites in bounds
-    /// proves the gate is value-sensitive: the body clones there, while
-    /// beside the bad site the good one keeps its call, since a clone next
-    /// to a surviving definition is pure loss.
     #[test]
     fn declines_call_site_whose_literal_index_is_out_of_bounds() {
         let source = r#"
@@ -1626,9 +1514,6 @@ fn main() {
         );
     }
 
-    /// A `-0.0` literal argument is declined ([`has_negative_zero_leaf`]):
-    /// `-(x*x)` is not inlined with `x = -0.0` substituted, and the other
-    /// site keeps its call with it.
     #[test]
     fn declines_call_site_passing_a_negative_zero_literal() {
         let source = "fn sq(x: f32) -> f32 { return -(x * x); }\n\
@@ -1674,8 +1559,6 @@ fn main() {
         );
     }
 
-    /// A body with locals is not clonable: cloned per site it would
-    /// duplicate the local, so only the single-call splice takes it.
     #[test]
     fn a_multi_site_helper_with_locals_keeps_its_calls() {
         let source = r#"
@@ -1795,9 +1678,6 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         );
     }
 
-    /// A helper called from a loop has its locals re-initialised by stores
-    /// at the splice point (`splice_body`), the zero value for an
-    /// uninitialised one.
     #[test]
     fn a_call_inside_a_loop_reinitialises_the_helpers_locals() {
         let source = r#"
@@ -1878,9 +1758,6 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         assert_eq!(entry.local_variables.len(), 2);
     }
 
-    /// The bound comes from naga's typifier, so a pointer parameter's base
-    /// is sized too: an out-of-bounds literal into `(*p)[i]` is declined
-    /// instead of rolling the pass back.
     #[test]
     fn declines_a_literal_index_out_of_bounds_through_a_pointer_parameter() {
         let source = r#"
@@ -1902,12 +1779,6 @@ fn fs_main() -> @location(0) vec4f {
         );
     }
 
-    /// An argument that zeroes an integer divisor or puts a shift amount at
-    /// or past the bit width - a literal, a literal `const`, or through
-    /// arithmetic the evaluator models - is a shader-creation error
-    /// wherever it sits, so the site is declined rather than the whole pass
-    /// rolled back; a legal literal, a masked amount and a float zero still
-    /// splice.
     #[test]
     fn declines_a_literal_argument_that_makes_a_failable_slot_a_static_error() {
         let source = r#"
@@ -1948,12 +1819,6 @@ fn fs_main(@location(0) x: f32) -> @location(0) vec4f {
         }
     }
 
-    /// The returned value is the other way const-ness enters a slot, unseen
-    /// by the argument gates: a callee returning `8u` into `a[idx()]`, `0u`
-    /// into a divisor, `32u` into a shift amount, or `7u` into
-    /// `a[seven() + 1u]` would roll the whole pass back - every other splice
-    /// in the module with it.  The caller's slots are judged on the value;
-    /// a legal value and a runtime sibling still splice.
     #[test]
     fn declines_a_returned_value_that_makes_a_caller_slot_a_static_error() {
         let source = r#"
@@ -1995,9 +1860,6 @@ fn cs_main() {
         }
     }
 
-    /// A multi-site candidate is judged in the value direction at every
-    /// site before any clone: one site's out-of-bounds index keeps the
-    /// definition and clones none.
     #[test]
     fn a_returned_value_out_of_bounds_at_one_site_clones_nowhere() {
         let source = r#"
@@ -2021,12 +1883,7 @@ fn cs_main() {
         );
     }
 
-    /// A returned float making a caller's `-x` (a zero) or `x % y` (any
-    /// float) a const-expression is the sign-sensitive crossing (Dawn on
-    /// Metal computes `-nz()` as `-0.0` and the folded `-(-0.0)` as `0.0`),
-    /// with no driver check behind it; the operator that keeps a runtime
-    /// operand or reaches no zero still splices.  `-id(z2())` sees `z2`'s
-    /// value through the earlier splice's replacement.
+    /// `-id(z2())` sees `z2`'s value through the earlier splice's replacement.
     #[test]
     fn declines_a_returned_zero_that_makes_a_sign_sensitive_op_const() {
         let source = r#"
@@ -2063,12 +1920,7 @@ fn fs_main(@location(0) x: f32) -> @location(0) vec4f {
         }
     }
 
-    /// `a[i + 1]` with `i = 4` substituted passes naga's IR validator
-    /// (`index_is_static_error`; tint: `index 5 out of bounds`).  The slot
-    /// gate evaluates the substituted cone like a divisor: the OOB sites keep
-    /// their call, the in-bounds one splices.  `run_pass` validates through
-    /// the driver's own slot check, so an escaped shape panics here rather
-    /// than at emission.
+    /// naga's validator accepts `a[4 + 1]`; `run_pass` also runs the driver's slot check.
     #[test]
     fn declines_a_computed_index_argument_out_of_bounds() {
         let source = r#"
@@ -2108,12 +1960,6 @@ fn main() {
         );
     }
 
-    /// A nested call passes the INNER splice's value, not its `CallResult`:
-    /// `f(g(1))` with `g` spliced first hands `f` the const `3` the rewrite
-    /// will substitute, so the site gate must judge that, not the runtime
-    /// read the statement still spells.  Judged on the `CallResult`, the
-    /// out-of-bounds `a[3 + 1]` passed the gate and the driver rolled the
-    /// whole pass back, every sweep, losing `g`'s splice with it.
     #[test]
     fn a_nested_call_is_judged_on_the_inner_splices_value() {
         let source = r#"
@@ -2142,10 +1988,6 @@ fn main() {
         );
     }
 
-    /// A clone is priced against the definition and every call, so a
-    /// multi-site candidate is cloned into all of its sites or none: with
-    /// one site declined (here an out-of-bounds literal index) the
-    /// definition survives, and a clone beside it is pure loss.
     #[test]
     fn a_multi_site_candidate_with_one_declined_site_is_not_cloned_at_all() {
         let source = r#"
@@ -2168,8 +2010,6 @@ fn main() {
         );
     }
 
-    /// A local keeps its name into a no-mangle output, so a spliced one
-    /// dodges the caller's locals and the module scope it would shadow.
     #[test]
     fn spliced_locals_are_renamed_apart_from_the_callers() {
         let source = r#"
@@ -2198,9 +2038,7 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         assert_eq!(names, ["k_1", "t2", "t2_1"]);
     }
 
-    /// The entry point's outer loop body after a splice, with the local
-    /// each `Store` targets: `(statement index, local name)` for the whole-
-    /// variable stores, plus the index of the inner `Loop`.
+    /// The outer loop body's whole-local stores as `(index, name)`, and the inner `Loop`'s index.
     fn outer_loop_body(module: &naga::Module) -> (Vec<(usize, String)>, usize) {
         let entry = &module.entry_points[0].function;
         let outer = entry
@@ -2235,11 +2073,6 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         (stores, inner.expect("inner loop"))
     }
 
-    /// A callee spliced into a loop has its locals' inits stored at the
-    /// splice point; each store lands before the FIRST statement touching
-    /// the local, so a counter's store is adjacent to its loop and the
-    /// emitter recovers the `for` initializer (tint proves the loop finite
-    /// only in that shape).
     #[test]
     fn a_spliced_counters_init_lands_beside_its_loop() {
         let source = r#"
@@ -2409,8 +2242,6 @@ fn fs_main() -> @location(0) vec4f {
         }
     }
 
-    /// Three copies of a long body render longer than the definition plus
-    /// three calls, so the function stays.
     #[test]
     fn clone_pricing_keeps_a_long_body_at_three_sites() {
         let source = r#"
@@ -2432,8 +2263,6 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         );
     }
 
-    /// Two copies of `x+1+2+3+4` are shorter than `fn N(a:f32)->f32{return
-    /// a+1+2+3+4;}` plus two calls.
     #[test]
     fn clone_pricing_inlines_a_short_body_at_two_sites() {
         let source = r#"
@@ -2453,8 +2282,7 @@ fn fs_main() -> @location(0) vec4f {
         assert_spliced(&after, "helper", &after.entry_points[0].function.body);
     }
 
-    /// `module` as the sweep's tail would emit it: compacted, renamed,
-    /// rendered.
+    /// `module` as the sweep's tail would emit it.
     fn rendered(module: &naga::Module) -> String {
         let mut module = module.clone();
         let preserve = HashSet::new();
@@ -2467,10 +2295,7 @@ fn fs_main() -> @location(0) vec4f {
             .source
     }
 
-    /// A call whose single-use result cannot be stashed (a store between
-    /// the call and the use) pays a `let` that the inlined value does not:
-    /// the definition plus two calls priced at `N()` alone would keep the
-    /// function.  The clone is confirmed by the render: the output shrinks.
+    /// Priced at `N()` alone, without the `let`, the definition plus two calls would keep `k`.
     #[test]
     fn a_call_result_bound_across_a_store_prices_its_let() {
         let source = r#"
@@ -2495,10 +2320,8 @@ fn main() {
         assert!(after.len() < before.len(), "{before}\n{after}");
     }
 
-    /// The model prices an argument without the parentheses the emitter
-    /// gives an operator child under `.x`, so `cross2`'s clones look four
-    /// bytes cheaper than they render; the render decides, and the
-    /// function stays.
+    /// The model prices an argument without the parentheses the emitter gives an operator child
+    /// under `.x`, so `cross2`'s clones look cheaper than they render.
     #[test]
     fn a_clone_the_render_rejects_is_kept() {
         let source = r#"
@@ -2570,9 +2393,6 @@ fn cs_main() {
         assert_spliced(&module, "limit", &module.entry_points[0].function.body);
     }
 
-    /// Float `%` reads differently as a const-expression, so a const
-    /// argument into its slot is the crossing; the declined site keeps the
-    /// definition, so the runtime-argument site keeps its call with it.
     #[test]
     fn a_const_argument_into_a_float_modulo_is_not_inlined() {
         let source = r#"
@@ -2597,8 +2417,6 @@ fn cs_main() {
         );
     }
 
-    /// A helper with its own `@diagnostic(...)` scope is never spliced: its
-    /// body is checked under that filter, not the caller's.
     #[test]
     fn a_helper_with_a_diagnostic_filter_keeps_its_call() {
         let source = r#"

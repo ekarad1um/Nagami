@@ -1,18 +1,11 @@
-//! What a statement does to memory, and what a function does to memory that
-//! a caller can observe.  [`statement_effects`] is the single list of writing
-//! statement variants, shared by the function summary and the generator's
-//! forced binding, so neither can count a write the other misses.
+//! What a statement does to memory, and what a function does to memory that a caller can observe.
 
-/// The root a pointer expression resolves to, for the write-effect analysis.
+/// The root a pointer's `Access` / `AccessIndex` chain bottoms out in; `Other` for any
+/// expression but a local, a global or an argument.
 pub(crate) enum PointerRoot {
-    /// A write here is contained in the function.
     Local,
-    /// A write here escapes to every caller.
     Global,
-    /// The function's own pointer parameter: a write through it lands in
-    /// whatever the caller passed.
     Param(u32),
-    /// An exotic pointer expression, treated as escaping.
     Other,
 }
 
@@ -34,24 +27,21 @@ pub(crate) fn resolve_pointer_root(
 /// One effect of a statement on memory (or on the invocation itself);
 /// operands are reported as the statement holds them, unresolved.
 pub(crate) enum Effect {
-    /// A write through a pointer of this function: a `Store` / atomic
-    /// pointer, a cooperative store's destination, the ray-query object,
-    /// `traceRay`'s payload, or an argument the callee writes through.
+    /// A write through this pointer operand, a callee's written arguments included.
     Write(naga::Handle<naga::Expression>),
     /// A `textureStore` / `textureAtomic` on `image`.
     ImageWrite(naga::Handle<naga::Expression>),
-    /// Any writable global may change: a barrier makes other invocations'
-    /// stores visible, `traceRay` runs other shader stages, a callee writes
-    /// a global (or escapes some other way).
+    /// Any writable global may change: a barrier makes other invocations' stores visible,
+    /// `traceRay` runs other shader stages, a callee escapes.
     Globals,
     /// Observable without touching memory: `discard`, a subgroup operation.
     Observable,
 }
 
-/// Every [`Effect`] of `stmt` itself (nested blocks are the caller's), a
-/// `Call` by its callee's summary.  No wildcard arm: a new writing statement
-/// variant is a compile error, not a silent miss.  `inline(never)`: LLVM
-/// copies the match into every caller otherwise.
+/// Every [`Effect`] of `stmt` itself (nested blocks are the caller's), a `Call` by its callee's
+/// summary: the one list of writing statements, so no two consumers disagree about a write. No
+/// wildcard arm: a new writing variant is a compile error, not a silent miss. `inline(never)`:
+/// LLVM copies the match into every caller otherwise.
 #[inline(never)]
 pub(crate) fn statement_effects(
     stmt: &naga::Statement,
@@ -61,25 +51,23 @@ pub(crate) fn statement_effects(
     use naga::Statement as S;
     match stmt {
         S::Store { pointer, .. } | S::Atomic { pointer, .. } => visit(Effect::Write(*pointer)),
-        // The destination is `data.pointer`; `target` is the stored matrix
-        // value, a read.
+        // `target` is the stored matrix value, a read.
         S::CooperativeStore { data, .. } => visit(Effect::Write(data.pointer)),
-        // The stored value / atomic operand is a read.
         S::ImageStore { image, .. } | S::ImageAtomic { image, .. } => {
             visit(Effect::ImageWrite(*image))
         }
         S::ControlBarrier(_) | S::MemoryBarrier(_) | S::WorkGroupUniformLoad { .. } => {
             visit(Effect::Globals)
         }
-        // Inline traversal touches only the query object; it reads the
-        // acceleration structure, an immutable global.
+        // Inline traversal writes only the query object; the acceleration
+        // structure it reads is an immutable global.
         S::RayQuery { query, .. } => visit(Effect::Write(*query)),
         S::RayPipelineFunction(naga::RayPipelineFunction::TraceRay { payload, .. }) => {
             visit(Effect::Globals);
             visit(Effect::Write(*payload));
         }
-        // Register exchange across lanes: no memory access, but the lanes
-        // present at the statement are the result.
+        // No memory access: a subgroup result depends on the lanes present,
+        // and `discard` removes one.
         S::SubgroupBallot { .. }
         | S::SubgroupGather { .. }
         | S::SubgroupCollectiveOperation { .. }
@@ -115,15 +103,12 @@ pub(crate) fn statement_effects(
     }
 }
 
-/// A function's memory effects observable OUTSIDE a call to it.  Writes to its
-/// own locals never escape; the two escape routes are tracked separately so a
-/// caller that passes its OWN local to a param-writing helper stays pure:
-/// `escapes` (a global write, an image store, a barrier, `traceRay`, a
-/// subgroup op, `discard`, or any of these via a callee) is always
-/// observable; `written_params` (writes through the function's own pointer
-/// parameters, directly or via a callee) escape depending on what each
-/// caller passes.  One bit per parameter; a write through a parameter past
-/// the sixty-fourth counts as an escape.
+/// A function's memory effects observable OUTSIDE a call to it; writes to its own locals never
+/// escape. `escapes` (a global write, an image store, a barrier, `traceRay`, a subgroup op,
+/// `discard`, directly or via a callee) is always observable; `written_params` (one bit per
+/// pointer parameter written through, directly or via a callee; past the 64th, `escapes`)
+/// escapes as far as each caller's argument does, so a caller passing its OWN local to a
+/// param-writing helper stays pure.
 #[derive(Clone, Copy)]
 pub(crate) struct FnEffects {
     pub(crate) escapes: bool,
@@ -136,10 +121,7 @@ impl FnEffects {
         written_params: 0,
     };
 
-    /// A single-use `Call` is relocated to an arbitrary use site only when
-    /// the callee's sole caller-observable effect is its return value.  A
-    /// function writing through its OWN param is not inline-pure; one that
-    /// merely calls such a helper with its OWN local is.
+    /// No effect but the return value, so a single-use `Call` may relocate to its use.
     pub(crate) fn inline_pure(self) -> bool {
         !self.escapes && self.written_params == 0
     }
@@ -152,9 +134,8 @@ impl FnEffects {
     }
 }
 
-/// Memoised [`FnEffects`] of `module.functions[h]`.  naga forbids recursion,
-/// and the in-progress marker (`escapes = true`) makes any unexpected cycle
-/// resolve to "escapes everything", so the recursion always terminates.
+/// Memoised [`FnEffects`] of `module.functions[h]`. naga forbids recursion; the in-progress
+/// marker (`escapes = true`) still resolves any cycle to "escapes", so the walk terminates.
 fn function_effects(
     h: naga::Handle<naga::Function>,
     module: &naga::Module,
@@ -174,9 +155,8 @@ fn function_effects(
             stmt,
             &mut |callee| function_effects(callee, module, memo),
             &mut |effect| match effect {
-                // A write through a pointer lands where its root says: our
-                // local stays contained, our param forwards the escape to
-                // the caller's choice, a global or exotic pointer escapes.
+                // A local contains the write, a param forwards it to the
+                // caller's argument, any other root escapes.
                 Effect::Write(pointer) => match resolve_pointer_root(pointer, &func.expressions) {
                     PointerRoot::Local => {}
                     PointerRoot::Param(i) => eff.write_param(i),
@@ -218,8 +198,6 @@ mod tests {
             .collect()
     }
 
-    /// Each escape route once, and the summary of a call is the callee's
-    /// summary applied to what the caller passed.
     #[test]
     fn a_functions_summary_is_what_a_caller_can_observe() {
         let (_, eff) = summaries(
@@ -262,8 +240,6 @@ mod tests {
         assert!(barrier.escapes && kills.escapes && calls_global.escapes);
     }
 
-    /// The ray-query object is a write through its pointer, so a query on
-    /// the function's own local is contained.
     #[test]
     fn a_ray_query_writes_its_query_object_only() {
         let (_, eff) = summaries(
@@ -281,8 +257,6 @@ mod tests {
         assert!(eff[0].inline_pure());
     }
 
-    /// A call reports the callee's writes on the caller's operands; a
-    /// non-writing callee reports nothing.
     #[test]
     fn a_call_reports_what_its_callee_writes() {
         let (module, eff) = summaries(

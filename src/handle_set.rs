@@ -1,16 +1,10 @@
-//! Dense sets and maps keyed by arena handles.  One `Vec` slot per handle
-//! index replaces a hash table: membership is a bounds check, and each
-//! key/value pair costs a few inlined methods instead of a hashbrown
-//! instantiation (the largest removable block of the wasm build).  Slots
-//! grow on demand, so a handle appended to the arena after construction
-//! reads as absent until inserted.  The members are also kept in a vector
-//! of their own: naga mints no `Handle` from a bare index, so iteration
-//! cannot walk the slots.  It follows FIRST insertion - a removed and
-//! re-inserted handle keeps its original position - and no caller depends
-//! on the order, only on its determinism.  The sparse set of Briggs and
-//! Torczon would make remove and clear O(1) with no `LISTED` bit, but its
-//! member check is generic over `T` where `Slots` is not: more code for
-//! no time.
+//! Dense sets and maps keyed by arena handles: one `Vec` slot per handle index instead of a hash
+//! table, so membership is a bounds check and each key/value pair costs a few inlined methods, not
+//! a hashbrown instantiation.  Slots grow on demand (a handle appended later reads as absent).
+//! Iteration walks a member list, as naga mints no `Handle` from a bare index; it follows first
+//! insertion (a re-inserted handle keeps its place), and callers rely only on its determinism.
+//! A Briggs-Torczon sparse set would make remove and clear O(1), but its member check is generic
+//! over `T` where `Slots` is not: more code for no time.
 
 use std::borrow::Borrow;
 
@@ -19,10 +13,9 @@ use naga::Handle;
 const PRESENT: u8 = 1;
 const LISTED: u8 = 2;
 
-/// Membership by index, the flag logic every arena type's set and map
-/// share: non-generic, so each `T` adds a thin wrapper rather than a copy.
-/// A slot is PRESENT while a member and LISTED once it has ever been, which
-/// is how first-insertion order survives a remove.
+/// The flag logic every set and map shares, non-generic so each `T` adds only a thin wrapper.  A
+/// slot is PRESENT while a member and LISTED once it has ever been, which keeps first-insertion
+/// order across a remove.
 #[derive(Default, Clone)]
 struct Slots {
     flags: Vec<u8>,
@@ -30,6 +23,13 @@ struct Slots {
 }
 
 impl Slots {
+    const fn empty() -> Self {
+        Self {
+            flags: Vec::new(),
+            len: 0,
+        }
+    }
+
     fn listed(&self, i: usize) -> bool {
         self.flags.get(i).is_some_and(|f| f & LISTED != 0)
     }
@@ -68,6 +68,16 @@ impl Slots {
 pub struct HandleSet<T> {
     slots: Slots,
     order: Vec<Handle<T>>,
+}
+
+impl<T> HandleSet<T> {
+    /// `Default`, in a `static`.
+    pub(crate) const fn empty() -> Self {
+        Self {
+            slots: Slots::empty(),
+            order: Vec::new(),
+        }
+    }
 }
 
 impl<T> Default for HandleSet<T> {
@@ -137,9 +147,8 @@ impl<T> HandleSet<T> {
             .chain(other.iter().filter(move |h| !self.contains(*h)))
     }
 
-    /// Empties the set while keeping the slot array: every nonzero flag was
-    /// listed, so clearing costs the members, not the arena.  Reusing one set
-    /// across a walk then pays no per-clear memset.
+    /// Keeps the slot array; every nonzero flag is listed, so clearing costs the members, not the
+    /// arena.
     pub fn clear(&mut self) {
         for h in self.order.drain(..) {
             self.slots.flags[h.index()] = 0;
@@ -148,9 +157,7 @@ impl<T> HandleSet<T> {
     }
 }
 
-/// [`HandleSet::iter`].  A named type rather than `impl Iterator` so
-/// `for h in &set` needs no boxed trait object: the erased form cost a heap
-/// allocation per loop on walks that run per statement.
+/// [`HandleSet::iter`], a named type so `for h in &set` needs no boxed iterator.
 pub struct SetIter<'a, T> {
     order: std::slice::Iter<'a, Handle<T>>,
     flags: &'a [u8],
@@ -203,6 +210,16 @@ impl<T> FromIterator<Handle<T>> for HandleSet<T> {
 pub struct HandleMap<T, V> {
     slots: Vec<Option<V>>,
     keys: HandleSet<T>,
+}
+
+impl<T, V> HandleMap<T, V> {
+    /// `Default`, in a `static`.
+    pub(crate) const fn empty() -> Self {
+        Self {
+            slots: Vec::new(),
+            keys: HandleSet::empty(),
+        }
+    }
 }
 
 impl<T, V> Default for HandleMap<T, V> {
@@ -342,7 +359,7 @@ impl<T, V> HandleMap<T, V> {
         }
     }
 
-    /// Empties the map while keeping the slot arrays; see [`HandleSet::clear`].
+    /// Keeps the slot arrays, as [`HandleSet::clear`] does.
     pub fn clear(&mut self) {
         for h in self.keys.iter() {
             self.slots[h.index()] = None;

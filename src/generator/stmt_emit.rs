@@ -1,22 +1,18 @@
-//! Statement-level WGSL emission: walks each function's [`naga::Block`] in
-//! source order, reconstructs `for` loops from naga's `Loop` shape, and hosts
-//! the expression use-detection behind the for-header preload safety checks.
+//! Statement emission: each [`naga::Block`] in source order, `Loop`s rebuilt as `for` where the
+//! header gates allow, and the use-detection those gates read.
 
 use crate::error::Error;
 
 use super::core::{ByteDecision, FunctionCtx, Generator};
+use super::literal_site::{LiteralSite, stmt_hint};
 use super::syntax::{expression_kind, statement_kind};
 use crate::handle_set::{HandleMap, HandleSet};
 
-/// Rewrite a function-tail statement so its arms no longer end in a void
-/// `return;` (`None` = unchanged).  Falling off an if-arm, a non-fall-through
-/// switch case, or a nested block in tail position already ends the void
-/// function, and naga's `ensure_block_returns` re-synthesises the returns on
-/// every re-parse, so keeping them grows the text by one `else{return;}` per
-/// round trip.  Only `Return { value: None }` is touched (a valued return
-/// cannot sit in a void function's IR), loops are left alone (a return inside
-/// a loop exits it, falling off the body does not), and fall-through cases
-/// flow into the next case, so their tail is not the function tail.
+/// A function-tail statement without the void `return;` its arms end in (`None` when unchanged):
+/// falling off an if-arm, a switch case or a block in tail position ends the function, and naga's
+/// `ensure_block_returns` re-adds the returns on every re-parse, one more `else{return;}` per round
+/// trip. Loops keep theirs (a return exits the loop, falling off its body does not), as do
+/// fall-through cases, whose tail flows into the next case.
 fn elide_tail_void_returns(stmt: &naga::Statement) -> Option<naga::Statement> {
     fn rewrite_block(block: &naga::Block) -> Option<naga::Block> {
         let len = block.len();
@@ -85,24 +81,19 @@ fn elide_tail_void_returns(stmt: &naga::Statement) -> Option<naga::Statement> {
     }
 }
 
-/// Cap on the rendered nesting cost of one emitted expression, in tint parser
-/// recursion frames.  tint's hard limit is 512 frames: a parenthesized / call
-/// / index level costs ~4, a parenthesized unary level ~8, a flat binary chain
-/// element ~1, and statement braces draw from the same budget; naga's own
-/// frontend stops near 197 nesting levels.  Both depth walks weigh a node by
-/// [`render_weight`], so this cap keeps one expression at <= 64 call/paren or
-/// 32 unary levels, inside both limits with ~64 brace levels to spare.
-/// Single-use `let` inlining is the only unbounded depth source; chain
-/// interiors bind at most one node past the cap.
+/// Cap on one expression's rendered nesting, in quarter levels ([`render_weight`]). tint's parser
+/// allows 128 frames, one per call, index or paren level and per unary operator, shared with the
+/// enclosing braces and statement (the self-check enforces the sum, [`crate::text::parse_depth`]),
+/// so this keeps one expression to 64 call/paren or 32 unary levels. Single-use `let` inlining is
+/// the only unbounded depth source; a chain binds at most one node past the cap.
 const MAX_RENDER_DEPTH: u16 = 256;
 
-/// One rendered nesting level in the units of [`MAX_RENDER_DEPTH`]: a call,
-/// an index, a parenthesis, or the identifier a bound value renders as.
+/// One rendered level in [`MAX_RENDER_DEPTH`] units: a call, an index, a parenthesis, or the
+/// identifier a bound value renders as.
 const LEVEL_WEIGHT: u16 = 4;
 
-/// What rendering `expr` adds over its deepest operand: a `Unary` costs
-/// tint double (a parenthesized `-(...)` level), anything else one level.
-/// The one table every depth walk weighs by.
+/// What `expr` adds over its deepest operand, for every depth walk: a `Unary` costs tint two levels
+/// (`-(...)`), anything else one.
 fn render_weight(expr: &naga::Expression) -> u16 {
     match expr {
         naga::Expression::Unary { .. } => 2 * LEVEL_WEIGHT,
@@ -110,9 +101,8 @@ fn render_weight(expr: &naga::Expression) -> u16 {
     }
 }
 
-/// Whether a `let` over a value of `len` bytes, read `refs` times, saves
-/// bytes: inline the text renders at every use, `parens` of them wrapping
-/// it; bound it renders once, in `let N=E;`, and every use spells `name`.
+/// Whether a `let` of a `len`-byte value read `refs` times saves bytes: inline, every use prints it
+/// (`parens` of them wrapped); bound, `let N=E;` prints it once and each use spells `name`.
 pub(super) fn binding_pays(
     refs: usize,
     parens: usize,
@@ -123,14 +113,10 @@ pub(super) fn binding_pays(
     refs * len + 2 * parens > super::syntax::let_cost(refs, name, len, beautify)
 }
 
-/// Number of times emitting the tree rooted at `root` materialises `target`, a
-/// for-loop preload result bound to inline `workgroupUniformLoad(&p)` text:
-/// loop-body-dependent intermediates cannot be hoisted to a `let`, so every
-/// distinct DAG path to `target` re-emits it.  Paths-to-`target` is a per-node
-/// property, so memoising makes a shared sub-DAG count in linear time.  A path
-/// through a short-circuit right operand runs zero or one times per
-/// evaluation, never exactly once, so it counts as two: the caller wants
-/// exactly one barrier per iteration and must decline it either way.
+/// How often the text of `root` spells `target`, a header preload bound to inline
+/// `workgroupUniformLoad(&p)` text: a header binds nothing, so each DAG path re-emits it (memoised
+/// per node, so linear). A path through a short-circuit right operand counts two: it runs zero or
+/// one times, never the exactly once the caller demands.
 fn count_inline_emissions(
     root: naga::Handle<naga::Expression>,
     target: naga::Handle<naga::Expression>,
@@ -159,8 +145,7 @@ fn count_inline_emissions(
     total
 }
 
-/// [`count_inline_emissions`] summed over the operands of a for-update
-/// statement (`Store` / `Call` / `ImageStore`), one cache across operands.
+/// [`count_inline_emissions`] summed over a for-update statement's operands, one cache for all.
 fn count_update_stmt_emissions(
     stmt: &naga::Statement,
     target: naga::Handle<naga::Expression>,
@@ -168,41 +153,13 @@ fn count_update_stmt_emissions(
     cache: &mut HandleMap<naga::Expression, usize>,
 ) -> usize {
     let mut total = 0usize;
-    let mut add = |h: naga::Handle<naga::Expression>,
-                   cache: &mut HandleMap<naga::Expression, usize>| {
+    crate::ir::visit::visit_statement_operands(stmt, false, &mut |h| {
         total = total.saturating_add(count_inline_emissions(h, target, expressions, cache));
-    };
-    match stmt {
-        naga::Statement::Store { pointer, value } => {
-            add(*pointer, cache);
-            add(*value, cache);
-        }
-        naga::Statement::Call { arguments, .. } => {
-            for a in arguments {
-                add(*a, cache);
-            }
-        }
-        naga::Statement::ImageStore {
-            image,
-            coordinate,
-            array_index,
-            value,
-            ..
-        } => {
-            add(*image, cache);
-            add(*coordinate, cache);
-            if let Some(ai) = array_index {
-                add(*ai, cache);
-            }
-            add(*value, cache);
-        }
-        _ => {}
-    }
+    });
     total
 }
 
-/// Parsed for-loop shape.  The emitter, the preload-safety predicate and the
-/// counter-`var` suppression decision all read one parse, so they cannot drift.
+/// A `Loop` parsed as a `for`: the emitter and every gate read one parse, so they cannot drift.
 pub(super) struct ForLoopShape<'a> {
     /// `(pointer, result)` of each leading body `WorkGroupUniformLoad`.
     pub(super) guard_preloads: Vec<(
@@ -225,12 +182,9 @@ pub(super) struct ForLoopShape<'a> {
     pub(super) update_stmt: Option<&'a naga::Statement>,
 }
 
-/// Parse a `Loop` into a [`ForLoopShape`], or `None` when it is not
-/// for-convertible: a `break_if`, no leading if-break guard (after optional
-/// `Emit` / `WorkGroupUniformLoad` preloads), or more than one core statement
-/// in `continuing`.  Purely structural; [`emittable_for_loop_shape`] layers
-/// every policy (update-statement kind, preload safety, header depth, MSL
-/// cast ambiguity) on this one parse.
+/// The [`ForLoopShape`] of a `Loop`; `None` for a `break_if`, no leading if-break guard (past
+/// `Emit`s and `WorkGroupUniformLoad` preloads) or more than one core `continuing` statement.
+/// Structural only: [`emittable_for_loop_shape`] applies the policies.
 pub(super) fn parse_for_loop_shape<'a>(
     body: &'a naga::Block,
     continuing: &'a naga::Block,
@@ -312,12 +266,9 @@ pub(super) fn parse_for_loop_shape<'a>(
     })
 }
 
-/// `true` when a header expression would render as the `T1(T2(x))` operand
-/// of a unary that Dawn's Metal backend misparses
-/// ([`super::const_hazard::msl_cast_ambiguity_operand`]).  The `for(...)`
-/// header has nowhere to put the `let` that fixes it - hoisting one above
-/// the loop would freeze a value the loop updates - so the shape declines
-/// and the plain `loop` form binds it in the body.
+/// Whether a header expression is a unary over `T1(T2(x))`, which Dawn's MSL writer misparses
+/// ([`super::const_hazard::msl_cast_ambiguity_operand`]): a header has no room for the fixing `let`
+/// (above the loop it would freeze a value the loop updates), so the loop stays a `loop`.
 pub(super) fn for_header_has_msl_cast_ambiguity(
     shape: &ForLoopShape,
     expressions: &naga::Arena<naga::Expression>,
@@ -341,12 +292,9 @@ pub(super) fn for_header_has_msl_cast_ambiguity(
     false
 }
 
-/// The [`ForLoopShape`] the emitter will render as a `for`, or `None` when
-/// the `Loop` stays a `loop`: every gate but the init-slot decision, which
-/// needs the emission context.  ONE predicate for the emitter and the
-/// counter-`var` analysis (`find_for_loop_vars`), so the two cannot
-/// disagree: a gate added to the emitter alone leaves a counter undeclared,
-/// one added to the analysis alone declares it twice.
+/// The [`ForLoopShape`] that prints as a `for`, or `None`: every gate but the init slot, which
+/// needs the emission context. The one predicate for the emitter and `find_for_loop_vars`: a gate
+/// in only one of them leaves a counter undeclared or declares it twice.
 pub(super) fn emittable_for_loop_shape<'a>(
     body: &'a naga::Block,
     continuing: &'a naga::Block,
@@ -368,18 +316,87 @@ pub(super) fn emittable_for_loop_shape<'a>(
     }
     (for_loop_preload_inlining_is_safe(&shape, body, continuing, expressions, must_bind)
         && !for_header_exceeds_depth_cap(&shape, expressions)
-        && !for_header_has_msl_cast_ambiguity(&shape, expressions))
+        && !for_header_has_msl_cast_ambiguity(&shape, expressions)
+        && !for_header_repeats_work(&shape, body, continuing, expressions))
     .then_some(shape)
 }
 
-/// `true` when rendering `shape`'s guard condition, update statement, or a
-/// preload pointer inline in the `for(...)` header would exceed
-/// [`MAX_RENDER_DEPTH`].  Header clauses bypass the `S::Emit` depth gate (the
-/// for-conversion consumes their `Emit` ranges), so an over-deep chain must
-/// stay on the plain `loop` path where the gate binds it; init `Emit`s precede
-/// the loop and are gated normally.  Ignores binding state on purpose:
-/// [`emittable_for_loop_shape`] is asked by the counter-`var` analysis before
-/// any name is bound and must answer the emitter identically.
+/// Whether the header would repeat the guard's work: a header binds nothing, so a value computed
+/// ahead of the guard (an operator, a builtin, a sample, a derivative) that the rest of the loop
+/// reads again would render in the header and again in the body every iteration (a sample whose
+/// `.x` the guard tests and whose `.y` the body accumulates).
+pub(super) fn for_header_repeats_work(
+    shape: &ForLoopShape,
+    body: &naga::Block,
+    continuing: &naga::Block,
+    expressions: &naga::Arena<naga::Expression>,
+) -> bool {
+    let lifted = for_header_cone(shape, body, expressions);
+    let work: HandleSet<naga::Expression> = lifted
+        .iter()
+        .copied()
+        .filter(|&h| {
+            crate::analysis::ExprClass::node(&expressions[h]).any(
+                crate::analysis::ExprClass::ARITHMETIC
+                    | crate::analysis::ExprClass::EXPENSIVE
+                    | crate::analysis::ExprClass::DERIVATIVE
+                    | crate::analysis::ExprClass::CONVERGENT,
+            )
+        })
+        .collect();
+    if work.is_empty() {
+        return false;
+    }
+    let mut stack = Vec::new();
+    for stmt in body
+        .iter()
+        .skip(shape.guard_idx + 1)
+        .chain(continuing.iter())
+    {
+        crate::ir::visit::visit_statement_expression_handles(stmt, false, &mut |h| stack.push(h));
+    }
+    let mut seen = HandleSet::default();
+    while let Some(h) = stack.pop() {
+        if !seen.insert(h) {
+            continue;
+        }
+        if work.contains(h) {
+            return true;
+        }
+        crate::ir::visit::visit_expression_children(&expressions[h], |c| stack.push(c));
+    }
+    false
+}
+
+/// The guard condition's cone among the `Emit`s ahead of the guard: what a header renders inline
+/// in the body's stead.
+pub(super) fn for_header_cone(
+    shape: &ForLoopShape,
+    body: &naga::Block,
+    expressions: &naga::Arena<naga::Expression>,
+) -> HandleSet<naga::Expression> {
+    let mut ahead = HandleSet::default();
+    for stmt in body.iter().take(shape.guard_idx) {
+        if let naga::Statement::Emit(range) = stmt {
+            for h in range.clone() {
+                ahead.insert(h);
+            }
+        }
+    }
+    let mut cone = HandleSet::default();
+    let mut stack = vec![shape.condition];
+    while let Some(h) = stack.pop() {
+        if ahead.contains(h) && cone.insert(h) {
+            crate::ir::visit::visit_expression_children(&expressions[h], |c| stack.push(c));
+        }
+    }
+    cone
+}
+
+/// Whether a header clause (condition, update, preload pointer) nests past [`MAX_RENDER_DEPTH`]:
+/// it bypasses the `Emit` depth gate, so an over-deep one keeps the `loop` form, where the gate
+/// binds it. Blind to bindings on purpose: the counter-`var` analysis asks before any name exists
+/// and must hear what the emitter hears.
 pub(super) fn for_header_exceeds_depth_cap(
     shape: &ForLoopShape,
     expressions: &naga::Arena<naga::Expression>,
@@ -410,9 +427,7 @@ pub(super) fn for_header_exceeds_depth_cap(
             exceeded |= depth(h, expressions, &mut memo) > MAX_RENDER_DEPTH;
         });
     }
-    // A preload result is a childless leaf, so the condition / update walks
-    // miss its POINTER, which the header renders inline as
-    // `workgroupUniformLoad(&p)`: that wrapper is the added level.
+    // A preload result is a leaf; the header prints its pointer in `workgroupUniformLoad(&p)`.
     for &(pointer, _) in shape.guard_preloads.iter().chain(&shape.update_preloads) {
         exceeded |=
             depth(pointer, expressions, &mut memo).saturating_add(LEVEL_WEIGHT) > MAX_RENDER_DEPTH;
@@ -420,21 +435,12 @@ pub(super) fn for_header_exceeds_depth_cap(
     exceeded
 }
 
-/// Whether a for-shaped loop's `WorkGroupUniformLoad` preloads may be inlined
-/// into the `for(...)` header, one gate of [`emittable_for_loop_shape`].
-///
-/// A preload carries a barrier and must execute exactly once per iteration,
-/// yet in a `for` it is materialised only where its `result` is emitted (the
-/// condition for a guard preload, the update statement for an update
-/// preload).  Three hazards refuse the conversion, so plain-loop emission
-/// keeps the preload as its own statement: a guard result used after the
-/// guard (body tail or `continuing`) would lose its `let`; a result reused
-/// within the condition / update would run the barrier twice; a result never
-/// referenced (including a `continuing` with preloads but no core update
-/// statement) would drop the barrier.  Each preload must count exactly one
-/// emission.  The update clause relocates ahead of the body as well, so it
-/// may not read a must-bind `Load` emitted in the loop or a result some loop
-/// statement binds.
+/// Whether the header may inline the loop's `WorkGroupUniformLoad` preloads. A preload's barrier
+/// runs exactly once per iteration, but in a header it runs where its result prints, so each must
+/// print exactly once in its clause (unused drops the barrier, twice doubles it) and a guard
+/// preload's result must not be read past the guard, where it would have no `let`. The update
+/// clause also moves ahead of the body, so it must not read a must-bind `Load` emitted in the loop
+/// or a result a loop statement binds.
 pub(super) fn for_loop_preload_inlining_is_safe(
     shape: &ForLoopShape,
     body: &naga::Block,
@@ -442,21 +448,11 @@ pub(super) fn for_loop_preload_inlining_is_safe(
     expressions: &naga::Arena<naga::Expression>,
     must_bind: &HandleSet<naga::Expression>,
 ) -> bool {
-    // The update clause is relocated into the header, emitted BEFORE the body,
-    // while a must-bind `Load` (its place is overwritten between its `Emit` and
-    // its use) gets its `let` at its body `Emit`, AFTER the header: a relocated
-    // clause referencing such a load would inline the bare post-write place,
-    // the very miscompile the must-bind analysis prevents.  Two clauses
-    // relocate: the update statement, and each `continuing` preload whose
-    // POINTER (e.g. `&A[snap]`) is hoisted into the update slot as bare place
-    // text.  A condition with no relocated barrier is safe: evaluated at
-    // iteration top it coincides with the body-top load position, outer loads
-    // it reads are `let`-bound before the loop, and back-edge writes are
-    // covered by the must-bind loop pre-marking.  A guard preload relocated
-    // into the condition IS a barrier, the guard-preload hazard.  Only a
-    // must-bind handle EMITTED in the loop is the hazard: one bound before
-    // the loop (a pre-marked load, work the loop pin keeps at its depth) has
-    // its `let` ahead of the header and is in scope for every clause.
+    // A must-bind `Load` emitted in the loop gets its `let` at its body `Emit`, after the header,
+    // so the update statement or a `continuing` preload's pointer (`&A[snap]`), both printed in
+    // the header, would read the bare post-write place. The condition is safe: it runs at the top
+    // of the iteration, where the body's loads would, and the must-bind loop pre-marking covers
+    // back-edge writes. A must-bind value bound before the loop is in scope for every clause.
     let mut inner_must_bind = HandleSet::default();
     if !must_bind.is_empty() {
         for block in [body, continuing] {
@@ -483,11 +479,9 @@ pub(super) fn for_loop_preload_inlining_is_safe(
         }
     }
 
-    // The same relocation puts the update clause BEFORE every statement of
-    // the loop, so a result one of them binds (`CallResult`, `AtomicResult`,
-    // a body-side `workgroupUniformLoad`) has no name where the clause
-    // renders and would print as naga's `_e<n>` placeholder.  Only the
-    // `continuing` preloads relocate together with the clause.
+    // A result a loop statement binds (`CallResult`, `AtomicResult`, a body preload) has no name
+    // yet in the header and would print as the `_e<n>` placeholder; the `continuing` preloads
+    // move with the clause.
     if let Some(stmt) = shape.update_stmt {
         let mut loop_bound = HandleSet::default();
         for block in [body, continuing] {
@@ -507,12 +501,8 @@ pub(super) fn for_loop_preload_inlining_is_safe(
 
     if !shape.guard_preloads.is_empty() {
         let body_stmts: Vec<_> = body.iter().collect();
-        // A guard preload inlined into the condition runs its barrier BEFORE
-        // the body.  A must-bind load defined in the pre-guard region (only
-        // `Emit` / `WorkGroupUniformLoad` statements) snapshots the PRE-barrier
-        // value; for-reconstruction would re-emit its `let` in the body or
-        // inline it into the condition after the barrier operand, reading the
-        // POST-barrier value.  Plain-loop emission keeps the snapshot in place.
+        // A must-bind load emitted ahead of the guard reads before the guard preload's barrier;
+        // the `for` form would read it after that barrier, in the condition or the body.
         if !must_bind.is_empty()
             && body_stmts[..shape.guard_idx].iter().any(|s| {
                 matches!(s, naga::Statement::Emit(range)
@@ -565,10 +555,8 @@ pub(super) fn for_loop_preload_inlining_is_safe(
 
 // MARK: Expression use detection
 
-/// `true` when any handle in `set` lies in the operand cone (transitive
-/// children of every expression `stmt` reads) of `stmt`.  A result the
-/// statement defines is not a read: a `Call` update clause whose value goes
-/// unused still carries one.
+/// Whether `stmt`'s operand cones reach `set`; a result it defines (an unused `Call` result
+/// included) is not a read.
 fn stmt_references_any(
     stmt: &naga::Statement,
     set: &HandleSet<naga::Expression>,
@@ -584,8 +572,7 @@ fn stmt_references_any(
     found
 }
 
-/// `true` when `root` or a transitive child is in `set`; `visited` memoises
-/// proven-absent nodes so a shared sub-DAG is walked once.
+/// Whether `root`'s cone reaches `set`; `visited` memoises proven-absent nodes.
 fn cone_intersects_set(
     root: naga::Handle<naga::Expression>,
     set: &HandleSet<naga::Expression>,
@@ -607,15 +594,13 @@ fn cone_intersects_set(
     found
 }
 
-/// `true` when `target` appears in the subtree rooted at `root` (inclusive).
-/// A use almost always reaches a statement through an enclosing expression
-/// (`w + 1`, `f(w)`), so flat handle equality on statement operands is unsound.
+/// Whether `root`'s cone holds `target`: a use reaches a statement through its consumers (`w + 1`,
+/// `f(w)`), so comparing the statement's operands alone would miss it.
 fn expr_subtree_contains(
     root: naga::Handle<naga::Expression>,
     target: naga::Handle<naga::Expression>,
     expressions: &naga::Arena<naga::Expression>,
-    // Proven-absent nodes (per fixed `target`); without the memo the path count
-    // through a diamond-shaped DAG is super-linear.
+    // Proven-absent nodes for this `target`; unmemoised, a diamond DAG is walked per path.
     visited: &mut HandleSet<naga::Expression>,
 ) -> bool {
     if root == target {
@@ -637,10 +622,8 @@ fn expr_subtree_contains(
     found
 }
 
-/// `true` when `stmt` references `target` in any operand position, nested
-/// inside emitted expressions and control-flow blocks alike.  Built on the
-/// exhaustive statement visitor, so a new naga variant forces an update there
-/// instead of a silent false negative here.
+/// Whether `stmt` reads `target` anywhere, nested blocks included; the exhaustive statement
+/// visitor turns a new naga variant into a compile error, not a silent miss.
 fn stmt_uses_expr(
     stmt: &naga::Statement,
     target: naga::Handle<naga::Expression>,
@@ -686,9 +669,8 @@ impl<'a> Generator<'a> {
         self.generate_block_inner(block, ctx, true, None)
     }
 
-    /// `continuing` variant: `break if` is the block's last statement and
-    /// reads what the block bound (a const-hazard `let` for its condition),
-    /// so it renders inside the block's scope, before that scope is released.
+    /// `continuing`: `break if` reads what the block bound (a hazard `let` for its condition), so
+    /// it prints inside the block's scope.
     fn generate_continuing(
         &mut self,
         block: &naga::Block,
@@ -718,14 +700,9 @@ impl<'a> Generator<'a> {
                 rewritten_tail = Some(rewritten);
             }
         }
-        // The rewritten tail must stay in the slice `emit_stmts` scans, or the
-        // for-init absorption's later-use check misses a counter read only
-        // inside the tail and scopes it into a for-header `var`.  A rewrite can
-        // drain the statement (`if c { return; }` -> `if c {}`); conditions are
-        // pure, so the shell is dead bytes and skipped as dead_branch would on
-        // re-minify - unless its condition cone holds a stashed single-use
-        // call, whose only emission site is this consumer; the kept `if f(){}`
-        // converges to `f();` on re-minify.
+        // The rewritten tail stays in the slice `emit_stmts` scans, whose for-init absorption must
+        // see a counter read there. A drained shell (`if c { return; }` -> `if c {}`) is dropped
+        // (conditions are pure) unless it holds a stashed call, whose only emission it is.
         let vacuous = match &rewritten_tail {
             Some(naga::Statement::If { accept, reject, .. }) => {
                 accept.is_empty() && reject.is_empty()
@@ -755,8 +732,52 @@ impl<'a> Generator<'a> {
         result
     }
 
-    /// `let`-bind a `const_hazard` operand here and route later uses through
-    /// the name; the caller positions the line.
+    /// An `else` block, spelled `else if` when it prints one `if` (its leading `Emit`s printing
+    /// nothing): tint's nesting limit counts `else{if..}` two levels per link and `else if` one,
+    /// so a long chain the input spelled `else if` must stay so.
+    fn generate_else_block(
+        &mut self,
+        reject: &naga::Block,
+        ctx: &mut FunctionCtx<'a, '_>,
+    ) -> Result<(), Error> {
+        let lone_if = match reject.split_last() {
+            Some((last @ naga::Statement::If { .. }, emits))
+                if emits.iter().all(|s| matches!(s, naga::Statement::Emit(_))) =>
+            {
+                Some((last, emits))
+            }
+            _ => None,
+        };
+        let Some((last, emits)) = lone_if else {
+            self.open_brace();
+            self.generate_block(reject, ctx)?;
+            self.close_brace();
+            return Ok(());
+        };
+        let brace = self.out.len();
+        self.open_brace();
+        let hazard_mark = ctx.const_hazard_bindings.len();
+        let body = self.out.len();
+        let emits: Vec<_> = emits.iter().collect();
+        let result = self.emit_stmts(&emits, ctx).and_then(|()| {
+            if self.out.len() == body {
+                self.out.truncate(brace);
+                self.indent_depth -= 1;
+                self.out.push(' ');
+                self.generate_statement(last, ctx)
+            } else {
+                self.emit_stmts(&[last], ctx)?;
+                self.close_brace();
+                Ok(())
+            }
+        });
+        release_hazard_scope(ctx, hazard_mark);
+        result
+    }
+
+    /// Binds a hazard operand for its later uses; the caller positions the line. A `var` where a
+    /// `let` would not cut naga's evaluation (`Self::let_is_transparent`), which would then evaluate
+    /// the very consumer the binding keeps at runtime (`1/(a*0)` under a lossy precision).
     fn emit_const_hazard_binding(
         &mut self,
         operand: naga::Handle<naga::Expression>,
@@ -764,7 +785,11 @@ impl<'a> Generator<'a> {
     ) -> Result<(), Error> {
         let (annotation, value) = self.const_hazard_binding_value(operand, ctx)?;
         let name = ctx.next_expr_name();
-        self.out.push_str("let ");
+        self.out.push_str(if self.let_is_transparent() {
+            "var "
+        } else {
+            "let "
+        });
         self.out.push_str(&name);
         if let Some(ty) = annotation {
             self.out.push(':');
@@ -779,11 +804,9 @@ impl<'a> Generator<'a> {
     }
 }
 
-/// Routes a second hazard binding of the same `override` through the first's
-/// name instead of a new `let`: every use of `GRID` holds its own `Override`
-/// handle (`C % GRID`, `C / GRID`), and a binding still on the stack was
-/// emitted in this block or an enclosing one, so its name is in scope.  The
-/// alias is pushed too, so the scope release drops both.
+/// Routes another hazard binding of an `override` through the first's name: each use holds its
+/// own `Override` handle (`C % GRID`, `C / GRID`), and a binding still on the stack is in scope.
+/// The alias is pushed too, so the scope release drops both.
 fn shares_open_override_binding(
     operand: naga::Handle<naga::Expression>,
     ctx: &mut FunctionCtx<'_, '_>,
@@ -804,7 +827,7 @@ fn shares_open_override_binding(
     true
 }
 
-/// Hazard bindings are block-scoped `let`s over pre-emitted operands that later
+/// Hazard bindings are block-scoped names over pre-emitted operands that later
 /// blocks may use again, so every block-emission path pairs a mark with this.
 fn release_hazard_scope(ctx: &mut FunctionCtx<'_, '_>, mark: usize) {
     for operand in ctx.const_hazard_bindings.drain(mark..) {
@@ -812,9 +835,8 @@ fn release_hazard_scope(ctx: &mut FunctionCtx<'_, '_>, mark: usize) {
     }
 }
 
-/// Whether a drained tail's condition / selector cone holds a call whose text
-/// is stashed for inline emission: the shell is then that call's only route
-/// into the output.
+/// Whether a drained tail's condition or selector cone holds a stashed call: the shell is then
+/// that call's only way into the output.
 fn tail_cone_has_stashed_call(tail: &Option<naga::Statement>, ctx: &FunctionCtx<'_, '_>) -> bool {
     let root = match tail {
         Some(naga::Statement::If { condition, .. }) => *condition,
@@ -935,9 +957,7 @@ impl<'a> Generator<'a> {
                     self.close_brace();
                     if !reject.is_empty() {
                         self.push_else();
-                        self.open_brace();
-                        self.generate_block(reject, ctx)?;
-                        self.close_brace();
+                        self.generate_else_block(reject, ctx)?;
                     }
                 }
             }
@@ -993,10 +1013,8 @@ impl<'a> Generator<'a> {
                 result,
             } => {
                 let call = self.emit_call(*function, arguments, ctx)?;
-                // A `CallResult` has no expression children (the arguments hang
-                // off the statement), so the stashed text's true depth is
-                // recorded here for the stash gate and `render_depth`; chains
-                // accumulate through it.
+                // A `CallResult` has no children to measure: record the stashed text's depth for
+                // the stash gate and `render_depth`.
                 if let Some(h) = *result
                     && ctx.inlineable_calls.contains(h)
                 {
@@ -1058,7 +1076,7 @@ impl<'a> Generator<'a> {
                 self.push_assign();
                 self.out.push_str(fn_name);
                 self.out.push('(');
-                let arg_hint = self.expr_scalar_hint(*result, ctx);
+                let arg_hint = stmt_hint(&self.positions(ctx), stmt, 0);
                 self.push_expr_with_scalar_hint(*argument, arg_hint, ctx)?;
                 self.out.push_str(");");
                 ctx.expr_names.insert(*result, name);
@@ -1076,15 +1094,12 @@ impl<'a> Generator<'a> {
                 let (fn_name, index) = subgroup_gather_name_and_index(mode);
                 self.out.push_str(fn_name);
                 self.out.push('(');
-                let arg_hint = self.expr_scalar_hint(*result, ctx);
+                let arg_hint = stmt_hint(&self.positions(ctx), stmt, 0);
                 self.push_expr_with_scalar_hint(*argument, arg_hint, ctx)?;
                 if let Some(idx) = index {
                     self.out.push_str(sep);
-                    let u32_hint = Some(naga::Scalar {
-                        kind: naga::ScalarKind::Uint,
-                        width: 4,
-                    });
-                    self.push_expr_with_scalar_hint(idx, u32_hint, ctx)?;
+                    let index_hint = stmt_hint(&self.positions(ctx), stmt, 1);
+                    self.push_expr_with_scalar_hint(idx, index_hint, ctx)?;
                 }
                 self.out.push_str(");");
                 ctx.expr_names.insert(*result, name);
@@ -1106,18 +1121,11 @@ impl<'a> Generator<'a> {
                 }
             },
             S::RayQuery { query, fun } => self.generate_ray_query_stmt(query, fun, ctx)?,
-            // The generator cannot render `cooperative_matrix<...>`, and naga's
-            // WGSL fallback emits the store without `enable
-            // wgpu_cooperative_matrix;` (the type lives inline on the
-            // load/store, never in `module.types`, so its enable-detection
-            // misses it) and fails re-validation, so this error surfaces
-            // cleanly.  `rename` reserves the `A`/`B`/`C` role names for when
-            // this path round-trips.
+            // The fallback fails too: its enable detection scans `module.types`, which never holds
+            // the store's inline type, so `enable wgpu_cooperative_matrix;` goes missing.
             S::CooperativeStore { .. } => {
                 return Err(Error::Emit(format!(
-                    "cooperative-matrix store is not supported by nagami's \
-                     generator in '{}', and naga's WGSL fallback cannot \
-                     round-trip it either",
+                    "unsupported cooperative-matrix store in function '{}'",
                     ctx.display_name,
                 )));
             }
@@ -1132,12 +1140,13 @@ impl<'a> Generator<'a> {
     ) -> Result<(), Error> {
         let mut emitted_any = false;
         for h in range.clone() {
-            // Bind a tint-rejected const-expression's operand first so the
-            // consumer evaluates at runtime as the input did (`const_hazard`).
+            // Bind a `const_hazard` operand first: one tint would reject as a const-expression, or
+            // a cast Dawn's MSL writer misparses.
             if ctx.ref_counts[h.index()] > 0
                 && !ctx.expr_names.contains_key(h)
                 && let Some(operand) = super::const_hazard::creation_error_operand(
                     self.module,
+                    self.const_tables(),
                     ctx,
                     h,
                     &self.options.float_precision,
@@ -1162,7 +1171,15 @@ impl<'a> Generator<'a> {
             }
             emitted_any = true;
             let name = ctx.next_expr_name();
-            self.out.push_str("let ");
+            self.out.push_str(
+                if self.let_is_transparent()
+                    && ctx.classes[h].any(crate::analysis::ExprClass::CONST_CONE)
+                {
+                    "var "
+                } else {
+                    "let "
+                },
+            );
             self.out.push_str(&name);
             self.push_assign();
             self.out.push_str(&value);
@@ -1180,26 +1197,13 @@ impl<'a> Generator<'a> {
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> Result<(), Error> {
         self.out.push_str("switch ");
-        // Case labels carry a type suffix (`0u` for `SwitchValue::U32`), so an
-        // uncached literal selector must keep its suffix too: the bare-literal
-        // gate would emit `switch 0{case 0u:...}`, which naga rejects.
-        if !ctx.expr_names.contains_key(selector)
-            && let naga::Expression::Literal(lit) = ctx.exprs[*selector]
-        {
-            self.out.push_str(&super::syntax::literal_to_wgsl(
-                lit,
-                &self.options.float_precision,
-            ));
-        } else {
-            self.push_expr(*selector, ctx)?;
-        }
+        self.push_literal_or_expr(*selector, LiteralSite::Open, ctx)?;
         self.open_brace();
         let mut new_case = true;
         for case in cases {
             if case.fall_through && !case.body.is_empty() {
                 return Err(Error::Emit(format!(
-                    "fall-through switch case with non-empty body \
-                             in function '{}' is not representable in WGSL",
+                    "fall-through switch case with a body in function '{}' has no WGSL spelling",
                     ctx.display_name,
                 )));
             }
@@ -1247,17 +1251,15 @@ impl<'a> Generator<'a> {
         value: &naga::Handle<naga::Expression>,
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> Result<(), Error> {
-        if let Some(atomic_scalar) = self.atomic_scalar_for_expr(*pointer, ctx) {
-            self.emit_atomic_store(*pointer, *value, atomic_scalar, ctx)?;
+        if self.atomic_scalar_for_expr(*pointer, ctx).is_some() {
+            self.emit_atomic_store(*pointer, *value, ctx)?;
             self.out.push(';');
             return Ok(());
         }
 
-        // Drop the no-op `p = p`, an UNCACHED `Load` of the same place: naga
-        // re-lowers a folded `var d = a && b` into a temp-plus-copy that
-        // coalescing collapses to `d = d`, which would grow the text by one
-        // line per re-minify.  `uncached` is essential: `let t = p; ..p..;
-        // p = t` restores a stale value and is not a no-op.
+        // Drop `p = p` (an uncached `Load` of the same place), which coalescing makes of naga's
+        // temp-plus-copy for a folded `var d = a && b`, one more line per round trip. A bound
+        // value may be stale: `let t = p; ..; p = t` is no no-op.
         if !ctx.expr_names.contains_key(value)
             && let naga::Expression::Load { pointer: loaded } = ctx.exprs[*value]
             && ptrs_structurally_equal(loaded, *pointer, ctx.exprs)
@@ -1279,8 +1281,7 @@ impl<'a> Generator<'a> {
             ctx.deferred_vars[lh.index()] = false;
             self.out.push_str("var ");
             self.out.push_str(&ctx.local_names[&lh]);
-            // The first store IS the declaration, so a zero value is WGSL's
-            // zero-init: emit the shorter `:type` / `=0i` tail instead.
+            // The first store declares the local, so a zero value is its zero-init.
             if !ctx.expr_names.contains_key(value)
                 && crate::passes::load_dedup::is_zero_init(ctx.exprs, *value)
             {
@@ -1292,19 +1293,7 @@ impl<'a> Generator<'a> {
                     self.out.push_str(&spelled);
                 }
                 self.push_assign();
-                // An uncached literal keeps its type suffix so the `var` gets the concrete type.
-                if !ctx.expr_names.contains_key(value) {
-                    if let naga::Expression::Literal(lit) = ctx.exprs[*value] {
-                        self.out.push_str(&super::syntax::literal_to_wgsl(
-                            lit,
-                            &self.options.float_precision,
-                        ));
-                    } else {
-                        self.push_expr(*value, ctx)?;
-                    }
-                } else {
-                    self.push_expr(*value, ctx)?;
-                }
+                self.push_literal_or_expr(*value, LiteralSite::Open, ctx)?;
             }
             self.out.push(';');
         } else {
@@ -1322,8 +1311,7 @@ impl<'a> Generator<'a> {
         value: naga::Handle<naga::Expression>,
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> Result<(), Error> {
-        // Decide the form before rendering the lvalue: the decision reads the
-        // binding map, which rendering may extend.
+        // Decided before the lvalue renders, which may extend the binding map the decision reads.
         let compound = self.try_compound_assign(pointer, value, ctx);
         self.push_lvalue(pointer, ctx)?;
         if let Some((cop, other)) = compound {
@@ -1375,7 +1363,6 @@ impl<'a> Generator<'a> {
         result: &Option<naga::Handle<naga::Expression>>,
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> Result<(), Error> {
-        let atomic_scalar = self.atomic_scalar_for_expr(*pointer, ctx);
         let sep = self.comma_sep();
         let fn_name = match *fun {
             naga::AtomicFunction::Add => "atomicAdd",
@@ -1392,17 +1379,9 @@ impl<'a> Generator<'a> {
                 let mut call = String::from("atomicCompareExchangeWeak(&");
                 self.emit_expr_into(*pointer, ctx, &mut call)?;
                 call.push_str(sep);
-                if let Some(scalar) = atomic_scalar {
-                    self.emit_expr_for_atomic_into(compare, scalar, ctx, &mut call)?;
-                } else {
-                    self.emit_expr_into(compare, ctx, &mut call)?;
-                }
+                self.emit_expr_into(compare, ctx, &mut call)?;
                 call.push_str(sep);
-                if let Some(scalar) = atomic_scalar {
-                    self.emit_expr_for_atomic_into(*value, scalar, ctx, &mut call)?;
-                } else {
-                    self.emit_expr_into(*value, ctx, &mut call)?;
-                }
+                self.emit_expr_into(*value, ctx, &mut call)?;
                 call.push(')');
                 self.emit_call_result(&call, *result, ctx);
                 return Ok(());
@@ -1412,11 +1391,7 @@ impl<'a> Generator<'a> {
         call.push('(');
         self.emit_pointer_operand_into(*pointer, ctx, &mut call)?;
         call.push_str(sep);
-        if let Some(scalar) = atomic_scalar {
-            self.emit_expr_for_atomic_into(*value, scalar, ctx, &mut call)?;
-        } else {
-            self.emit_expr_into(*value, ctx, &mut call)?;
-        }
+        self.emit_expr_into(*value, ctx, &mut call)?;
         call.push(')');
         self.emit_call_result(&call, *result, ctx);
         Ok(())
@@ -1431,44 +1406,19 @@ impl<'a> Generator<'a> {
         value: &naga::Handle<naga::Expression>,
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> Result<(), Error> {
-        let image_atomic_scalar = self.image_atomic_scalar_for_expr(*image, ctx);
         let fn_name = match *fun {
             naga::AtomicFunction::Add => "textureAtomicAdd",
-            naga::AtomicFunction::Subtract => "textureAtomicSub",
             naga::AtomicFunction::And => "textureAtomicAnd",
             naga::AtomicFunction::ExclusiveOr => "textureAtomicXor",
             naga::AtomicFunction::InclusiveOr => "textureAtomicOr",
             naga::AtomicFunction::Min => "textureAtomicMin",
             naga::AtomicFunction::Max => "textureAtomicMax",
-            naga::AtomicFunction::Exchange { compare: None } => "textureAtomicExchange",
-            naga::AtomicFunction::Exchange {
-                compare: Some(compare),
-            } => {
-                let sep = self.comma_sep();
-                let mut call = String::from("textureAtomicCompareExchangeWeak(");
-                self.emit_expr_into(*image, ctx, &mut call)?;
-                call.push_str(sep);
-                self.emit_expr_into(*coordinate, ctx, &mut call)?;
-                if let Some(index) = array_index {
-                    call.push_str(sep);
-                    self.emit_expr_into(*index, ctx, &mut call)?;
-                }
-                call.push_str(sep);
-                if let Some(scalar) = image_atomic_scalar {
-                    self.emit_expr_for_atomic_into(compare, scalar, ctx, &mut call)?;
-                } else {
-                    self.emit_expr_into(compare, ctx, &mut call)?;
-                }
-                call.push_str(sep);
-                if let Some(scalar) = image_atomic_scalar {
-                    self.emit_expr_for_atomic_into(*value, scalar, ctx, &mut call)?;
-                } else {
-                    self.emit_expr_into(*value, ctx, &mut call)?;
-                }
-                call.push(')');
-                self.out.push_str(&call);
-                self.out.push(';');
-                return Ok(());
+            // naga's validator admits no other (`InvalidImageAtomicFunction`); WGSL spells none.
+            naga::AtomicFunction::Subtract | naga::AtomicFunction::Exchange { .. } => {
+                return Err(Error::Emit(format!(
+                    "image atomic in function '{}' has no WGSL spelling",
+                    ctx.display_name,
+                )));
             }
         };
         let sep = self.comma_sep();
@@ -1482,11 +1432,7 @@ impl<'a> Generator<'a> {
             self.push_expr(*index, ctx)?;
         }
         self.out.push_str(sep);
-        if let Some(scalar) = image_atomic_scalar {
-            self.push_expr_for_atomic(*value, scalar, ctx)?;
-        } else {
-            self.push_expr(*value, ctx)?;
-        }
+        self.push_literal_or_expr(*value, LiteralSite::Typed, ctx)?;
         self.out.push_str(");");
         Ok(())
     }
@@ -1497,12 +1443,8 @@ impl<'a> Generator<'a> {
         fun: &naga::RayQueryFunction,
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> Result<(), Error> {
-        // naga's validator restricts `query` to a `LocalVariable`
-        // (`InvalidRayQueryExpression`), so its text is a bare identifier and
-        // `&` always forms the pointer operand; should naga relax this, pointer
-        // arguments must emit verbatim without `&`.  The exhaustive match makes
-        // a new naga ray-query variant a compile error rather than a silent
-        // emission gap.
+        // naga's validator restricts `query` to a `LocalVariable` (`InvalidRayQueryExpression`), so
+        // `&name` forms its pointer; a pointer argument, if ever admitted, would print bare.
         debug_assert!(
             matches!(ctx.exprs[*query], naga::Expression::LocalVariable(_)),
             "Statement::RayQuery.query must be a LocalVariable per \
@@ -1539,9 +1481,8 @@ impl<'a> Generator<'a> {
                 self.out.push_str("rayQueryGenerateIntersection(&");
                 self.out.push_str(&query_text);
                 self.out.push_str(sep);
-                // naga's lowerer propagates no expected type into this argument,
-                // so a bare literal would concretize to i32 ("Hit distance must
-                // be an f32").
+                // naga's lowerer gives this argument no expected type: a bare `1` would concretize
+                // to i32 (`InvalidHitDistanceType`).
                 self.push_expr_with_scalar_hint(*hit_t, Some(naga::Scalar::F32), ctx)?;
                 self.out.push_str(");");
             }
@@ -1579,10 +1520,8 @@ impl<'a> Generator<'a> {
         }
     }
 
-    /// Force-bound at its naga-placed `Emit` so single-use inlining cannot
-    /// sink a [`crate::passes::expr_util::is_uniformity_constrained_expr`]
-    /// into a possibly non-uniform branch: naga's validator does not enforce
-    /// it, tint/Dawn reject it.
+    /// Bound at its `Emit`: inlined into a possibly non-uniform branch, a
+    /// [`crate::passes::expr_util::is_uniformity_constrained_expr`] fails tint/Dawn, not naga.
     fn is_uniformity_pinned(
         &self,
         h: naga::Handle<naga::Expression>,
@@ -1591,19 +1530,16 @@ impl<'a> Generator<'a> {
         crate::passes::expr_util::is_uniformity_constrained_expr(&ctx.exprs[h])
     }
 
-    /// Rendered nesting cost of `h` if inlined at its use site now, in the
-    /// units of [`MAX_RENDER_DEPTH`]: a bound expression (per `expr_names`)
-    /// renders as an identifier and costs one level; anything else adds its
-    /// [`render_weight`] over its deepest child.  Memoised per function so a
-    /// whole-arena sweep is linear; unmemoised the walk is 2^depth.
+    /// `h`'s rendered nesting if inlined now, in [`MAX_RENDER_DEPTH`] units: a bound value is one
+    /// level, anything else its [`render_weight`] over its deepest child. Memoised per function;
+    /// unmemoised, the walk is exponential.
     fn render_depth(
         &self,
         h: naga::Handle<naga::Expression>,
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> u16 {
-        // Stashed call text sits in `expr_names` like a binding but renders at
-        // its recorded full depth, not as a leaf; checked first so a chain of
-        // stashed calls cannot hide from the cap.
+        // Stashed call text sits in `expr_names` like a binding but renders at its recorded
+        // depth, not as a leaf: checked first, so a chain of stashed calls cannot hide.
         if let Some(&stashed) = ctx.stashed_call_depth.get(h) {
             return stashed;
         }
@@ -1626,41 +1562,35 @@ impl<'a> Generator<'a> {
         depth
     }
 
-    /// Whether the `Emit` of `h` renders a `let` for it - the value's text
-    /// when it does, `None` where `h` renders at its uses: the one binding
-    /// judgement, so a pass pricing a rewrite asks the emitter rather than
-    /// modelling it.  In order: `must_bind` (`compute_must_bind`) and a
-    /// uniformity pin force the `let` past the short-name skip of
-    /// `should_bind_expression` and the byte rule; nesting past
-    /// [`MAX_RENDER_DEPTH`] (both parsers bound it) binds regardless of
-    /// bytes, for bindable shapes (never pointers / statement-result names)
-    /// with live values, depth passing through unbindable nodes to their
-    /// first bindable ancestor; a cone with work in it rendered at several
-    /// uses would run that work once per use, so it binds whatever the
-    /// bytes say ([`Self::cone_repeats_work`]); last the bytes, on the text
-    /// itself ([`binding_pays`]).
+    /// The `let` value the `Emit` of `h` prints, `None` where `h` renders at its uses: the one
+    /// binding judgement, which a pass pricing a rewrite asks rather than models. In order:
+    /// `must_bind` and a uniformity pin force the `let`; for a live bindable value (no pointer, no
+    /// statement result), nesting past [`MAX_RENDER_DEPTH`] binds, as does work several uses would
+    /// repeat ([`Self::cone_repeats_work`]); last, the bytes ([`binding_pays`]).
     pub(super) fn binding_decision(
         &self,
         h: naga::Handle<naga::Expression>,
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> Result<Option<String>, Error> {
-        // A twin its first spelling's `let` already names renders nothing.
-        if ctx.expr_names.contains_key(h) {
+        // A twin its first spelling's `let` already names renders nothing,
+        // and a `let` is no const-expression.
+        if ctx.expr_names.contains_key(h) || ctx.const_operands.contains(h) {
             return Ok(None);
         }
-        // A value with no `Emit` has no statement to bind at: a literal, a
-        // constant, a zero value or an argument renders at every use (the
-        // module-level extraction and const_hoist share those), so a pricer
-        // asking about one hears what the emitter does.
+        // A value with no `Emit` (a literal, constant, zero value, argument) renders at every use;
+        // module-level extraction and `const_hoist` share those.
         if ctx.exprs[h].needs_pre_emit() {
             return Ok(None);
         }
-        if ctx.must_bind.contains(h) || self.is_uniformity_pinned(h, ctx) {
+        // A value a `for` header renders is not pinned again in the body,
+        // where it would run a second time, after the exit test.
+        if ctx.must_bind.contains(h)
+            || (self.is_uniformity_pinned(h, ctx) && !ctx.for_header_values.contains(h))
+        {
             return self.let_value(h, ctx).map(Some);
         }
-        // The census counts a consumer once; a consumer the rule inlines
-        // renders the value at each of its own uses, so a render's own
-        // counts, where one has been taken, are the truth.
+        // The census counts a consumer once, but an inlined consumer renders the value per use of
+        // its own: a render's counts, where taken, are the truth.
         let (refs, parens) = match &ctx.measured {
             Some((renders, parens)) => (
                 usize::try_from(renders[h.index()]).unwrap_or(0),
@@ -1700,8 +1630,7 @@ impl<'a> Generator<'a> {
         Ok(Some(text))
     }
 
-    /// The text of `h` for its `let`, its own rendering not counted as a
-    /// use: the counts hold what the consumers render.
+    /// `h`'s text for its `let`, not counted as a use: the counts hold what the consumers render.
     fn let_value(
         &self,
         h: naga::Handle<naga::Expression>,
@@ -1714,13 +1643,9 @@ impl<'a> Generator<'a> {
         Ok(text)
     }
 
-    /// Whether rendering `h` at each of its uses would run something the
-    /// input runs once: a stashed call (its text renders at its one use,
-    /// which `h` would multiply - an impure callee's write repeated, a pure
-    /// one's texture sample doubled) or an expensive operation, in `h` or
-    /// reached through operands that render inline; a bound operand
-    /// renders as its name and ends the walk.  The walk is the size of the
-    /// text `h` would render, the byte rule keeping an inlined cone short.
+    /// Whether rendering `h` at each use would repeat what the input runs once: a stashed call (an
+    /// impure callee's write, a pure one's sample) or an expensive operation, in `h` or its inline
+    /// operands. A bound operand ends the walk, which spans only the text `h` would render.
     fn cone_repeats_work(
         &self,
         h: naga::Handle<naga::Expression>,
@@ -1755,8 +1680,7 @@ impl<'a> Generator<'a> {
             | E::SubgroupBallotResult
             | E::SubgroupOperationResult { .. }
             | E::RayQueryProceedResult => return false,
-            // A bare local/global load already renders as a short name; a `let`
-            // over it saves nothing.
+            // A load of a variable already renders as a short name.
             E::Load { pointer } => {
                 if matches!(
                     ctx.exprs[*pointer],
@@ -1790,23 +1714,12 @@ impl<'a> Generator<'a> {
             self.out.push_str(&spelled);
         }
         self.push_assign();
-        if !ctx.expr_names.contains_key(value)
-            && let naga::Expression::Literal(lit) = ctx.exprs[value]
-        {
-            self.out.push_str(&super::syntax::literal_to_wgsl(
-                lit,
-                &self.options.float_precision,
-            ));
-        } else {
-            self.push_expr(value, ctx)?;
-        }
-        Ok(())
+        self.push_literal_or_expr(value, LiteralSite::Open, ctx)
     }
 
-    /// Emit a `Loop` as `for(init; cond; update)`.  `Ok(false)` when
-    /// [`emittable_for_loop_shape`] declines or an external init would leave
-    /// a suppressed counter `var` undeclared; nothing has been written, so
-    /// the caller falls back to plain `loop` emission.
+    /// A `Loop` as `for(init;cond;update)`; `Ok(false)`, with nothing written, when
+    /// [`emittable_for_loop_shape`] declines or an external init would leave an absorbed counter
+    /// undeclared.
     fn try_emit_for_loop(
         &mut self,
         body: &naga::Block,
@@ -1825,6 +1738,7 @@ impl<'a> Generator<'a> {
         };
 
         let body_stmts: Vec<_> = body.iter().collect();
+        let header_cone = for_header_cone(&shape, body, ctx.exprs);
         let ForLoopShape {
             guard_preloads,
             guard_preload_stmt_indices,
@@ -1835,10 +1749,8 @@ impl<'a> Generator<'a> {
             update_stmt,
         } = shape;
 
-        // The local the counter-var analysis declares in this header, if
-        // any: at most one per loop, keyed by the loop's guard - which loops
-        // may share (`let c=..;while(c){..}while(c){..}`), so the header
-        // takes the one THIS loop references.
+        // The counter this header declares, if any: keyed by the guard, which loops may share
+        // (`while(c){..}while(c){..}`), so it must be one this loop references.
         let absorbed = ctx
             .func
             .local_variables
@@ -1853,9 +1765,8 @@ impl<'a> Generator<'a> {
                         ctx.exprs,
                     )
             });
-        // An external init occupies the init slot, which would leave the
-        // absorbed local undeclared: bail so the Store emits as a statement
-        // and the retry without one declares the local here.
+        // An external init takes the slot the absorbed local needs: the `Store` prints as a
+        // statement, and the retry without it declares the local.
         if init.is_some() && absorbed.is_some() {
             return Ok(false);
         }
@@ -1864,8 +1775,7 @@ impl<'a> Generator<'a> {
             ctx.for_loop_vars[lh.index()] = None;
         }
 
-        // Header expressions render inline, bypassing `generate_emit_stmt`:
-        // bind their hazards before the loop, in the enclosing scope.
+        // The header renders inline, past `generate_emit_stmt`: bind its hazards before the loop.
         let mut pending = vec![condition];
         if let Some(stmt) = update_stmt {
             crate::ir::visit::visit_statement_expression_handles(stmt, false, &mut |h| {
@@ -1881,6 +1791,7 @@ impl<'a> Generator<'a> {
         for h in cone {
             if let Some(operand) = super::const_hazard::creation_error_operand(
                 self.module,
+                self.const_tables(),
                 ctx,
                 h,
                 &self.options.float_precision,
@@ -1896,11 +1807,8 @@ impl<'a> Generator<'a> {
         self.push_indent();
         self.push_for_open();
 
-        // Init clause.  The for-init declares its local, so a body Store to
-        // it (a counter update that stayed in the body) must assign rather
-        // than re-declare a second `var` that shadows the for-init copy and
-        // freezes the counter; clearing `deferred_vars` is what body
-        // emission sees.
+        // The init declares its local, so clearing `deferred_vars` makes a body `Store` to it
+        // assign rather than declare a shadowing `var` that would freeze the counter.
         let mut deferred_for_init_local: Option<naga::Handle<naga::LocalVariable>> = None;
         if let Some((pointer, value)) = init {
             if let naga::Expression::LocalVariable(lh) = ctx.exprs[pointer] {
@@ -1914,8 +1822,6 @@ impl<'a> Generator<'a> {
         } else if let Some(lh) = absorbed {
             match ctx.func.local_variables[lh].init {
                 Some(value) => self.emit_for_init_var(lh, value, ctx)?,
-                // No explicit init (WGSL zero-initialises): the shorter of
-                // `var name:type` / `var name=0i`.
                 None => {
                     self.out.push_str("var ");
                     self.out.push_str(&ctx.local_names[&lh]);
@@ -1957,7 +1863,6 @@ impl<'a> Generator<'a> {
 
         self.push_for_sep();
 
-        // Update clause.
         if let Some(stmt) = update_stmt {
             let mut update_old_bindings: Vec<(naga::Handle<naga::Expression>, Option<String>)> =
                 Vec::new();
@@ -1981,10 +1886,8 @@ impl<'a> Generator<'a> {
         self.out.push(')');
         self.open_brace();
 
-        // The header rendered the guard / update cones inline, bypassing the
-        // `Emit` -> `let` path; decrement their children's ref counts so values
-        // shared with the body (e.g. load_dedup'd loads) are inlined rather
-        // than bound to dead `let`s.
+        // The header rendered the guard and update cones inline: drop their children's uses, so a
+        // value shared with the body is inlined, not bound to a dead `let`.
         for s in &body_stmts[..guard_idx] {
             if let naga::Statement::Emit(range) = s {
                 for h in range.clone() {
@@ -2018,17 +1921,20 @@ impl<'a> Generator<'a> {
             })
             .collect();
 
-        // naga wraps the user's for-body in a `Statement::Block`; when it is
-        // the only non-`Emit` statement, emit its contents directly to avoid
-        // `for(...){{body}}`.
+        // naga wraps a `for` body in a `Block`; as the only non-`Emit` statement it prints
+        // unwrapped, not `for(..){{body}}`.
         let mut non_emit: Vec<usize> = Vec::new();
         for (k, s) in remaining.iter().enumerate() {
             if !matches!(s, naga::Statement::Emit(_)) {
                 non_emit.push(k);
             }
         }
-        // The body is its own scope; leading Emits bind here too.
+        // The body is its own scope; leading Emits bind here too, except what
+        // the header rendered.
         let hazard_mark = ctx.const_hazard_bindings.len();
+        for &h in header_cone.iter() {
+            ctx.for_header_values.insert(h);
+        }
         if non_emit.len() == 1
             && let naga::Statement::Block(inner) = remaining[non_emit[0]]
         {
@@ -2061,28 +1967,25 @@ impl<'a> Generator<'a> {
         Ok(true)
     }
 
-    /// `atomicStore(&p, v)` without terminator, shared by the statement and
-    /// for-update `Store` paths: assigning a scalar straight to `atomic<T>` is a
-    /// type error strict consumers reject.
+    /// `atomicStore(&p, v)` without the terminator: a plain store to `atomic<T>` is a type error
+    /// strict consumers reject.
     fn emit_atomic_store(
         &mut self,
         pointer: naga::Handle<naga::Expression>,
         value: naga::Handle<naga::Expression>,
-        atomic_scalar: naga::Scalar,
         ctx: &mut FunctionCtx<'a, '_>,
     ) -> Result<(), Error> {
         let sep = self.comma_sep();
         self.out.push_str("atomicStore(");
         self.push_pointer_operand(pointer, ctx)?;
         self.out.push_str(sep);
-        self.push_expr_for_atomic(value, atomic_scalar, ctx)?;
+        self.push_expr(value, ctx)?;
         self.out.push(')');
         Ok(())
     }
 
-    /// Pointer operand of the atomic builtins, `workgroupUniformLoad`,
-    /// `arrayLength` and `traceRay`: a `var`-rooted place needs `&`, a pointer
-    /// parameter is one already and `&p` on it is a type error.
+    /// A builtin's pointer operand: a variable-rooted place takes `&`, a pointer parameter is one
+    /// already (`&p` would be a type error).
     pub(super) fn emit_pointer_operand_into(
         &self,
         pointer: naga::Handle<naga::Expression>,
@@ -2099,11 +2002,9 @@ impl<'a> Generator<'a> {
 
     // MARK: Rendering into the output
 
-    /// [`Self::emit_expr_into`] the output, as every `push_` form below
-    /// does its emitter: expression emission takes `&self` and never reads
-    /// the output, so the output is lent to it and the text lands in place;
-    /// on an error the bytes rendered before it stay, discarded with the
-    /// whole text.
+    /// [`Self::emit_expr_into`] straight into the output, as each `push_` form below does for its
+    /// emitter: expression emission never reads the output, so it is lent out; bytes rendered
+    /// before an error stay, discarded with the whole text.
     pub(super) fn push_expr(
         &mut self,
         expr: naga::Handle<naga::Expression>,
@@ -2148,6 +2049,22 @@ impl<'a> Generator<'a> {
         result
     }
 
+    /// `expr` as a literal at `site`, else rendered where it stands.
+    pub(super) fn push_literal_or_expr(
+        &mut self,
+        expr: naga::Handle<naga::Expression>,
+        site: LiteralSite,
+        ctx: &mut FunctionCtx<'a, '_>,
+    ) -> Result<(), Error> {
+        if let Some(lit) = self.inline_scalar_literal(expr, ctx) {
+            let mut out = std::mem::take(&mut self.out);
+            self.push_literal_at(lit, site, &mut out);
+            self.out = out;
+            return Ok(());
+        }
+        self.push_expr(expr, ctx)
+    }
+
     fn push_expr_with_scalar_hint(
         &mut self,
         expr: naga::Handle<naga::Expression>,
@@ -2156,18 +2073,6 @@ impl<'a> Generator<'a> {
     ) -> Result<(), Error> {
         let mut out = std::mem::take(&mut self.out);
         let result = self.emit_expr_with_scalar_hint_into(expr, hint, ctx, &mut out);
-        self.out = out;
-        result
-    }
-
-    fn push_expr_for_atomic(
-        &mut self,
-        expr: naga::Handle<naga::Expression>,
-        target: naga::Scalar,
-        ctx: &mut FunctionCtx<'a, '_>,
-    ) -> Result<(), Error> {
-        let mut out = std::mem::take(&mut self.out);
-        let result = self.emit_expr_for_atomic_into(expr, target, ctx, &mut out);
         self.out = out;
         result
     }
@@ -2196,8 +2101,8 @@ impl<'a> Generator<'a> {
     ) -> Result<(), Error> {
         match stmt {
             naga::Statement::Store { pointer, value } => {
-                if let Some(atomic_scalar) = self.atomic_scalar_for_expr(*pointer, ctx) {
-                    self.emit_atomic_store(*pointer, *value, atomic_scalar, ctx)?;
+                if self.atomic_scalar_for_expr(*pointer, ctx).is_some() {
+                    self.emit_atomic_store(*pointer, *value, ctx)?;
                 } else {
                     self.emit_assignment(*pointer, *value, ctx)?;
                 }
@@ -2218,10 +2123,9 @@ impl<'a> Generator<'a> {
             } => self.emit_image_store(*image, *coordinate, *array_index, *value, ctx)?,
             _ => {
                 return Err(Error::Emit(format!(
-                    "unsupported statement in for-loop update clause \
-                     in function '{}': {}",
-                    ctx.display_name,
+                    "unsupported for-loop update {} in function '{}'",
                     statement_kind(stmt),
+                    ctx.display_name,
                 )));
             }
         }
@@ -2271,9 +2175,8 @@ impl<'a> Generator<'a> {
         None
     }
 
-    /// WGSL `*` is commutative for scalar and component-wise products but not
-    /// for linear-algebra ones (`mat*mat`, `mat*vec`, `vec*mat`), where swapping
-    /// operands computes the transposed product.
+    /// `*` commutes except as a linear-algebra product (`mat*mat`, `mat*vec`, `vec*mat`), where
+    /// swapping the operands transposes the product.
     fn multiply_is_commutative(
         &self,
         left: naga::Handle<naga::Expression>,
@@ -2290,10 +2193,8 @@ impl<'a> Generator<'a> {
         !((l_mat && (r_mat || r_vec)) || (r_mat && l_vec))
     }
 
-    /// `++` / `--` for `lhs += 1` / `lhs -= 1` on a concrete 32-bit integer
-    /// scalar, one byte shorter than the compound form; WGSL allows them only on
-    /// integer scalar references, so floats, vectors, bools and 64-bit integers
-    /// keep `+= 1`.  `value` is the `Store`'s binary, typed as the lvalue.
+    /// `++`/`--` for `+= 1`/`-= 1` on an `i32` or `u32` scalar, which WGSL increments (64-bit
+    /// integers keep `+= 1`); `value` is the `Store`'s binary, typed as the lvalue.
     fn try_increment(
         &self,
         cop: &str,
@@ -2329,8 +2230,7 @@ impl<'a> Generator<'a> {
         .then_some(token)
     }
 
-    /// Compound-assignment right-hand side, with splat elision for a Splat /
-    /// splat-Compose operand under an arithmetic operator.
+    /// A compound assignment's right side, a splat eliding to its scalar under arithmetic.
     fn push_compound_assign_rhs(
         &mut self,
         cop: &str,
@@ -2348,10 +2248,8 @@ impl<'a> Generator<'a> {
         self.push_expr(other, ctx)
     }
 
-    /// Emit a call statement, binding its result only when something reads it:
-    /// a never-read result or no result handle emits the bare `<call>;`; a
-    /// single-use result in an inline-safe zone (`inlineable_calls`) stashes the
-    /// call text for emission at the use site; otherwise `let <name> = <call>;`.
+    /// A call statement: `<call>;` when nothing reads the result, the text stashed for its use when
+    /// `inlineable_calls` holds it, else `let <name>=<call>;`.
     fn emit_call_result(
         &mut self,
         call: &str,
@@ -2359,19 +2257,15 @@ impl<'a> Generator<'a> {
         ctx: &mut FunctionCtx<'a, '_>,
     ) {
         if let Some(handle) = result {
-            // ref_count 0 means unread (only genuine uses bump a Call/Atomic
-            // result, never its producing statement): keep the side effect, an
-            // impure call cannot be DCE'd, but drop the dead `let`.
+            // Unread (only uses count a statement result): keep the call, drop the `let`.
             if ctx.ref_counts[handle.index()] == 0 {
                 self.out.push_str(call);
                 self.out.push(';');
                 return;
             }
             if ctx.inlineable_calls.contains(handle) {
-                // Stash only within the depth budget: past it the text would
-                // keep nesting at its consumer, and tint's parser limit rejects
-                // what naga's re-parse accepts, so the self-check cannot catch
-                // it; a binding renders as a leaf and resets the chain.
+                // Stash only within the depth budget: tint's parser limit rejects what naga's
+                // self-check accepts, and a binding renders as a leaf, resetting the chain.
                 if ctx
                     .stashed_call_depth
                     .get(handle)
@@ -2414,116 +2308,12 @@ impl<'a> Generator<'a> {
             _ => None,
         }
     }
-
-    fn emit_expr_for_atomic_into(
-        &self,
-        expr: naga::Handle<naga::Expression>,
-        target: naga::Scalar,
-        ctx: &mut FunctionCtx<'a, '_>,
-        out: &mut String,
-    ) -> Result<(), Error> {
-        use naga::Expression as E;
-        use naga::Literal as L;
-
-        let literal = match &ctx.exprs[expr] {
-            E::Literal(lit) => Some(*lit),
-            E::Constant(h) => {
-                let c = &self.module.constants[*h];
-                if c.name.is_none() {
-                    if let E::Literal(lit) = self.module.global_expressions[c.init] {
-                        Some(lit)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-
-        if let Some(lit) = literal {
-            let forced = match (lit, target.kind, target.width) {
-                (L::U32(v), naga::ScalarKind::Uint, 4) => Some(format!("{v}u")),
-                (L::U64(v), naga::ScalarKind::Uint, 8) => Some(format!("{v}lu")),
-                (L::I32(v), naga::ScalarKind::Sint, 4) => Some(format!("{v}i")),
-                (L::I64(v), naga::ScalarKind::Sint, 8) => Some(format!("{v}li")),
-                (L::AbstractInt(v), naga::ScalarKind::Sint, 4) => Some(format!("{v}i")),
-                (L::AbstractInt(v), naga::ScalarKind::Uint, 4) => Some(format!("{v}u")),
-                (L::AbstractInt(v), naga::ScalarKind::Sint, 8) => Some(format!("{v}li")),
-                (L::AbstractInt(v), naga::ScalarKind::Uint, 8) => Some(format!("{v}lu")),
-                _ => None,
-            };
-            if let Some(v) = forced {
-                out.push_str(&v);
-                return Ok(());
-            }
-        }
-
-        self.emit_expr_into(expr, ctx, out)
-    }
-
-    fn image_atomic_scalar_for_expr(
-        &self,
-        expr: naga::Handle<naga::Expression>,
-        ctx: &FunctionCtx<'a, '_>,
-    ) -> Option<naga::Scalar> {
-        fn resolve_global_image(
-            expr: naga::Handle<naga::Expression>,
-            exprs: &naga::Arena<naga::Expression>,
-        ) -> Option<naga::Handle<naga::GlobalVariable>> {
-            match exprs[expr] {
-                naga::Expression::GlobalVariable(h) => Some(h),
-                naga::Expression::Access { base, .. }
-                | naga::Expression::AccessIndex { base, .. } => resolve_global_image(base, exprs),
-                _ => None,
-            }
-        }
-
-        let image_inner = if let Some(gh) = resolve_global_image(expr, ctx.exprs) {
-            &self.module.types[self.module.global_variables[gh].ty].inner
-        } else {
-            let inner = ctx.ty(expr).inner_with(&self.module.types);
-            match inner {
-                naga::TypeInner::Image { .. } => inner,
-                naga::TypeInner::Pointer { base, .. } => &self.module.types[*base].inner,
-                _ => return None,
-            }
-        };
-
-        let naga::TypeInner::Image {
-            class: naga::ImageClass::Storage { format, .. },
-            ..
-        } = image_inner
-        else {
-            return None;
-        };
-
-        use naga::StorageFormat as F;
-        match format {
-            F::R64Uint => Some(naga::Scalar {
-                kind: naga::ScalarKind::Uint,
-                width: 8,
-            }),
-            F::R32Uint | F::Rg32Uint | F::Rgba32Uint => Some(naga::Scalar {
-                kind: naga::ScalarKind::Uint,
-                width: 4,
-            }),
-            F::R32Sint | F::Rg32Sint | F::Rgba32Sint => Some(naga::Scalar {
-                kind: naga::ScalarKind::Sint,
-                width: 4,
-            }),
-            _ => None,
-        }
-    }
 }
 
 // MARK: Statement-level helpers
 
-/// WGSL compound-assignment token for a binary operator plus whether it is
-/// commutative, i.e. whether `lhs = rhs <op> lhs` may fold by matching the
-/// right operand (`Multiply` is flagged commutative; the caller excludes
-/// matrix products).  `None` when the operator has no compound form.
+/// The compound-assignment token of `op` and whether `lhs = rhs <op> lhs` may fold too (the caller
+/// excludes matrix products from `Multiply`); `None` without a compound form.
 fn compound_assign_info(op: naga::BinaryOperator) -> Option<(&'static str, bool)> {
     use naga::BinaryOperator as B;
     match op {
@@ -2541,8 +2331,7 @@ fn compound_assign_info(op: naga::BinaryOperator) -> Option<(&'static str, bool)
     }
 }
 
-/// `true` when two pointer expressions walk identically through `Access` /
-/// `AccessIndex` chains from the same root (global, local or argument).
+/// Whether two pointers walk the same `Access`/`AccessIndex` chain from the same root.
 fn ptrs_structurally_equal(
     a: naga::Handle<naga::Expression>,
     b: naga::Handle<naga::Expression>,
@@ -2590,7 +2379,6 @@ fn ptrs_structurally_equal(
     }
 }
 
-/// WGSL built-in name for a `(SubgroupOperation, CollectiveOperation)` pair.
 fn subgroup_collective_name(
     op: naga::SubgroupOperation,
     collective_op: naga::CollectiveOperation,
@@ -2618,7 +2406,6 @@ fn subgroup_collective_name(
     }
 }
 
-/// WGSL built-in name and optional index operand for a subgroup `GatherMode`.
 fn subgroup_gather_name_and_index(
     mode: &naga::GatherMode,
 ) -> (&'static str, Option<naga::Handle<naga::Expression>>) {
