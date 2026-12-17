@@ -45,8 +45,9 @@
   >
     <span
       class="text-[11px] font-medium text-slate-400 uppercase tracking-wider"
-      >Output</span
     >
+      Output
+    </span>
     {#if value}
       <div class="flex gap-1">
         <button
@@ -144,9 +145,9 @@
         class:whitespace-pre-wrap={wrap}
         class:break-all={wrap}>{value}</pre>
     {:else}
-      <span class="text-slate-600" data-placeholder
-        >{loading ? "Minifying..." : "Minified output appears here"}</span
-      >
+      <span class="text-slate-600" data-placeholder>
+        {loading ? "Minifying..." : "Minified output appears here"}
+      </span>
     {/if}
   </div>
 </div>

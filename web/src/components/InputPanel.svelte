@@ -196,8 +196,9 @@
   >
     <span
       class="text-[11px] font-medium text-slate-400 uppercase tracking-wider"
-      >Input</span
     >
+      Input
+    </span>
   </div>
 
   <div class="flex-1 overflow-auto min-h-0 min-w-0 code-panel">

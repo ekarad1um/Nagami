@@ -24,9 +24,9 @@
 >
   <div class="flex items-center gap-2">
     <span class="text-emerald-400 text-lg font-bold select-none">◆</span>
-    <span class="text-sm font-semibold text-slate-100 tracking-tight"
-      >Nagami<span class="text-emerald-400">[n]</span></span
-    >
+    <span class="text-sm font-semibold text-slate-100 tracking-tight">
+      Nagami<span class="text-emerald-400">[n]</span>
+    </span>
   </div>
 
   <div class="flex items-center gap-3">
