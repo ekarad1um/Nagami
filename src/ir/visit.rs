@@ -165,7 +165,7 @@ fn visit_expression_children_dyn(
                 visit(*a);
             }
         }
-        E::As { expr: e, .. } => visit(*e),
+        E::As { expr: e, .. } | E::Bitcast { expr: e, .. } => visit(*e),
         E::ArrayLength(e) => visit(*e),
         E::ImageSample {
             image,
@@ -229,6 +229,7 @@ fn visit_expression_children_dyn(
         }
         E::RayQueryVertexPositions { query, .. } => visit(*query),
         E::RayQueryGetIntersection { query, .. } => visit(*query),
+        E::HitObjectQuery { hit_object, .. } => visit(*hit_object),
         E::CooperativeLoad { data, .. } => {
             visit(data.pointer);
             visit(data.stride);
@@ -387,7 +388,7 @@ pub fn try_map_expression_handles_in_place(
                 *value = remap(*value)?;
             }
         }
-        naga::Expression::As { expr, .. } => {
+        naga::Expression::As { expr, .. } | naga::Expression::Bitcast { expr, .. } => {
             *expr = remap(*expr)?;
         }
         naga::Expression::ArrayLength(handle) => {
@@ -398,6 +399,9 @@ pub fn try_map_expression_handles_in_place(
         }
         naga::Expression::RayQueryGetIntersection { query, .. } => {
             *query = remap(*query)?;
+        }
+        naga::Expression::HitObjectQuery { hit_object, .. } => {
+            *hit_object = remap(*hit_object)?;
         }
         naga::Expression::CooperativeLoad { data, .. } => {
             data.pointer = remap(data.pointer)?;
@@ -490,7 +494,9 @@ fn map_ray_query_function_handles(
         naga::RayQueryFunction::GenerateIntersection { hit_t } => {
             *hit_t = remap(*hit_t);
         }
-        naga::RayQueryFunction::ConfirmIntersection | naga::RayQueryFunction::Terminate => {}
+        naga::RayQueryFunction::ConfirmIntersection
+        | naga::RayQueryFunction::Terminate
+        | naga::RayQueryFunction::Begin => {}
     }
 }
 
@@ -507,6 +513,37 @@ fn map_ray_pipeline_function_handles(
             *acceleration_structure = remap(*acceleration_structure);
             *descriptor = remap(*descriptor);
             *payload = remap(*payload);
+        }
+        naga::RayPipelineFunction::ReorderThread { hint, bits } => {
+            *hint = remap(*hint);
+            *bits = remap(*bits);
+        }
+    }
+}
+
+fn map_hit_object_function_handles(
+    fun: &mut naga::HitObjectFunction,
+    remap: &mut dyn FnMut(naga::Handle<naga::Expression>) -> naga::Handle<naga::Expression>,
+) {
+    match fun {
+        naga::HitObjectFunction::TraceRay {
+            acceleration_structure,
+            descriptor,
+            payload,
+        } => {
+            *acceleration_structure = remap(*acceleration_structure);
+            *descriptor = remap(*descriptor);
+            *payload = remap(*payload);
+        }
+        naga::HitObjectFunction::RecordMiss { descriptor } => *descriptor = remap(*descriptor),
+        naga::HitObjectFunction::RecordFromQuery { query } => *query = remap(*query),
+        naga::HitObjectFunction::RecordEmpty => {}
+        naga::HitObjectFunction::ExecuteShader { payload } => *payload = remap(*payload),
+        naga::HitObjectFunction::Reorder { hint } => {
+            if let Some(naga::ReorderHint { hint, bits }) = hint {
+                *hint = remap(*hint);
+                *bits = remap(*bits);
+            }
         }
     }
 }
@@ -614,10 +651,25 @@ pub fn remap_statement_handles(
         naga::Statement::RayPipelineFunction(fun) => {
             map_ray_pipeline_function_handles(fun, remap);
         }
+        naga::Statement::HitObject { hit_object, fun } => {
+            *hit_object = remap(*hit_object);
+            map_hit_object_function_handles(fun, remap);
+        }
         naga::Statement::SubgroupBallot { result, predicate } => {
             *result = remap(*result);
             if let Some(handle) = predicate {
                 *handle = remap(*handle);
+            }
+        }
+        naga::Statement::SubgroupBallotFindBit {
+            argument, result, ..
+        } => {
+            *argument = remap(*argument);
+            *result = remap(*result);
+        }
+        naga::Statement::DebugPrintf { arguments, .. } => {
+            for argument in arguments {
+                *argument = remap(*argument);
             }
         }
         naga::Statement::SubgroupGather {
@@ -655,7 +707,8 @@ pub(crate) enum Slot {
     Result,
     /// A pointer the statement may write through: `Store` / `Atomic` pointers, every `Call`
     /// argument (a pointer parameter lets the callee write the pointee), `traceRay`'s payload, a
-    /// cooperative store's destination, and the ray-query object.
+    /// cooperative store's destination, the ray-query object, and every pointer of a hit-object
+    /// statement (its object, payload and recorded query), coarsely.
     WritePointer,
 }
 
@@ -790,25 +843,76 @@ fn walk_statement_fields(
                 }
                 naga::RayQueryFunction::Proceed { result } => v(*result, Slot::Result),
                 naga::RayQueryFunction::GenerateIntersection { hit_t } => v(*hit_t, Slot::Operand),
-                naga::RayQueryFunction::ConfirmIntersection | naga::RayQueryFunction::Terminate => {
-                }
+                naga::RayQueryFunction::ConfirmIntersection
+                | naga::RayQueryFunction::Terminate
+                | naga::RayQueryFunction::Begin => {}
             }
         }
-        naga::Statement::RayPipelineFunction(fun) => {
-            let naga::RayPipelineFunction::TraceRay {
+        naga::Statement::RayPipelineFunction(fun) => match fun {
+            naga::RayPipelineFunction::TraceRay {
                 acceleration_structure,
                 descriptor,
                 payload,
-            } = fun;
-            v(*acceleration_structure, Slot::Operand);
-            v(*descriptor, Slot::Operand);
-            v(*payload, Slot::Operand);
-            v(*payload, Slot::WritePointer);
+            } => {
+                v(*acceleration_structure, Slot::Operand);
+                v(*descriptor, Slot::Operand);
+                v(*payload, Slot::Operand);
+                v(*payload, Slot::WritePointer);
+            }
+            naga::RayPipelineFunction::ReorderThread { hint, bits } => {
+                v(*hint, Slot::Operand);
+                v(*bits, Slot::Operand);
+            }
+        },
+        naga::Statement::HitObject { hit_object, fun } => {
+            v(*hit_object, Slot::Operand);
+            v(*hit_object, Slot::WritePointer);
+            match fun {
+                naga::HitObjectFunction::TraceRay {
+                    acceleration_structure,
+                    descriptor,
+                    payload,
+                } => {
+                    v(*acceleration_structure, Slot::Operand);
+                    v(*descriptor, Slot::Operand);
+                    v(*payload, Slot::Operand);
+                    v(*payload, Slot::WritePointer);
+                }
+                naga::HitObjectFunction::RecordMiss { descriptor } => {
+                    v(*descriptor, Slot::Operand);
+                }
+                naga::HitObjectFunction::RecordFromQuery { query } => {
+                    v(*query, Slot::Operand);
+                    v(*query, Slot::WritePointer);
+                }
+                naga::HitObjectFunction::RecordEmpty => {}
+                naga::HitObjectFunction::ExecuteShader { payload } => {
+                    v(*payload, Slot::Operand);
+                    v(*payload, Slot::WritePointer);
+                }
+                naga::HitObjectFunction::Reorder { hint } => {
+                    if let Some(naga::ReorderHint { hint, bits }) = hint {
+                        v(*hint, Slot::Operand);
+                        v(*bits, Slot::Operand);
+                    }
+                }
+            }
         }
         naga::Statement::SubgroupBallot { result, predicate } => {
             v(*result, Slot::Result);
             if let Some(handle) = predicate {
                 v(*handle, Slot::Operand);
+            }
+        }
+        naga::Statement::SubgroupBallotFindBit {
+            argument, result, ..
+        } => {
+            v(*argument, Slot::Operand);
+            v(*result, Slot::Result);
+        }
+        naga::Statement::DebugPrintf { arguments, .. } => {
+            for &argument in arguments {
+                v(argument, Slot::Operand);
             }
         }
         naga::Statement::SubgroupGather {
@@ -1088,6 +1192,9 @@ pub fn nested_blocks(stmt: &naga::Statement) -> NestedBlocks<'_> {
         | naga::Statement::SubgroupBallot { .. }
         | naga::Statement::SubgroupGather { .. }
         | naga::Statement::SubgroupCollectiveOperation { .. }
+        | naga::Statement::SubgroupBallotFindBit { .. }
+        | naga::Statement::HitObject { .. }
+        | naga::Statement::DebugPrintf { .. }
         | naga::Statement::CooperativeStore { .. } => NestedBlocks::None,
     }
 }
@@ -1121,6 +1228,9 @@ pub fn nested_blocks_mut(stmt: &mut naga::Statement) -> NestedBlocksMut<'_> {
         | naga::Statement::SubgroupBallot { .. }
         | naga::Statement::SubgroupGather { .. }
         | naga::Statement::SubgroupCollectiveOperation { .. }
+        | naga::Statement::SubgroupBallotFindBit { .. }
+        | naga::Statement::HitObject { .. }
+        | naga::Statement::DebugPrintf { .. }
         | naga::Statement::CooperativeStore { .. } => NestedBlocksMut::None,
     }
 }
@@ -1133,10 +1243,14 @@ pub fn nested_blocks_mut(stmt: &mut naga::Statement) -> NestedBlocksMut<'_> {
 /// `Expression`. When a naga upgrade breaks it: add the variant here (or its class there), audit
 /// every wildcard arm on `Statement` / `Expression` in the passes and the generator (this file's
 /// walkers first) for handles, effects or nested blocks, and extend the generator if the variant
-/// reaches emission. Also re-check the validator rules the generator relies on in place of code,
-/// which no build error flags: no abstract literal in a validated arena (`WidthError::Abstract`),
-/// image atomics limited to add / and / xor / or / min / max (`InvalidImageAtomicFunction`), and
-/// a depth comparison sampled at level `Auto` or `Zero` only (`InvalidDepthSampleLevel`).
+/// reaches emission. Also re-check what no build error flags: the validator rules the passes and
+/// the generator rely on in place of code (no abstract literal in a validated arena,
+/// `WidthError::Abstract`; image atomics limited to add / and / xor / or / min / max,
+/// `InvalidImageAtomicFunction`; a depth comparison sampled at level `Auto` or `Zero` only,
+/// `InvalidDepthSampleLevel`; a `Bitcast` between numeric scalars or vectors of one byte size,
+/// `InvalidBitcast`), any new validator rule on IR a pass builds (no store to, nor zero value
+/// of, an opaque handle), and any builtin `ConstantEvaluator` newly folds, which no `let` then
+/// keeps runtime in a failable slot.
 #[allow(dead_code)]
 fn naga_variant_tripwire(
     statement: &naga::Statement,
@@ -1153,15 +1267,17 @@ fn naga_variant_tripwire(
         S::RayQuery { .. } | S::RayPipelineFunction { .. } => {}
         S::SubgroupBallot { .. }
         | S::SubgroupGather { .. }
-        | S::SubgroupCollectiveOperation { .. } => {}
+        | S::SubgroupCollectiveOperation { .. }
+        | S::SubgroupBallotFindBit { .. } => {}
         S::CooperativeStore { .. } => {}
+        S::HitObject { .. } | S::DebugPrintf { .. } => {}
     }
     match type_inner {
         T::Scalar(_) | T::Vector { .. } | T::Matrix { .. } | T::CooperativeMatrix { .. } => {}
         T::Atomic(_) | T::Pointer { .. } | T::ValuePointer { .. } => {}
         T::Array { .. } | T::Struct { .. } => {}
         T::Image { .. } | T::Sampler { .. } => {}
-        T::AccelerationStructure { .. } | T::RayQuery { .. } => {}
+        T::AccelerationStructure { .. } | T::RayQuery { .. } | T::HitObject => {}
         T::BindingArray { .. } => {}
     }
     match literal {
@@ -1303,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn write_pointers_are_the_store_atomic_call_and_query_operands() {
+    fn write_pointers_are_the_store_call_query_and_hit_object_operands() {
         let (arena, h) = dummy_handles();
         let _ = arena;
         let mut seen = Vec::new();
@@ -1325,12 +1441,28 @@ mod tests {
                 value: h,
             },
             naga::Statement::Return { value: Some(h) },
+            naga::Statement::RayQuery {
+                query: h,
+                fun: naga::RayQueryFunction::Begin,
+            },
+            naga::Statement::HitObject {
+                hit_object: h,
+                fun: naga::HitObjectFunction::RecordFromQuery { query: h },
+            },
+            naga::Statement::RayPipelineFunction(naga::RayPipelineFunction::ReorderThread {
+                hint: h,
+                bits: h,
+            }),
+            naga::Statement::DebugPrintf {
+                format: String::new(),
+                arguments: vec![h],
+            },
         ] {
             let mut n = 0;
             visit_statement_write_pointers(&stmt, &mut |_| n += 1);
             seen.push(n);
         }
-        assert_eq!(seen, [1, 2, 0, 0]);
+        assert_eq!(seen, [1, 2, 0, 0, 1, 2, 0, 0]);
     }
 
     #[test]

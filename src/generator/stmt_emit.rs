@@ -1119,15 +1119,23 @@ impl<'a> Generator<'a> {
                     self.push_pointer_operand(*payload, ctx)?;
                     self.out.push_str(");");
                 }
+                naga::RayPipelineFunction::ReorderThread { .. } => {
+                    return Err(unsupported_statement("reorderThread", ctx));
+                }
             },
             S::RayQuery { query, fun } => self.generate_ray_query_stmt(query, fun, ctx)?,
+            // `run` ships input using the experimental wgpu-only extensions (hit objects and
+            // `reorderThread`, `debugPrintf`) before any pass, and `subgroupBallotFindLSB` / `MSB`
+            // reach the IR from SPIR-V or GLSL alone.
+            S::HitObject { .. } => return Err(unsupported_statement("hit-object operation", ctx)),
+            S::SubgroupBallotFindBit { .. } => {
+                return Err(unsupported_statement("subgroup ballot bit search", ctx));
+            }
+            S::DebugPrintf { .. } => return Err(unsupported_statement("debugPrintf", ctx)),
             // The fallback fails too: its enable detection scans `module.types`, which never holds
             // the store's inline type, so `enable wgpu_cooperative_matrix;` goes missing.
             S::CooperativeStore { .. } => {
-                return Err(Error::Emit(format!(
-                    "unsupported cooperative-matrix store in function '{}'",
-                    ctx.display_name,
-                )));
+                return Err(unsupported_statement("cooperative-matrix store", ctx));
             }
         }
         Ok(())
@@ -1495,6 +1503,20 @@ impl<'a> Generator<'a> {
                 self.out.push_str("rayQueryTerminate(&");
                 self.out.push_str(&query_text);
                 self.out.push_str(");");
+            }
+            // The reset of a query declared in a loop, which WGSL spells only as that
+            // declaration: the local's `var` defers to it, and where a reference outside the
+            // block forbids that, the reset has no text.
+            naga::RayQueryFunction::Begin => {
+                let lh = match ctx.exprs[*query] {
+                    naga::Expression::LocalVariable(lh) if ctx.deferred_vars[lh.index()] => lh,
+                    _ => return Err(unsupported_statement("ray-query reset", ctx)),
+                };
+                ctx.deferred_vars[lh.index()] = false;
+                self.out.push_str("var ");
+                self.out.push_str(&query_text);
+                self.emit_zero_init_tail(ctx.func.local_variables[lh].ty, ctx)?;
+                self.out.push(';');
             }
         }
         Ok(())
@@ -2421,4 +2443,13 @@ fn subgroup_gather_name_and_index(
         naga::GatherMode::QuadSwap(naga::Direction::Y) => ("quadSwapY", None),
         naga::GatherMode::QuadSwap(naga::Direction::Diagonal) => ("quadSwapDiagonal", None),
     }
+}
+
+/// The generator's refusal of a statement it has no spelling for, which hands the module to
+/// [`crate::run`]'s fallback ladder.
+fn unsupported_statement(what: &str, ctx: &FunctionCtx<'_, '_>) -> Error {
+    Error::Emit(format!(
+        "unsupported {what} in function '{}'",
+        ctx.display_name
+    ))
 }

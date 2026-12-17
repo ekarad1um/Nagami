@@ -316,7 +316,7 @@ impl Shape {
 }
 
 /// Per handle of `arena`, the marks ([`FLAT_ACCESS`], [`FLAT_RAW`]) of the evaluations that
-/// naga 30.0.1 gets wrong on a nested lane and a vector `Compose` there reaches, directly or
+/// naga 31.0.1 gets wrong on a nested lane and a vector `Compose` there reaches, directly or
 /// through the operators, conversions, constructors and composite indexing that carry the
 /// nesting; a marked `Compose` spells scalar lanes. Only a const-expression cone
 /// ([`crate::analysis::ExprClass::CONST_CONE`], overrides included) is marked: naga evaluates it

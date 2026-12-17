@@ -41,9 +41,7 @@ const RESERVED_SORTED: [&str; RESERVED_SORTED_LEN] = {
     while k < RESERVED_SORTED_LEN {
         let mut m = k;
         while m > 0 && const_str_lt(arr[m], arr[m - 1]) {
-            let tmp = arr[m];
-            arr[m] = arr[m - 1];
-            arr[m - 1] = tmp;
+            arr.swap(m, m - 1);
             m -= 1;
         }
         k += 1;

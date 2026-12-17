@@ -177,7 +177,7 @@ pub(super) fn ensure_bare_float(s: String) -> String {
 }
 
 /// `Debug` keeps a whole number's `.0`, which survives
-/// [`compact_float_literal_token`] as `1.lf`; naga rejects `1lf`.  `v` must
+/// [`compact_float_literal_token`] as `1.lf`; naga rejects `1lf`. `v` must
 /// already be rounded.
 fn fmt_f64_debug(v: f64) -> String {
     format!("{v:?}")
@@ -552,7 +552,7 @@ fn scalar_short_suffix(kind: naga::ScalarKind, width: u8) -> Option<&'static str
     }
 }
 
-/// Typed zero literal (`0u`, `0f`, `false`).  The abstract kinds map to
+/// Typed zero literal (`0u`, `0f`, `false`). The abstract kinds map to
 /// `0` / `0.0` so an unconcretised literal still round-trips as its kind.
 pub(super) fn scalar_zero(kind: naga::ScalarKind, width: u8) -> &'static str {
     match (kind, width) {
@@ -812,6 +812,7 @@ pub(super) fn expression_kind(expression: &naga::Expression) -> &'static str {
         E::Relational { .. } => "Relational",
         E::Math { .. } => "Math",
         E::As { .. } => "As",
+        E::Bitcast { .. } => "Bitcast",
         E::CallResult(_) => "CallResult",
         E::AtomicResult { .. } => "AtomicResult",
         E::WorkGroupUniformLoadResult { .. } => "WorkGroupUniformLoadResult",
@@ -819,6 +820,7 @@ pub(super) fn expression_kind(expression: &naga::Expression) -> &'static str {
         E::RayQueryProceedResult => "RayQueryProceedResult",
         E::RayQueryGetIntersection { .. } => "RayQueryGetIntersection",
         E::RayQueryVertexPositions { .. } => "RayQueryVertexPositions",
+        E::HitObjectQuery { .. } => "HitObjectQuery",
         E::SubgroupBallotResult => "SubgroupBallotResult",
         E::SubgroupOperationResult { .. } => "SubgroupOperationResult",
         E::CooperativeLoad { .. } => "CooperativeLoad",
@@ -851,7 +853,10 @@ pub(super) fn statement_kind(statement: &naga::Statement) -> &'static str {
         S::SubgroupBallot { .. } => "SubgroupBallot",
         S::SubgroupGather { .. } => "SubgroupGather",
         S::SubgroupCollectiveOperation { .. } => "SubgroupCollectiveOperation",
+        S::SubgroupBallotFindBit { .. } => "SubgroupBallotFindBit",
         S::CooperativeStore { .. } => "CooperativeStore",
+        S::HitObject { .. } => "HitObject",
+        S::DebugPrintf { .. } => "DebugPrintf",
     }
 }
 
@@ -870,6 +875,7 @@ pub(crate) fn type_inner_kind(inner: &naga::TypeInner) -> &'static str {
         T::Sampler { .. } => "Sampler",
         T::AccelerationStructure { .. } => "AccelerationStructure",
         T::RayQuery { .. } => "RayQuery",
+        T::HitObject => "HitObject",
         T::BindingArray { .. } => "BindingArray",
         T::CooperativeMatrix { .. } => "CooperativeMatrix",
     }
@@ -1051,6 +1057,7 @@ pub(super) fn builtin_name(bi: naga::BuiltIn) -> Result<&'static str, Error> {
         naga::BuiltIn::ObjectToWorld => "object_to_world",
         naga::BuiltIn::WorldToObject => "world_to_object",
         naga::BuiltIn::HitKind => "hit_kind",
+        naga::BuiltIn::HitBarycentrics => "hit_barycentrics",
     })
 }
 

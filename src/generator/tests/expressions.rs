@@ -105,7 +105,7 @@ fn struct_field_access_roundtrip() {
     assert_valid_wgsl(&out);
 }
 
-// MARK: bitcast / As expression
+// MARK: Bitcast expression
 
 #[test]
 fn bitcast_expression_roundtrip() {
@@ -289,7 +289,7 @@ fn negation_fallback_wraps_in_not() {
     assert_valid_wgsl(&out);
 }
 
-// MARK: Type cast (As with convert)
+// MARK: Type conversion (As)
 
 #[test]
 fn type_cast_roundtrip() {

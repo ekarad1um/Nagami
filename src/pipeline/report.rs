@@ -41,9 +41,10 @@ pub struct Report {
     pub converged: bool,
     /// Number of full pass sweeps executed, across the fixed-point stages.
     pub sweeps: usize,
-    /// Why the input shipped compacted (or verbatim, where naga's stand-in was larger) instead of
-    /// the pipeline's output, with each error behind it: naga rejecting the input, or the
-    /// failures that left the optimized IR no shippable text.
+    /// Why the input shipped compacted (or verbatim, where naga's stand-in was larger or the
+    /// text holds a string literal) instead of the pipeline's output, with each error behind it:
+    /// a construct nagami does not minify (a hit object, `reorderThread`, `debugPrintf`), naga
+    /// rejecting the input, or the failures that left the optimized IR no shippable text.
     pub bailout: Option<String>,
     /// Why naga's writer printed the module instead of nagami's generator: still IR-minified and
     /// renamed, but without the generator's spelling, so larger.  The CLI warns with it.

@@ -85,13 +85,16 @@ pub fn statement_result(stmt: &naga::Statement) -> Option<naga::Handle<naga::Exp
         S::WorkGroupUniformLoad { result, .. }
         | S::SubgroupBallot { result, .. }
         | S::SubgroupGather { result, .. }
-        | S::SubgroupCollectiveOperation { result, .. } => Some(*result),
+        | S::SubgroupCollectiveOperation { result, .. }
+        | S::SubgroupBallotFindBit { result, .. } => Some(*result),
         S::RayQuery {
             fun: naga::RayQueryFunction::Proceed { result },
             ..
         } => Some(*result),
         S::RayQuery { .. }
         | S::RayPipelineFunction(_)
+        | S::HitObject { .. }
+        | S::DebugPrintf { .. }
         | S::Emit(_)
         | S::Block(_)
         | S::If { .. }
@@ -364,9 +367,9 @@ pub(crate) fn const_sign_changes(
 
 /// The leaf bits of `expr`, none for a non-leaf, so a cone's bits are the OR over its nodes. A
 /// float `ZeroValue` is a zero and a `Constant` / `Override` hides its value, so both carry both
-/// bits. A conversion or unpacking that makes a float of integers (`f32(0u & 0xFFFFu)`,
-/// `unpack4x8snorm(p).x`) carries [`LEAF_FLOAT`], so a zero it computes is judged by evaluating
-/// the cone rather than missed.
+/// bits. A conversion, `bitcast` or unpacking that makes a float of integers
+/// (`f32(0u & 0xFFFFu)`, `unpack4x8snorm(p).x`) carries [`LEAF_FLOAT`], so a zero it computes is
+/// judged by evaluating the cone rather than missed.
 pub(crate) fn float_leaf_bits(
     expr: &naga::Expression,
     types: &naga::UniqueArena<naga::Type>,
@@ -384,9 +387,18 @@ pub(crate) fn float_leaf_bits(
             LEAF_FLOAT_ZERO | LEAF_FLOAT
         }
         naga::Expression::As {
-            kind: naga::ScalarKind::Float | naga::ScalarKind::AbstractFloat,
+            target:
+                naga::Scalar {
+                    kind: naga::ScalarKind::Float | naga::ScalarKind::AbstractFloat,
+                    ..
+                },
             ..
         } => LEAF_FLOAT,
+        naga::Expression::Bitcast { ty, .. }
+            if types[*ty].inner.scalar_kind() == Some(naga::ScalarKind::Float) =>
+        {
+            LEAF_FLOAT
+        }
         naga::Expression::Math {
             fun:
                 M::Unpack4x8snorm

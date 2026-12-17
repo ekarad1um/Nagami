@@ -299,7 +299,7 @@ fn folds_scalar_bitcast_of_literal() {
         !func
             .expressions
             .iter()
-            .any(|(_, e)| matches!(e, naga::Expression::As { convert: None, .. })),
+            .any(|(_, e)| matches!(e, naga::Expression::Bitcast { .. })),
         "the literal bitcast must fold away"
     );
     assert!(
@@ -307,6 +307,33 @@ fn folds_scalar_bitcast_of_literal() {
             .iter()
             .any(|(_, e)| matches!(e, naga::Expression::Literal(naga::Literal::I32(1)))),
         "sign / clamp above the bitcast must fold to 1"
+    );
+}
+
+/// A packing regroups bits across lanes (`bitcast<vec2<f16>>(u32)`): a lane-wise fold would read
+/// `0x3c003c00u` as one `f32`.
+#[test]
+fn keeps_packing_bitcast_of_literal() {
+    let src = r#"
+enable f16;
+@group(0) @binding(0) var<storage, read_write> out: vec2<f16>;
+@compute @workgroup_size(1) fn main() { out = bitcast<vec2<f16>>(0x3c003c00u); }
+"#;
+    let mut module = naga::front::wgsl::parse_str(src).expect("source should parse");
+    run_pass(&mut module);
+    let func = &module.entry_points[0].function;
+    assert!(
+        func.expressions
+            .iter()
+            .any(|(_, e)| matches!(e, naga::Expression::Bitcast { .. })),
+        "the packing bitcast must survive"
+    );
+    assert!(
+        !func
+            .expressions
+            .iter()
+            .any(|(_, e)| matches!(e, naga::Expression::Literal(naga::Literal::F32(_)))),
+        "no f32 may stand for two f16 lanes"
     );
 }
 

@@ -458,7 +458,10 @@ fn collect_nonstore_pointer_locals(
             | naga::Statement::CooperativeStore { .. }
             | naga::Statement::SubgroupBallot { .. }
             | naga::Statement::SubgroupGather { .. }
-            | naga::Statement::SubgroupCollectiveOperation { .. } => return,
+            | naga::Statement::SubgroupCollectiveOperation { .. }
+            | naga::Statement::SubgroupBallotFindBit { .. }
+            | naga::Statement::HitObject { .. }
+            | naga::Statement::DebugPrintf { .. } => return,
         };
         if let Some(local) = root_local_var(pointer, expressions) {
             used.insert(local);
@@ -1431,9 +1434,9 @@ fn collect_escaped_and_partially_stored(
                 partially_stored.insert(local);
             }
         }
-        // A callee (`Call`, `traceRay` payload) or the ray-query runtime
-        // may read or write through the pointer later; an atomic pointer
-        // lands here too but never roots at a function local.
+        // A callee (`Call`, `traceRay` payload) or the ray-query or hit-object
+        // runtime may read or write through the pointer later; an atomic
+        // pointer lands here too but never roots at a function local.
         other => visit_statement_write_pointers(other, &mut |p| {
             if let Some(local) = root_local_var(p, expressions) {
                 escaped.insert(local);
@@ -1907,8 +1910,10 @@ fn collect_escaped_locals(
                     }
                 }
             }
-            naga::Statement::RayPipelineFunction(fun) => {
-                let naga::RayPipelineFunction::TraceRay { payload, .. } = fun;
+            naga::Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
+                payload,
+                ..
+            }) => {
                 if let Some(local) = root_local_var(*payload, expressions) {
                     escaped.insert(local);
                 }

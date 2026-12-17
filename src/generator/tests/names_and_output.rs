@@ -368,6 +368,7 @@ fn no_extraction_for_short_or_rare_literal() {
 fn extracts_typed_only_f64_literal_at_lower_break_even() {
     // Three uses pay priced at the typed `123.456lf` they render, not at the bare `123.456`.
     let src = r#"
+            enable wgpu_f64;
             fn a() -> f64 { return 123.456lf; }
             fn b() -> f64 { return 123.456lf; }
             fn c() -> f64 { return 123.456lf; }
@@ -390,6 +391,7 @@ fn does_not_over_extract_bare_heavy_needs_typed_literal() {
     // Priced at the typed `1.5lf`, the five bare `1.5` would pay; distinct second lanes keep the
     // constructors from being one value.
     let src = r#"
+            enable wgpu_f64;
             fn a() -> vec2<f64> { return vec2<f64>(1.5lf, 2lf); }
             fn b() -> vec2<f64> { return vec2<f64>(1.5lf, 3lf); }
             fn c() -> vec2<f64> { return vec2<f64>(1.5lf, 4lf); }
@@ -650,6 +652,35 @@ fn multiple_deferred_vars() {
         out.contains("var x") && out.contains("var y"),
         "both vars should be deferred: {out}"
     );
+}
+
+/// A `for` header's update declares nothing: a local only a `continuing` stores declares at the
+/// body's top where no header takes it, as in a nested loop.
+#[test]
+fn a_store_in_a_continuing_declares_nothing() {
+    let out = compact(
+        r#"
+            @group(0) @binding(0) var<storage, read_write> buf: array<u32, 64>;
+            @compute @workgroup_size(1)
+            fn main() {
+                var t: u32;
+                for (var j = 0u; j < 2u; j++) {
+                    var i = j;
+                    loop {
+                        if i >= 10u { break; }
+                        buf[i] = 1u;
+                        i += 1u;
+                        continuing {
+                            t = i;
+                        }
+                    }
+                }
+            }
+        "#,
+    );
+    assert!(out.contains("fn main(){var t=0u;for("), "{out}");
+    assert!(out.contains(";t=i)"), "{out}");
+    assert_valid_wgsl(&out);
 }
 
 // MARK: Struct @size / @align layout attributes
@@ -966,6 +997,7 @@ fn typed_f64_and_f16_short_suffix_forms_round_trip() {
     // Re-parsed, so a naga grammar change trips here rather than in shipped output.
     let src = r#"
         enable f16;
+        enable wgpu_f64;
         @compute @workgroup_size(1)
         fn main() {
             var a: f64 = 1125899906842624.0lf;   // 2^50 -> 0x1p50lf

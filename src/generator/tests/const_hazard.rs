@@ -180,6 +180,26 @@ fn builtin_argument_rules_bind_the_checked_operand() {
     }
 }
 
+/// naga checks a constant pair against the operand's own bit width: a 16-bit operand binds what
+/// a 32-bit one keeps inline.
+#[test]
+fn a_bit_range_binds_by_the_operand_width() {
+    let int16 = |stmts: &str| minify(&format!("enable wgpu_int16;{}", body(stmts)));
+    let out = int16("let o = 4u; out[0] = u32(extractBits(i16(5), o, 16u)) + inp[1];");
+    let n = bound_name(&out, "4u");
+    assert!(
+        out.contains(&format!("extractBits(i16(5),{n},16)")),
+        "{out}"
+    );
+    let out = int16("let o = 8u; out[0] = u32(insertBits(u16(7), u16(3), o, 12u)) + inp[1];");
+    let n = bound_name(&out, "8u");
+    assert!(out.contains(&format!(",{n},12)")), "{out}");
+    let out = minify(&body(
+        "let c = 20u; out[0] = extractBits(5u, 0u, c) + inp[1];",
+    ));
+    assert!(out.contains("extractBits(5u,0,20)"), "{out}");
+}
+
 #[test]
 fn f16_conversion_out_of_range_binds() {
     let out = minify(

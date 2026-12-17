@@ -749,13 +749,14 @@ pub(crate) fn operand_is_static_error(
 
 /// Whether the const-expression at `root` holds a node naga's front-end evaluates that
 /// [`resolve_const_value`] may not: a vector-reducing builtin (`dot` included, which this
-/// evaluator declines on a NaN or overflow naga evaluates all the same), `any` / `all`, a
-/// composite `const`, a vector conversion. No `let` keeps such a cone runtime (naga's lowerer
-/// folds the initializer at the re-parse and its validator judges the literal), so a gate that
-/// cannot evaluate it must decline. The complement, where the generator's binding holds, is the
-/// `unimplemented` arm of naga's `ConstantEvaluator::math` (`modf`, `mix`, `transpose`,
-/// `pack*`, ...) plus `bitcast`; a naga upgrade that folds one of them ships a compacted module
-/// (the self-check catches it) until it is listed here.
+/// evaluator declines on a NaN or overflow naga evaluates all the same), a bit-field or geometric
+/// builtin it does not model (`extractBits`, `insertBits`, `faceForward`, `reflect`, `refract`),
+/// `any` / `all`, a composite `const`, a vector conversion. No `let` keeps such a cone runtime
+/// (naga's lowerer folds the initializer at the re-parse and its validator judges the literal),
+/// so a gate that cannot evaluate it must decline. The complement, where the generator's binding
+/// holds, is the `unimplemented` arm of naga's `ConstantEvaluator::math` (`modf`, `mix`,
+/// `transpose`, `pack*`, ...) plus `bitcast`; a naga upgrade that folds one of them ships a
+/// compacted module (the self-check catches it) until it is listed here.
 fn folds_upstream_only(
     ctx: &ConstFoldContext<'_>,
     root: Handle<naga::Expression>,
@@ -780,6 +781,11 @@ fn folds_upstream_only(
                     | M::Length
                     | M::Distance
                     | M::Normalize
+                    | M::ExtractBits
+                    | M::InsertBits
+                    | M::FaceForward
+                    | M::Reflect
+                    | M::Refract
             ),
             naga::Expression::Relational { .. } => true,
             naga::Expression::Constant(c) => match ctx.constants {
@@ -1555,29 +1561,33 @@ fn resolve_const_value_uncached(
         // the arena, and the generator's vector path handles it.
         naga::Expression::As {
             expr: operand,
-            kind,
-            convert,
+            target,
         } => {
             let ConstValue::Scalar(lit) = resolve_const_value(*operand, ctx, visiting, memo)?
             else {
                 return None;
             };
-            match convert {
-                Some(width) => {
-                    let target = naga::Scalar {
-                        kind: *kind,
-                        width: *width,
-                    };
-                    match lit {
-                        naga::Literal::F64(_) | naga::Literal::U64(_) | naga::Literal::I64(_) => {
-                            super::expr_util::cast_width8_to(lit, target).map(ConstValue::Scalar)
-                        }
-                        naga::Literal::Bool(b) => cast_bool_to(b, target).map(ConstValue::Scalar),
-                        _ => super::expr_util::cast_width4_to(lit, target).map(ConstValue::Scalar),
-                    }
+            match lit {
+                naga::Literal::F64(_) | naga::Literal::U64(_) | naga::Literal::I64(_) => {
+                    super::expr_util::cast_width8_to(lit, *target).map(ConstValue::Scalar)
                 }
-                None => bitcast_literal(lit, *kind).map(ConstValue::Scalar),
+                naga::Literal::Bool(b) => cast_bool_to(b, *target).map(ConstValue::Scalar),
+                _ => super::expr_util::cast_width4_to(lit, *target).map(ConstValue::Scalar),
             }
+        }
+
+        // Scalar to scalar only, of one width by naga's validation: the packing forms
+        // (`bitcast<vec2<f16>>(u)`, `bitcast<u32>(vec2h)`) regroup bits across lanes, which a
+        // lane-wise reinterpretation would get wrong.
+        naga::Expression::Bitcast { expr: operand, ty } => {
+            let naga::TypeInner::Scalar(target) = ctx.types[*ty].inner else {
+                return None;
+            };
+            let ConstValue::Scalar(lit) = resolve_const_value(*operand, ctx, visiting, memo)?
+            else {
+                return None;
+            };
+            bitcast_literal(lit, target.kind).map(ConstValue::Scalar)
         }
 
         _ => None,
@@ -2250,7 +2260,7 @@ const F16_MODE: FloatMode = FloatMode {
 const F32_MODE: FloatMode = FloatMode {
     rem_quotient_cap: 16_777_216.0,
 };
-/// WGSL has no runtime f64, so this sees only non-WGSL-frontend IR.
+/// No standard WGSL reaches this: f64 is naga's `wgpu_f64` extension, or IR from another front end.
 const F64_MODE: FloatMode = FloatMode {
     rem_quotient_cap: 9_007_199_254_740_992.0,
 };

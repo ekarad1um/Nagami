@@ -1,11 +1,12 @@
-//! Which locals declare at their first whole store instead of the body's top, and which a `for`
-//! header declares.
+//! Which locals declare at their first whole store (a ray query at its reset) instead of the
+//! body's top, and which a `for` header declares.
 
 use crate::handle_set::HandleSet;
 use crate::passes::expr_util::root_local_var;
 
-/// Marks in `seen` every local `block`'s subtree references: a value read is a `Load` in an
-/// `Emit` range, any other reference a pointer operand `root_local_var` roots.
+/// Marks in `seen` every local `block`'s subtree references: a value read is a `Load` or a
+/// ray-query read in an `Emit` range, any other reference a pointer operand `root_local_var`
+/// roots.
 fn collect_block_local_refs(
     block: &naga::Block,
     expressions: &naga::Arena<naga::Expression>,
@@ -28,15 +29,17 @@ fn collect_block_local_refs(
     });
 }
 
-/// Per expression, the local a `Load` reads through.
+/// Per expression, the local a `Load` or a ray-query read reads through.
 fn load_source_locals(func: &naga::Function) -> Vec<Option<naga::Handle<naga::LocalVariable>>> {
     let mut expr_reads = vec![None; func.expressions.len()];
     for (eh, expr) in func.expressions.iter() {
-        if let naga::Expression::Load { pointer } = *expr
-            && let Some(lh) = root_local_var(pointer, &func.expressions)
-        {
-            expr_reads[eh.index()] = Some(lh);
-        }
+        let pointer = match *expr {
+            naga::Expression::Load { pointer } => pointer,
+            naga::Expression::RayQueryGetIntersection { query, .. }
+            | naga::Expression::RayQueryVertexPositions { query, .. } => query,
+            _ => continue,
+        };
+        expr_reads[eh.index()] = root_local_var(pointer, &func.expressions);
     }
     expr_reads
 }
@@ -44,7 +47,10 @@ fn load_source_locals(func: &naga::Function) -> Vec<Option<naga::Handle<naga::Lo
 /// `(deferrable, dead)` per local: a dead one is never referenced; a deferrable one declares at
 /// its first `Store`, at any depth.  A local defers when its first reference in a block is a
 /// direct whole-variable `Store` at that level, which makes any initializer dead, and every
-/// reference stays inside that block, so the `var` emitted at the store stays in scope.
+/// reference stays inside that block, so the `var` emitted at the store stays in scope.  A ray
+/// query takes no store: its `Begin`, the reset of one declared in a loop, stands for it, and
+/// WGSL spells that reset only as the declaration.  Under a loop's `continuing` the reset alone
+/// declares.
 pub(in crate::generator) fn find_deferrable_vars(func: &naga::Function) -> (Vec<bool>, Vec<bool>) {
     let local_len = func.local_variables.len();
     let expr_reads = load_source_locals(func);
@@ -58,6 +64,7 @@ pub(in crate::generator) fn find_deferrable_vars(func: &naga::Function) -> (Vec<
         &expr_reads,
         &candidates,
         &mut deferrable,
+        false,
     );
 
     let mut seen = vec![false; local_len];
@@ -72,13 +79,21 @@ pub(in crate::generator) fn find_deferrable_vars(func: &naga::Function) -> (Vec<
     (deferrable, dead)
 }
 
-/// A [`for_each_owned_arm`] visitor: the arm, its candidates, whether the descent crossed a
-/// `Loop`, and the result table.
-type OwnedArmVisit<'v, R> = dyn FnMut(&naga::Block, &[bool], bool, &mut R) + 'v;
+/// Where an owned arm sits in its statement.
+#[derive(Clone, Copy, PartialEq)]
+enum Arm {
+    /// An `If` arm, a `Switch` case or a bare block.
+    Branch,
+    LoopBody,
+    Continuing,
+}
+
+/// A [`for_each_owned_arm`] visitor: the arm, its candidates, its place, and the result table.
+type OwnedArmVisit<'v, R> = dyn FnMut(&naga::Block, &[bool], Arm, &mut R) + 'v;
 
 /// Hands `visit` each arm of a statement that solely owns a candidate, with the candidates that
 /// arm alone references: a candidate a sibling also touches (another `If` arm or `Switch` case, a
-/// loop's `continuing`) would have its declaration moved out from under a use.
+/// loop's body beside its `continuing`) would have its declaration moved out from under a use.
 #[allow(clippy::too_many_arguments)]
 fn for_each_owned_arm<R>(
     block: &naga::Block,
@@ -110,12 +125,12 @@ fn for_each_owned_arm<R>(
         };
         // One `owned` snapshot for every arm is exact: the arms' candidates are disjoint, and a
         // recursion resolves nothing outside the candidates it was handed.
-        let arms: Vec<(&naga::Block, Vec<bool>, bool)> = match stmt {
+        let arms: Vec<(&naga::Block, Vec<bool>, Arm)> = match stmt {
             naga::Statement::If { accept, reject, .. } => {
                 let (seen_a, seen_r) = (seen_in(accept), seen_in(reject));
                 vec![
-                    (accept, only(&seen_a, &seen_r), false),
-                    (reject, only(&seen_r, &seen_a), false),
+                    (accept, only(&seen_a, &seen_r), Arm::Branch),
+                    (reject, only(&seen_r, &seen_a), Arm::Branch),
                 ]
             }
             naga::Statement::Switch { cases, .. } => {
@@ -132,32 +147,37 @@ fn for_each_owned_arm<R>(
                                     && !case_seen.iter().enumerate().any(|(cj, s)| cj != ci && s[i])
                             })
                             .collect();
-                        (&case.body, cands, false)
+                        (&case.body, cands, Arm::Branch)
                     })
                     .collect()
             }
-            naga::Statement::Block(inner) => vec![(inner, owned.clone(), false)],
+            naga::Statement::Block(inner) => vec![(inner, owned.clone(), Arm::Branch)],
             naga::Statement::Loop {
                 body, continuing, ..
             } => {
                 let (seen_b, seen_c) = (seen_in(body), seen_in(continuing));
-                vec![(body, only(&seen_b, &seen_c), true)]
+                vec![
+                    (body, only(&seen_b, &seen_c), Arm::LoopBody),
+                    (continuing, only(&seen_c, &seen_b), Arm::Continuing),
+                ]
             }
             _ => Vec::new(),
         };
-        for (arm, cands, in_loop) in arms {
-            visit(arm, &cands, in_loop, result);
+        for (arm, cands, place) in arms {
+            visit(arm, &cands, place, result);
         }
     }
 }
 
-/// `candidates[i]`: every reference of local `i` lies within `block`.
+/// `candidates[i]`: every reference of local `i` lies within `block`, which `in_continuing` places
+/// under a loop's `continuing`, where only a ray query's reset declares.
 fn scan_block_deferrable_vars(
     block: &naga::Block,
     expressions: &naga::Arena<naga::Expression>,
     expr_reads: &[Option<naga::Handle<naga::LocalVariable>>],
     candidates: &[bool],
     result: &mut Vec<bool>,
+    in_continuing: bool,
 ) {
     let local_len = result.len();
     if !candidates.iter().any(|&b| b) {
@@ -166,7 +186,8 @@ fn scan_block_deferrable_vars(
 
     let ref_owner = compute_block_ownership(block, expressions, expr_reads, local_len);
 
-    // A direct Store to a candidate not yet seen at this level defers it.
+    // A direct Store (outside a `continuing`) or ray-query `Begin` to a candidate not yet seen at
+    // this level defers it.
     let mut seen = vec![false; local_len];
     for stmt in block.iter() {
         match stmt {
@@ -179,9 +200,22 @@ fn scan_block_deferrable_vars(
                     }
                 }
             }
-            naga::Statement::Store { pointer, .. } => {
+            naga::Statement::Store { pointer, .. }
+            | naga::Statement::RayQuery {
+                query: pointer,
+                fun: naga::RayQueryFunction::Begin,
+            } => {
                 if let naga::Expression::LocalVariable(lh) = expressions[*pointer] {
-                    if candidates[lh.index()] && !seen[lh.index()] && !result[lh.index()] {
+                    // A store at a `continuing`'s top level may print as a `for` header's
+                    // update, which takes no declaration, and the stores nested deeper stay
+                    // undeferred with it; a reset never prints there.
+                    let declares =
+                        !in_continuing || matches!(stmt, naga::Statement::RayQuery { .. });
+                    if declares
+                        && candidates[lh.index()]
+                        && !seen[lh.index()]
+                        && !result[lh.index()]
+                    {
                         result[lh.index()] = true;
                     }
                     seen[lh.index()] = true;
@@ -215,8 +249,9 @@ fn scan_block_deferrable_vars(
         result,
         |done, i| done[i],
         &ref_owner,
-        &mut |arm, cands, _in_loop, result| {
-            scan_block_deferrable_vars(arm, expressions, expr_reads, cands, result)
+        &mut |arm, cands, place, result| {
+            let in_continuing = in_continuing || place == Arm::Continuing;
+            scan_block_deferrable_vars(arm, expressions, expr_reads, cands, result, in_continuing)
         },
     );
 }
@@ -369,8 +404,7 @@ fn scan_block_for_loop_vars(
     must_bind: &HandleSet<naga::Expression>,
     deferred: &[bool],
     // Past a `Loop`: a declaration's init moved into a nested `for` header would re-run every
-    // outer iteration where the source ran it once; nested `for`s re-init through a `Store` (the
-    // deferred-var path).
+    // outer iteration where the source ran it once; nested `for`s re-init through a `Store`.
     inside_loop: bool,
 ) {
     let local_len = result.len();
@@ -469,7 +503,7 @@ fn scan_block_for_loop_vars(
         result,
         |done, i| done[i].is_some(),
         &ref_owner,
-        &mut |arm, cands, arm_in_loop, result| {
+        &mut |arm, cands, place, result| {
             scan_block_for_loop_vars(
                 arm,
                 expressions,
@@ -479,7 +513,7 @@ fn scan_block_for_loop_vars(
                 result,
                 must_bind,
                 deferred,
-                inside_loop || arm_in_loop,
+                inside_loop || place != Arm::Branch,
             )
         },
     );

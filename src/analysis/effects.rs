@@ -32,9 +32,10 @@ pub(crate) enum Effect {
     /// A `textureStore` / `textureAtomic` on `image`.
     ImageWrite(naga::Handle<naga::Expression>),
     /// Any writable global may change: a barrier makes other invocations' stores visible,
-    /// `traceRay` runs other shader stages, a callee escapes.
+    /// `traceRay` or a hit-object operation runs other shader stages, a callee escapes.
     Globals,
-    /// Observable without touching memory: `discard`, a subgroup operation.
+    /// Observable without touching memory: `discard`, a subgroup operation, `reorderThread`,
+    /// `debugPrintf`.
     Observable,
 }
 
@@ -66,11 +67,20 @@ pub(crate) fn statement_effects(
             visit(Effect::Globals);
             visit(Effect::Write(*payload));
         }
-        // No memory access: a subgroup result depends on the lanes present,
-        // and `discard` removes one.
+        // Coarse across the functions: tracing and executing run other stages (the payload
+        // they fill is a global), and each is taken to write the object.
+        S::HitObject { hit_object, .. } => {
+            visit(Effect::Globals);
+            visit(Effect::Write(*hit_object));
+        }
+        // No memory access: a subgroup result depends on the lanes present, `discard` removes
+        // one, and a reorder or a debug print shows outside the shader's values.
         S::SubgroupBallot { .. }
         | S::SubgroupGather { .. }
         | S::SubgroupCollectiveOperation { .. }
+        | S::SubgroupBallotFindBit { .. }
+        | S::RayPipelineFunction(naga::RayPipelineFunction::ReorderThread { .. })
+        | S::DebugPrintf { .. }
         | S::Kill => visit(Effect::Observable),
         S::Call {
             function,
@@ -104,11 +114,11 @@ pub(crate) fn statement_effects(
 }
 
 /// A function's memory effects observable OUTSIDE a call to it; writes to its own locals never
-/// escape. `escapes` (a global write, an image store, a barrier, `traceRay`, a subgroup op,
-/// `discard`, directly or via a callee) is always observable; `written_params` (one bit per
-/// pointer parameter written through, directly or via a callee; past the 64th, `escapes`)
-/// escapes as far as each caller's argument does, so a caller passing its OWN local to a
-/// param-writing helper stays pure.
+/// escape. `escapes` (a global write or any [`Effect`] but a `Write`: an image store, a barrier,
+/// `traceRay`, a subgroup op, `discard`; directly or via a callee) is always observable;
+/// `written_params` (one bit per pointer parameter written through, directly or via a callee;
+/// past the 64th, `escapes`) escapes as far as each caller's argument does, so a caller passing
+/// its OWN local to a param-writing helper stays pure.
 #[derive(Clone, Copy)]
 pub(crate) struct FnEffects {
     pub(crate) escapes: bool,

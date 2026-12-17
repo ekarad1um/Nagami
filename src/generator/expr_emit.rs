@@ -1167,32 +1167,13 @@ impl<'a> Generator<'a> {
                 }
                 out.push(')');
             }
-            E::As {
-                expr,
-                kind,
-                convert,
-            } => {
+            E::As { expr, target } => {
                 let src_inner = ctx.ty(*expr).inner_with(&self.module.types);
-                if let naga::TypeInner::Matrix {
-                    columns,
-                    rows,
-                    scalar: src_scalar,
-                } = src_inner
-                {
-                    if convert.is_none() {
-                        return Err(Error::Emit(format!(
-                            "matrix bitcast in function '{}' has no WGSL spelling",
-                            ctx.display_name,
-                        )));
-                    }
-                    let target_width = convert.unwrap_or(src_scalar.width);
+                if let naga::TypeInner::Matrix { columns, rows, .. } = src_inner {
                     let target_inner = naga::TypeInner::Matrix {
                         columns: *columns,
                         rows: *rows,
-                        scalar: naga::Scalar {
-                            kind: *kind,
-                            width: target_width,
-                        },
+                        scalar: *target,
                     };
                     out.push_str(&self.type_name_for_inner(&target_inner, ctx)?);
                     out.push('(');
@@ -1200,9 +1181,9 @@ impl<'a> Generator<'a> {
                     out.push(')');
                     return Ok(());
                 }
-                let (vec_size, src_width) = match src_inner {
-                    naga::TypeInner::Scalar(s) => (None, s.width),
-                    naga::TypeInner::Vector { size, scalar } => (Some(*size), scalar.width),
+                let vec_size = match src_inner {
+                    naga::TypeInner::Scalar(_) => None,
+                    naga::TypeInner::Vector { size, .. } => Some(*size),
                     _ => {
                         return Err(Error::Emit(format!(
                             "unsupported cast from {} in function '{}'",
@@ -1211,54 +1192,28 @@ impl<'a> Generator<'a> {
                         )));
                     }
                 };
-                let target_width = convert.unwrap_or(src_width);
                 let target_inner = match vec_size {
                     Some(size) => naga::TypeInner::Vector {
                         size,
-                        scalar: naga::Scalar {
-                            kind: *kind,
-                            width: target_width,
-                        },
+                        scalar: *target,
                     },
-                    None => naga::TypeInner::Scalar(naga::Scalar {
-                        kind: *kind,
-                        width: target_width,
-                    }),
+                    None => naga::TypeInner::Scalar(*target),
                 };
-                // WGSL #bit-reinterp-builtin-functions: no `bool` or abstract `bitcast`.
-                if convert.is_none()
-                    && matches!(
-                        kind,
-                        naga::ScalarKind::Bool
-                            | naga::ScalarKind::AbstractInt
-                            | naga::ScalarKind::AbstractFloat
-                    )
-                {
-                    return Err(Error::Emit(format!(
-                        "bitcast of {:?} in function '{}' has no WGSL spelling",
-                        kind, ctx.display_name,
-                    )));
-                }
-                if convert.is_some()
-                    && vec_size.is_some()
-                    && src_width == 8
-                    && matches!(
-                        src_inner,
-                        naga::TypeInner::Vector { scalar, .. }
-                            if matches!(
-                                scalar.kind,
-                                naga::ScalarKind::Float
-                                    | naga::ScalarKind::Sint
-                                    | naga::ScalarKind::Uint
-                            )
-                    )
-                    && !ctx.expr_names.contains_key(expr)
+                if matches!(
+                    src_inner,
+                    naga::TypeInner::Vector {
+                        scalar: naga::Scalar {
+                            kind: naga::ScalarKind::Float
+                                | naga::ScalarKind::Sint
+                                | naga::ScalarKind::Uint,
+                            width: 8,
+                        },
+                        ..
+                    }
+                ) && !ctx.expr_names.contains_key(expr)
                     && let Some(folded) = self.try_emit_const_width8_vector_narrow(
                         *expr,
-                        naga::Scalar {
-                            kind: *kind,
-                            width: target_width,
-                        },
+                        *target,
                         &target_inner,
                         ctx,
                     )?
@@ -1266,30 +1221,16 @@ impl<'a> Generator<'a> {
                     out.push_str(&folded);
                     return Ok(());
                 }
-                let target = self.type_name_for_inner(&target_inner, ctx)?;
-                if convert.is_some() {
-                    out.push_str(&target);
-                } else {
-                    out.push_str("bitcast<");
-                    out.push_str(&target);
-                    out.push('>');
-                }
+                out.push_str(&self.type_name_for_inner(&target_inner, ctx)?);
                 out.push('(');
-                if let Some(lit) = self.inline_scalar_literal(*expr, ctx) {
-                    let site = super::literal_site::site(&self.positions(ctx), node, 0, lit);
-                    self.push_literal_at(lit, site, out);
-                } else if !ctx.expr_names.contains_key(expr)
-                    && matches!(ctx.exprs[*expr], E::Compose { .. } | E::Splat { .. })
-                    && compose_lane_keeps_suffix(ctx.exprs, *expr, *kind, *convert)
-                {
-                    // The constructor's own type keeps every lane typed.
-                    let outer = ctx.pinned_root.replace(*expr);
-                    let text = self.emit_expr_into(*expr, ctx, out);
-                    ctx.pinned_root = outer;
-                    text?;
-                } else {
-                    self.emit_expr_into(*expr, ctx, out)?;
-                }
+                self.emit_cast_operand_into(node, *expr, ctx, out)?;
+                out.push(')');
+            }
+            E::Bitcast { expr, ty } => {
+                out.push_str("bitcast<");
+                out.push_str(&self.type_name_for_inner(&self.module.types[*ty].inner, ctx)?);
+                out.push_str(">(");
+                self.emit_cast_operand_into(node, *expr, ctx, out)?;
                 out.push(')');
             }
             E::CallResult(_)
@@ -1608,6 +1549,48 @@ impl<'a> Generator<'a> {
         ctx: &FunctionCtx<'a, '_>,
     ) -> Option<naga::Literal> {
         inline_literal(&self.positions(ctx), h)
+    }
+
+    /// The operand of `cast` (a conversion or a `bitcast`): a literal-laned `Compose` / `Splat`
+    /// under its own constructor type where an elided one would read differently
+    /// ([`compose_lane_keeps_suffix`]), anything else as any child. An unsigned `bitcast` takes no
+    /// abstract integer: naga gives one the target's type where tint reinterprets its i32, which
+    /// a negative value tells apart, so a signed cone that may print abstract goes inside its own
+    /// type's constructor.
+    fn emit_cast_operand_into(
+        &self,
+        cast: &naga::Expression,
+        operand: naga::Handle<naga::Expression>,
+        ctx: &mut FunctionCtx<'a, '_>,
+        out: &mut String,
+    ) -> Result<(), Error> {
+        if !ctx.expr_names.contains_key(operand)
+            && matches!(
+                ctx.exprs[operand],
+                naga::Expression::Compose { .. } | naga::Expression::Splat { .. }
+            )
+            && compose_lane_keeps_suffix(&self.positions(ctx), operand, cast)
+        {
+            // The constructor's own type keeps every lane typed.
+            let outer = ctx.pinned_root.replace(operand);
+            let text = self.emit_expr_into(operand, ctx, out);
+            ctx.pinned_root = outer;
+            return text;
+        }
+        if let naga::Expression::Bitcast { ty, .. } = *cast
+            && self.module.types[ty].inner.scalar_kind() == Some(naga::ScalarKind::Uint)
+            && ctx.ty(operand).inner_with(&self.module.types).scalar_kind()
+                == Some(naga::ScalarKind::Sint)
+            && self.inline_scalar_literal(operand, ctx).is_none()
+            && self.may_print_abstract(operand, ctx)
+        {
+            out.push_str(&self.expr_type_name(operand, ctx)?);
+            out.push('(');
+            self.emit_expr_into(operand, ctx, out)?;
+            out.push(')');
+            return Ok(());
+        }
+        self.emit_child_into(cast, 0, operand, ctx, out)
     }
 
     /// `(annotation, initializer)` of a hazard binding, whose initializer pins nothing (`let a=5;`

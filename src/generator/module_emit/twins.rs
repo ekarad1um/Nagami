@@ -104,14 +104,12 @@ fn tokens(expr: &naga::Expression, class: &[Handle], out: &mut Vec<KeyToken>) ->
             out.extend([(17, fun as u64), cls(arg)]);
             out.extend([arg1, arg2, arg3].map(|a| a.map_or((18, 0), cls)));
         }
-        E::As {
-            expr,
-            kind,
-            convert,
-        } => {
-            let convert = convert.map_or(0, |bytes| u64::from(bytes) + 1);
-            out.extend([(19, kind as u64), (20, convert), cls(expr)]);
-        }
+        E::As { expr, target } => out.extend([
+            (19, target.kind as u64),
+            (20, u64::from(target.width)),
+            cls(expr),
+        ]),
+        E::Bitcast { expr, ty } => out.extend([(21, ty.index() as u64), cls(expr)]),
         _ => return false,
     }
     true

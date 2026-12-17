@@ -605,6 +605,7 @@ impl Render<'_> {
             T::RayQuery { vertex_return } => {
                 format!("ray_query{}", vertex_return_suffix(*vertex_return))
             }
+            T::HitObject => "hit_object".to_owned(),
             T::Pointer { base, space } => format!(
                 "ptr<{},{}>",
                 syntax::address_space(*space),
@@ -703,17 +704,12 @@ impl Render<'_> {
                     .collect();
                 list(self, out, &args);
             }
-            E::As {
-                expr,
-                kind,
-                convert,
-            } => {
-                let _ = write!(
-                    out,
-                    "as{}{}(",
-                    kind_key(*kind),
-                    convert.map_or(0, u32::from)
-                );
+            E::As { expr, target } => {
+                let _ = write!(out, "as<{}>(", scalar_key(*target));
+                list(self, out, &[*expr]);
+            }
+            E::Bitcast { expr, ty } => {
+                let _ = write!(out, "bitcast<{}>(", self.type_key(*ty));
                 list(self, out, &[*expr]);
             }
             E::Select {

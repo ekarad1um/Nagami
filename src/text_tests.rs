@@ -284,6 +284,49 @@ fn references_f16_token_ignores_nested_block_comments() {
 }
 
 #[test]
+fn float_types_referenced_finds_both_types_in_either_order() {
+    let scan = |cleaned: &str| {
+        let found = float_types_referenced(cleaned);
+        (found.f16, found.f64)
+    };
+    assert_eq!(scan("var a: f64; var b: f16;"), (true, true));
+    assert_eq!(scan("var b: f16; var a: f64;"), (true, true));
+    assert_eq!(scan("let a = 1.0lf; let b = 2h;"), (true, true));
+    assert_eq!(scan("let a = 0x1p2lf;"), (false, true));
+    assert_eq!(scan("let a = 1.e4lf;"), (false, true));
+    assert_eq!(scan("let a = 2lf;"), (false, true));
+    assert_eq!(scan("var v: vec2h;"), (true, false));
+    // `lf` and `h` end identifiers too; only a numeric literal's suffix counts.
+    assert_eq!(
+        scan("let self_lf = halfVec.x; let shelf = 2.0; var myf64: i32;"),
+        (false, false)
+    );
+}
+
+#[test]
+fn strip_wgsl_comments_blanks_a_string_literals_content() {
+    assert_eq!(
+        strip_wgsl_comments("f(\"a // b \\\" /* c\", 1); // d"),
+        "f(\"              \", 1);     "
+    );
+    // Unclosed, it runs to the end, as an unclosed block comment does.
+    assert_eq!(strip_wgsl_comments("f(\"a\nb"), "f(\" \n ");
+    // A quote inside a comment opens no string.
+    assert_eq!(strip_wgsl_comments("a // \"\nb \"c\""), "a     \nb \" \"");
+}
+
+#[test]
+fn compact_wgsl_text_leaves_text_with_a_string_literal_as_it_stands() {
+    let src = "fn f() {\n  debugPrintf(\"a  //  b\", 1); // c\n}";
+    assert_eq!(compact_wgsl_text(src), src);
+    // A quote inside a comment opens no string.
+    assert_eq!(
+        compact_wgsl_text("fn f() { } // a \"quoted\" word"),
+        "fn f(){}"
+    );
+}
+
+#[test]
 fn normalize_line_endings_handles_lone_cr() {
     assert_eq!(normalize_line_endings("a\rb\rc"), "a\nb\nc");
     assert_eq!(normalize_line_endings("a\r\nb\r\nc"), "a\r\nb\r\nc");

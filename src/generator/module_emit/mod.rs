@@ -69,11 +69,13 @@ fn const_operands(func: &naga::Function) -> HandleSet<naga::Expression> {
     cones
 }
 
-/// The `enable` directives the emitted text needs: naga's writer scan except where noted, and
-/// `ray_query`, which naga's writer has no arm for.
+/// The `enable` directives the emitted text needs: naga's writer scan except where noted, less
+/// the extensions whose constructs the generator refuses (invocation reordering, `debugPrintf`),
+/// plus `ray_query`, which naga's writer has no arm for.
 #[derive(Default)]
 struct Enables {
     f16: bool,
+    f64: bool,
     int16: bool,
     dual_source_blending: bool,
     clip_distances: bool,
@@ -89,6 +91,12 @@ struct Enables {
 }
 
 impl Enables {
+    fn note_scalar(&mut self, scalar: naga::Scalar) {
+        self.f16 |= scalar == naga::Scalar::F16;
+        self.f64 |= scalar == naga::Scalar::F64;
+        self.int16 |= scalar == naga::Scalar::I16 || scalar == naga::Scalar::U16;
+    }
+
     fn note_binding(&mut self, binding: &naga::Binding) {
         match *binding {
             naga::Binding::Location {
@@ -117,7 +125,9 @@ impl Enables {
                 | naga::BuiltIn::RayTmin
                 | naga::BuiltIn::RayTCurrentMax
                 | naga::BuiltIn::ObjectToWorld
-                | naga::BuiltIn::WorldToObject,
+                | naga::BuiltIn::WorldToObject
+                | naga::BuiltIn::HitKind
+                | naga::BuiltIn::HitBarycentrics,
             ) => self.ray_tracing = true,
             _ => {}
         }
@@ -140,8 +150,7 @@ impl Enables {
                 | naga::TypeInner::Matrix { scalar: s, .. }
                     if live_types.contains(h) =>
                 {
-                    e.f16 |= s == naga::Scalar::F16;
-                    e.int16 |= s == naga::Scalar::I16 || s == naga::Scalar::U16;
+                    e.note_scalar(s);
                 }
                 naga::TypeInner::Struct { ref members, .. } => {
                     for binding in members.iter().filter_map(|m| m.binding.as_ref()) {
@@ -159,39 +168,28 @@ impl Enables {
                     e.ray_query = true;
                     e.ray_query_vertex_return |= vertex_return;
                 }
-                // naga 30 needs it to parse a `binding_array<...>`; naga-only, so `run` drops it
+                // naga needs it to parse a `binding_array<...>`; naga-only, so `run` drops it
                 // unless the input declared it.
                 naga::TypeInner::BindingArray { .. } => e.binding_array = true,
                 _ => {}
             }
         }
-        // A 16-bit literal or a value-changing cast to a 16-bit scalar registers no standalone
-        // type, yet its text needs the enable.
-        if !e.f16 {
-            e.f16 = any_expression(module, |expr| {
-                matches!(
-                    expr,
-                    naga::Expression::Literal(naga::Literal::F16(_))
-                        | naga::Expression::As {
-                            kind: naga::ScalarKind::Float,
-                            convert: Some(2),
-                            ..
-                        }
-                )
-            });
-        }
-        if !e.int16 {
-            e.int16 = any_expression(module, |expr| {
-                matches!(
-                    expr,
-                    naga::Expression::Literal(naga::Literal::I16(_) | naga::Literal::U16(_))
-                        | naga::Expression::As {
-                            kind: naga::ScalarKind::Sint | naga::ScalarKind::Uint,
-                            convert: Some(2),
-                            ..
-                        }
-                )
-            });
+        // A 16-bit or f64 literal, or a conversion or `bitcast` to such a scalar, marks no type
+        // live, yet its text needs the enable.
+        let expressions = module
+            .global_expressions
+            .iter()
+            .chain(crate::ir::visit::all_functions(module).flat_map(|f| f.expressions.iter()));
+        for (_, expr) in expressions {
+            let scalar = match *expr {
+                naga::Expression::Literal(literal) => Some(literal.scalar()),
+                naga::Expression::As { target, .. } => Some(target),
+                naga::Expression::Bitcast { ty, .. } => module.types[ty].inner.scalar(),
+                _ => None,
+            };
+            if let Some(scalar) = scalar {
+                e.note_scalar(scalar);
+            }
         }
         for ep in &module.entry_points {
             if let Some(res) = ep.function.result.as_ref().and_then(|r| r.binding.as_ref()) {
@@ -235,6 +233,7 @@ impl Enables {
     fn directives(&self) -> impl Iterator<Item = &'static str> {
         [
             (self.f16, "enable f16;"),
+            (self.f64, "enable wgpu_f64;"),
             (self.int16, "enable wgpu_int16;"),
             (self.dual_source_blending, "enable dual_source_blending;"),
             (self.clip_distances, "enable clip_distances;"),
@@ -254,14 +253,6 @@ impl Enables {
         .into_iter()
         .filter_map(|(on, text)| on.then_some(text))
     }
-}
-
-fn any_expression(module: &naga::Module, pred: impl Fn(&naga::Expression) -> bool) -> bool {
-    module
-        .global_expressions
-        .iter()
-        .chain(crate::ir::visit::all_functions(module).flat_map(|f| f.expressions.iter()))
-        .any(|(_, e)| pred(e))
 }
 
 /// naga's special and predeclared struct types (`RayDesc`, `__modf_result_*`, ...), as naga's

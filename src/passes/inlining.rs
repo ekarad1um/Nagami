@@ -918,8 +918,25 @@ fn splice_body(
     // naga initialises a local once, at function entry. Outside a loop the splice point runs at
     // most once per invocation and nothing touches the local before it, so the init carries over;
     // inside one every iteration re-entered the callee, so the init (the zero value without one)
-    // becomes a store, naga's own lowering of a loop-scoped `var`.
+    // becomes a store, naga's own lowering of a loop-scoped `var`. An opaque handle takes no
+    // store, and resets through its own statement.
     let mut inits: Vec<(naga::Handle<naga::LocalVariable>, naga::Block)> = Vec::new();
+    // A `Begin` leads every use of its query (naga lowers one at the declaration, this splice
+    // directly before the first reference), so a query the callee resets needs none here, and
+    // a second would have no declaration left to print as.
+    let mut begun: HandleSet<naga::LocalVariable> = HandleSet::default();
+    if in_loop {
+        for_each_statement(&callee.body, &mut |stmt| {
+            if let naga::Statement::RayQuery {
+                query,
+                fun: naga::RayQueryFunction::Begin,
+            } = stmt
+                && let naga::Expression::LocalVariable(local) = callee.expressions[*query]
+            {
+                begun.insert(local);
+            }
+        });
+    }
     for (lh, local) in callee.local_variables.iter() {
         let moved = locals[lh];
         if !in_loop {
@@ -933,37 +950,53 @@ fn splice_body(
             });
             continue;
         }
+        if begun.contains(lh) {
+            continue;
+        }
         let pointer = *local_exprs.entry(lh).or_insert_with(|| {
             caller
                 .expressions
                 .append(naga::Expression::LocalVariable(moved), span)
         });
         let mut init_stmts = naga::Block::new();
-        let value = match local.init {
-            // A fresh copy: the body walk's clone of an emitted init sits in
-            // the callee's own `Emit`, after this store.
-            Some(init) => {
-                let start = caller.expressions.len();
-                let value = clone_expression_handle(
-                    init,
-                    &callee.expressions,
-                    &mut caller.expressions,
-                    &mut HandleMap::default(),
-                );
-                // Split around the declarative leaves the clone appended.
-                let emitted: Vec<_> = caller
-                    .expressions
-                    .range_from(start)
-                    .filter(|&h| expression_needs_emit(&caller.expressions[h]))
-                    .collect();
-                push_emit_runs(&mut init_stmts, &emitted, span);
-                value
+        let reset = match module.types[local.ty].inner {
+            naga::TypeInner::RayQuery { .. } => naga::Statement::RayQuery {
+                query: pointer,
+                fun: naga::RayQueryFunction::Begin,
+            },
+            naga::TypeInner::HitObject => naga::Statement::HitObject {
+                hit_object: pointer,
+                fun: naga::HitObjectFunction::RecordEmpty,
+            },
+            _ => {
+                let value = match local.init {
+                    // A fresh copy: the body walk's clone of an emitted init sits in
+                    // the callee's own `Emit`, after this store.
+                    Some(init) => {
+                        let start = caller.expressions.len();
+                        let value = clone_expression_handle(
+                            init,
+                            &callee.expressions,
+                            &mut caller.expressions,
+                            &mut HandleMap::default(),
+                        );
+                        // Split around the declarative leaves the clone appended.
+                        let emitted: Vec<_> = caller
+                            .expressions
+                            .range_from(start)
+                            .filter(|&h| expression_needs_emit(&caller.expressions[h]))
+                            .collect();
+                        push_emit_runs(&mut init_stmts, &emitted, span);
+                        value
+                    }
+                    None => caller
+                        .expressions
+                        .append(naga::Expression::ZeroValue(local.ty), span),
+                };
+                naga::Statement::Store { pointer, value }
             }
-            None => caller
-                .expressions
-                .append(naga::Expression::ZeroValue(local.ty), span),
         };
-        init_stmts.push(naga::Statement::Store { pointer, value }, span);
+        init_stmts.push(reset, span);
         inits.push((moved, init_stmts));
     }
     Some((place_local_inits(inits, body, &caller.expressions), value))
@@ -971,11 +1004,12 @@ fn splice_body(
 
 /// Weave each spliced local's init statements into `body` directly before the first top-level
 /// statement referencing the local (operands, `Emit` cones, nested blocks), as naga places a
-/// loop-scoped `var`; an unreferenced one leads. Exact because the value is a fresh constant or
-/// override clone or a zero value (naga sets `init` only for those), so no skipped statement
-/// observes or feeds it. Of the locals first touched by one `Loop`, the one its `continuing`
-/// stores whole (the counter) goes last: only a store adjacent to its loop becomes the `for`
-/// initializer, the one shape in which tint proves a loop finite.
+/// loop-scoped `var`; an unreferenced one leads. Exact because a stored value is a fresh constant
+/// or override clone or a zero value (naga sets `init` only for those) and an opaque handle's
+/// reset takes none, so no skipped statement observes or feeds it. Of the locals first touched by
+/// one `Loop`, the one its `continuing` stores whole (the counter) goes last: only a store
+/// adjacent to its loop becomes the `for` initializer, the one shape in which tint proves a loop
+/// finite.
 fn place_local_inits(
     mut inits: Vec<(naga::Handle<naga::LocalVariable>, naga::Block)>,
     body: naga::Block,
@@ -1427,6 +1461,20 @@ mod tests {
         assert_eq!(calls, 0, "no call may remain after splicing {name}");
     }
 
+    fn ray_query_resets(block: &naga::Block) -> usize {
+        let mut resets = 0;
+        for_each_statement(block, &mut |s| {
+            resets += usize::from(matches!(
+                s,
+                naga::Statement::RayQuery {
+                    fun: naga::RayQueryFunction::Begin,
+                    ..
+                }
+            ));
+        });
+        resets
+    }
+
     fn count_calls_to_function(block: &naga::Block, target: naga::Handle<naga::Function>) -> usize {
         let mut count = 0usize;
         crate::ir::visit::for_each_statement(block, &mut |statement| {
@@ -1731,6 +1779,70 @@ fn main() {
             }
         });
         assert_eq!(stores, 4);
+    }
+
+    /// naga rejects a store to a ray query and its zero value: the reset is `Begin`, which
+    /// `run_pass`'s validation holds valid.
+    #[test]
+    fn a_call_inside_a_loop_resets_the_helpers_ray_query() {
+        let source = r#"
+enable wgpu_ray_query;
+@group(0) @binding(0) var acc: acceleration_structure;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+fn trace(origin: vec3f) -> f32 {
+    var rq: ray_query;
+    rayQueryInitialize(&rq, acc, RayDesc(0u, 0xFFu, 0.1, 100.0, origin, vec3f(0.0, 1.0, 0.0)));
+    rayQueryProceed(&rq);
+    return rayQueryGetCommittedIntersection(&rq).t;
+}
+@compute @workgroup_size(1)
+fn main() {
+    var total = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        total += trace(vec3f(f32(i)));
+    }
+    out[0] = total;
+}
+"#;
+        let (changed, after) = run_pass(source);
+        assert!(changed);
+        let entry = &after.entry_points[0].function;
+        assert_spliced(&after, "trace", &entry.body);
+        assert_eq!(ray_query_resets(&entry.body), 1);
+    }
+
+    /// The helper's loop-scoped query resets ahead of its every use already: a second reset
+    /// would have no declaration to print as.
+    #[test]
+    fn a_helper_that_resets_its_own_ray_query_gains_no_second_reset() {
+        let source = r#"
+enable wgpu_ray_query;
+@group(0) @binding(0) var acc: acceleration_structure;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+fn trace(origin: vec3f) -> f32 {
+    var t = 0.0;
+    for (var k = 0u; k < 2u; k++) {
+        var rq: ray_query;
+        rayQueryInitialize(&rq, acc, RayDesc(0u, 0xFFu, 0.1, 100.0, origin, vec3f(0.0, 1.0, 0.0)));
+        rayQueryProceed(&rq);
+        t += rayQueryGetCommittedIntersection(&rq).t;
+    }
+    return t;
+}
+@compute @workgroup_size(1)
+fn main() {
+    var total = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        total += trace(vec3f(f32(i)));
+    }
+    out[0] = total;
+}
+"#;
+        let (changed, after) = run_pass(source);
+        assert!(changed);
+        let entry = &after.entry_points[0].function;
+        assert_spliced(&after, "trace", &entry.body);
+        assert_eq!(ray_query_resets(&entry.body), 1);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Pre-validation repair for pointer parameters naga rejects: WGSL's
 //! `unrestricted_pointer_parameters` admits workgroup / storage / uniform pointer parameters and
-//! tint accepts them, while naga 30.0.1 validates only function / private ones
+//! tint accepts them, while naga 31.0.1 validates only function / private ones
 //! (`InvalidArgumentPointerSpace`, wgpu #5158).
 //!
 //! A call site passing a whole global (`Expression::GlobalVariable`) is retargeted to a per-root

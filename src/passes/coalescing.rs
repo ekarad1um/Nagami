@@ -466,11 +466,30 @@ fn scan_block_usage(
                     mark_covered_read(usage, &mut block_seen, local_init, local, spec, current);
                 }
             }
-            naga::Statement::RayPipelineFunction(fun) => {
+            naga::Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
+                payload,
+                ..
+            }) => {
                 // The payload is read as input: a coverage-gated read.
-                let naga::RayPipelineFunction::TraceRay { payload, .. } = fun;
                 if let Some((local, spec)) = resolve_local_and_element(*payload, expressions) {
                     mark_covered_read(usage, &mut block_seen, local_init, local, spec, current);
+                }
+            }
+            // As `RayQuery` and `traceRay`: the object's prior bytes, a payload read as input and
+            // a recorded query are coverage-gated reads.
+            naga::Statement::HitObject { hit_object, fun } => {
+                let pointer = match fun {
+                    naga::HitObjectFunction::TraceRay { payload, .. }
+                    | naga::HitObjectFunction::ExecuteShader { payload } => Some(*payload),
+                    naga::HitObjectFunction::RecordFromQuery { query } => Some(*query),
+                    naga::HitObjectFunction::RecordMiss { .. }
+                    | naga::HitObjectFunction::RecordEmpty
+                    | naga::HitObjectFunction::Reorder { .. } => None,
+                };
+                for p in std::iter::once(*hit_object).chain(pointer) {
+                    if let Some((local, spec)) = resolve_local_and_element(p, expressions) {
+                        mark_covered_read(usage, &mut block_seen, local_init, local, spec, current);
+                    }
                 }
             }
             naga::Statement::CooperativeStore { target, data } => {
@@ -602,9 +621,14 @@ fn scan_block_usage(
             | naga::Statement::ControlBarrier(_)
             | naga::Statement::MemoryBarrier(_)
             | naga::Statement::WorkGroupUniformLoad { .. }
+            | naga::Statement::RayPipelineFunction(naga::RayPipelineFunction::ReorderThread {
+                ..
+            })
             | naga::Statement::SubgroupBallot { .. }
             | naga::Statement::SubgroupCollectiveOperation { .. }
             | naga::Statement::SubgroupGather { .. }
+            | naga::Statement::SubgroupBallotFindBit { .. }
+            | naga::Statement::DebugPrintf { .. }
             | naga::Statement::ImageStore { .. }
             | naga::Statement::ImageAtomic { .. } => {}
         }

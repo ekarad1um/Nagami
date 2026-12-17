@@ -34,7 +34,7 @@ impl ExprClass {
     pub const ARRAY_LENGTH: Self = Self(1 << 8);
     /// A statement's result: no text of its own, exists only at its statement.
     pub const STMT_RESULT: Self = Self(1 << 9);
-    /// A ray-query read: emitted, yet tied to a cursor that does not relocate.
+    /// A ray-query or hit-object read: emitted, yet tied to an object that does not relocate.
     pub const QUERY_STATE: Self = Self(1 << 10);
     /// Cooperative-matrix lane state.
     pub const COOPERATIVE: Self = Self(1 << 11);
@@ -115,7 +115,8 @@ impl ExprClass {
             | E::Swizzle { .. }
             | E::Select { .. }
             | E::Relational { .. }
-            | E::As { .. } => Self::PURE_OP,
+            | E::As { .. }
+            | E::Bitcast { .. } => Self::PURE_OP,
             E::Math {
                 fun: naga::MathFunction::Dot,
                 ..
@@ -169,9 +170,9 @@ impl ExprClass {
             | E::RayQueryProceedResult
             | E::SubgroupBallotResult
             | E::SubgroupOperationResult { .. } => Self::STMT_RESULT,
-            E::RayQueryGetIntersection { .. } | E::RayQueryVertexPositions { .. } => {
-                Self::QUERY_STATE
-            }
+            E::RayQueryGetIntersection { .. }
+            | E::RayQueryVertexPositions { .. }
+            | E::HitObjectQuery { .. } => Self::QUERY_STATE,
             E::CooperativeLoad { .. } | E::CooperativeMultiplyAdd { .. } => Self::COOPERATIVE,
         }
     }
@@ -417,15 +418,10 @@ mod tests {
                 arg2: None,
                 arg3: None,
             },
+            E::Bitcast { expr: h, ty },
             E::As {
                 expr: h,
-                kind: naga::ScalarKind::Float,
-                convert: None,
-            },
-            E::As {
-                expr: h,
-                kind: naga::ScalarKind::Float,
-                convert: Some(4),
+                target: naga::Scalar::F32,
             },
             E::CallResult(f),
             E::AtomicResult {
@@ -442,6 +438,10 @@ mod tests {
             E::RayQueryGetIntersection {
                 query: h,
                 committed: true,
+            },
+            E::HitObjectQuery {
+                hit_object: h,
+                query: naga::HitObjectQuery::IsHit,
             },
             E::SubgroupBallotResult,
             E::SubgroupOperationResult { ty },
@@ -495,7 +495,7 @@ mod tests {
         let samples = samples();
         let discriminants: std::collections::HashSet<_> =
             samples.iter().map(std::mem::discriminant).collect();
-        assert_eq!(discriminants.len(), 34);
+        assert_eq!(discriminants.len(), 36);
         let kinds = [
             ExprClass::CONST_LEAF,
             ExprClass::FN_ARG,

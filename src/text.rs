@@ -120,25 +120,43 @@ fn wgsl_line_break_at(bytes: &[u8], i: usize) -> bool {
     }
 }
 
-/// Comments blanked to spaces, byte offsets and `\n`s kept for positional diagnostics.
+/// Comments, and the content of a string literal (`debugPrintf`'s format, whose slashes and words
+/// are no code), blanked to spaces: what stays is code alone, a string its two quotes.  Byte
+/// offsets and `\n`s are kept for positional diagnostics.
 pub(crate) fn strip_wgsl_comments(source: &str) -> Cow<'_, str> {
-    if !source.contains("//") && !source.contains("/*") {
+    if !source.contains("//") && !source.contains("/*") && !source.contains('"') {
         return Cow::Borrowed(source);
     }
     let bytes = source.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        let slash = bytes[i..]
+        let stop = bytes[i..]
             .iter()
-            .position(|&b| b == b'/')
+            .position(|&b| b == b'/' || b == b'"')
             .map_or(bytes.len(), |p| i + p);
-        out.extend_from_slice(&bytes[i..slash]);
-        i = slash;
+        out.extend_from_slice(&bytes[i..stop]);
+        i = stop;
         if i >= bytes.len() {
             break;
         }
-        if bytes.get(i + 1) == Some(&b'/') {
+        if bytes[i] == b'"' {
+            // A string ends at the next quote no backslash escapes, as naga lexes it; an unclosed
+            // one, an error there, runs to the end.
+            out.push(b'"');
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if b == b'"' && !escaped {
+                    out.push(b'"');
+                    break;
+                }
+                escaped = b == b'\\' && !escaped;
+                out.push(if b == b'\n' { b'\n' } else { b' ' });
+            }
+        } else if bytes.get(i + 1) == Some(&b'/') {
             // Any WGSL line break ends it: stopping at `\n` alone would blank live code after a
             // lone `\r`.
             while i < bytes.len() && !wgsl_line_break_at(bytes, i) {
@@ -176,7 +194,7 @@ pub(crate) fn strip_wgsl_comments(source: &str) -> Cow<'_, str> {
             i += 1;
         }
     }
-    // Comment bytes turn ASCII and the rest is copied in runs cut at ASCII `/`s: valid UTF-8.
+    // Blanked bytes turn ASCII and the rest is copied in runs cut at ASCII bytes: valid UTF-8.
     Cow::Owned(String::from_utf8(out).expect("comment stripping preserves UTF-8"))
 }
 
@@ -202,14 +220,23 @@ fn is_f16_type_token(tok: &[u8]) -> bool {
 
 #[cfg(test)]
 pub(crate) fn references_f16_token(source: &str) -> bool {
-    cleaned_references_f16_token(&strip_wgsl_comments(source))
+    float_types_referenced(&strip_wgsl_comments(source)).f16
 }
 
-/// Whether comment-stripped `cleaned` needs `enable f16;`: `f16`, a half-precision alias
-/// (`vec2h` .. `mat4x4h`) or an `h`-suffixed literal (`1.0h`, `0x1p2h`), matched on whole words
-/// (`myf16var` and `mesh` never trigger).  A false positive is harmless before naga's parse (the
-/// emitter drops an unused `enable f16;`) but a hard error at a preamble's guard.
-pub(crate) fn cleaned_references_f16_token(cleaned: &str) -> bool {
+/// The enable-gated float types a text spells.
+#[derive(Default)]
+pub(crate) struct FloatTypes {
+    pub(crate) f16: bool,
+    pub(crate) f64: bool,
+}
+
+/// What comment-stripped `cleaned` spells, found in one pass because a source can be megabytes:
+/// `f16`, a half-precision alias (`vec2h` .. `mat4x4h`) or an `h`-suffixed literal (`1.0h`,
+/// `0x1p2h`); `f64` or an `lf`-suffixed literal (`1.0lf`).  Whole words only (`myf16var` and
+/// `mesh` never trigger).  A false positive is harmless before naga's parse (the emitter drops an
+/// unused directive) but a hard error at a preamble's guard.
+pub(crate) fn float_types_referenced(cleaned: &str) -> FloatTypes {
+    let mut found = FloatTypes::default();
     // A numeric literal splits at `.` and an exponent sign, so its last word
     // carries the suffix: a digit-led word, or one right after the `.` of a
     // digit-led word (`1.h`, `1.e4h`).  No identifier starts with a digit.
@@ -219,10 +246,11 @@ pub(crate) fn cleaned_references_f16_token(cleaned: &str) -> bool {
         match token {
             Token::Word(word) => {
                 let bytes = word.as_bytes();
-                if is_f16_type_token(bytes)
-                    || (word.ends_with('h') && (bytes[0].is_ascii_digit() || dot_after_number))
-                {
-                    return true;
+                let literal = bytes[0].is_ascii_digit() || dot_after_number;
+                found.f16 |= is_f16_type_token(bytes) || (literal && word.ends_with('h'));
+                found.f64 |= bytes == b"f64" || (literal && word.ends_with("lf"));
+                if found.f16 && found.f64 {
+                    break;
                 }
                 number_before = bytes[0].is_ascii_digit();
                 dot_after_number = false;
@@ -233,7 +261,7 @@ pub(crate) fn cleaned_references_f16_token(cleaned: &str) -> bool {
             }
         }
     }
-    false
+    found
 }
 
 #[cfg(test)]
@@ -336,9 +364,13 @@ pub(crate) fn requires_entry_spans(
 /// bailouts, naga's fallback).  A space stays only between two identifier chars (every non-ASCII
 /// char counts: some XID members, U+2118, fail `is_alphanumeric`, and a spare space is harmless)
 /// or where maximal munch would fuse two tokens: `- -x`, `+ +`, `& &x`, `| |`, `x / *p`; `> >`
-/// joins, as template-list disambiguation reads nested `>>`.  Idempotent.
+/// joins, as template-list disambiguation reads nested `>>`.  Idempotent.  Text holding a string
+/// literal, the one token whose blanks are content, comes back as it stands.
 pub(crate) fn compact_wgsl_text(source: &str) -> String {
     let stripped = strip_wgsl_comments(source);
+    if stripped.contains('"') {
+        return source.to_owned();
+    }
     let ident_ish = |c: char| c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii();
     let mut out = String::with_capacity(stripped.len());
     let mut prev_char: Option<char> = None;

@@ -1,7 +1,8 @@
 //! Const-expression hazards: WGSL evaluates every all-constant expression at shader creation,
 //! and tint rejects what naga's validator lets through (inf/NaN results, f16 overflow, builtin
-//! argument rules: `extractBits` ranges, `clamp` bounds, `smoothstep` edges, `ldexp` exponents),
-//! so the self-check passes and Chrome fails. The input dodged the evaluation through a `let`
+//! argument rules: `clamp` bounds, `smoothstep` edges, `ldexp` exponents), so the self-check
+//! passes and Chrome fails; a constant `extractBits` / `insertBits` range naga's front end
+//! rejects as well. The input dodged the evaluation through a `let`
 //! (`let bits = 0x7f800000u; bitcast<f32>(bits)`), which naga's IR erases; binding the offending
 //! operand before its consumer (a `let`, or a `var` where naga's pipeline-time evaluation sees
 //! through a `let`) restores the runtime evaluation. An all-constant `Binary` / `Math` that
@@ -45,7 +46,7 @@ fn const_tree(
         return None;
     }
     let opaque = match &exprs[h] {
-        E::As { convert, .. } => convert.is_none(),
+        E::Bitcast { .. } => true,
         E::Math { fun, .. } => matches!(
             fun,
             M::Unpack4x8snorm
@@ -66,7 +67,7 @@ fn const_tree(
 }
 
 /// Whether `h` is an array or a matrix naga's pipeline-time evaluation folds to an
-/// override-expression: a constant cone with an `override` leaf, printed inline. naga 30.0.1's
+/// override-expression: a constant cone with an `override` leaf, printed inline. naga 31.0.1's
 /// `process_overrides` rejects a constant index into one (`array(vec4(1), vec4(k))[0]`:
 /// `ExpressionAlreadyInScope`) yet reads one a `var` holds, as every bound one is
 /// (`Generator::let_is_transparent`): an access chain rooted at a bound name reads at run time.
@@ -244,12 +245,9 @@ fn msl_type_constructor(
         return None;
     }
     match exprs[e] {
-        naga::Expression::As {
-            expr,
-            convert: Some(_),
-            ..
+        naga::Expression::As { expr, .. } | naga::Expression::Splat { value: expr, .. } => {
+            Some(expr)
         }
-        | naga::Expression::Splat { value: expr, .. } => Some(expr),
         _ => None,
     }
 }
@@ -346,29 +344,30 @@ fn failing_operand(
         }
         E::As {
             expr,
-            kind: naga::ScalarKind::Float,
-            convert,
+            target:
+                naga::Scalar {
+                    kind: naga::ScalarKind::Float,
+                    width,
+                },
         } if let Some(opaque) = tree(*expr) => {
-            let width = result_float_width(module, ctx, h)?;
             let Some(src) = lanes(*expr) else {
-                // Unknown bits may read as inf / NaN and an unknown value overflow f16
-                // (`f16(70000i)`), whoever built the tree; an opaque float may overflow a narrower
-                // target (f32 spans every integer type).
-                let hazard = convert.is_none()
-                    || width == 2
-                    || opaque && scalar_is_float(module, ctx, *expr);
+                // An unknown value may overflow f16 (`f16(70000i)`), whoever built the tree; an
+                // opaque float may overflow a narrower target (f32 spans every integer type).
+                let hazard = *width == 2 || opaque && scalar_is_float(module, ctx, *expr);
                 return hazard.then_some(*expr);
             };
-            let hazard = match convert {
-                None => bitcast_non_finite(&src, width),
-                Some(_) => {
-                    let max = float_max(Some(width));
-                    src.iter().any(|&l| {
-                        lane_f64(l, precision).is_some_and(|v| !v.is_finite() || v.abs() > max)
-                    })
-                }
-            };
+            let max = float_max(Some(*width));
+            let hazard = src
+                .iter()
+                .any(|&l| lane_f64(l, precision).is_some_and(|v| !v.is_finite() || v.abs() > max));
             hazard.then_some(*expr)
+        }
+        // A float target only: unknown bits may read as inf / NaN.
+        E::Bitcast { expr, .. } if tree(*expr).is_some() => {
+            let width = result_float_width(module, ctx, h)?;
+            lanes(*expr)
+                .is_none_or(|src| bitcast_non_finite(&src, width))
+                .then_some(*expr)
         }
         E::Binary { op, left, right } => {
             let width = result_float_width(module, ctx, h);
@@ -468,8 +467,13 @@ fn failing_operand(
             };
             // Argument rules first: they name the operand tint checks, which an all-constant
             // call must bind (`extractBits(a,40,1)` stays rejected).
+            let scalar_width = ctx
+                .ty(h)
+                .inner_with(&module.types)
+                .scalar()
+                .map(|s| s.width);
             if let Some(operand) =
-                argument_rule_hazard(*fun, *arg, *arg1, *arg2, *arg3, width, &values)
+                argument_rule_hazard(*fun, *arg, *arg1, *arg2, *arg3, scalar_width, &values)
             {
                 return Some(operand);
             }
@@ -528,10 +532,12 @@ enum ConstArg {
     Known(Vec<f64>),
 }
 
-/// tint's per-argument rules, enforced even beside a runtime value: bit ranges (each constant
-/// against the width, their sum when both are constant), `clamp` bounds, `smoothstep` edges,
-/// `ldexp` exponents by float width. The operand to bind: an offending known value, or an opaque
-/// one where the rule would read it.
+/// The per-argument rules, enforced even beside a runtime value: bit ranges (a constant past 32
+/// bits binds, and a constant pair summing past 32, which tint rejects; naga rejects the pair
+/// against the operand's own width, so past 16 on its `i16` / `u16`), and tint's `clamp` bounds,
+/// `smoothstep` edges and `ldexp` exponents by float width. `width` is the result scalar's, in
+/// bytes. The operand to bind: an offending known value, or an opaque one where the rule would
+/// read it.
 fn argument_rule_hazard(
     fun: naga::MathFunction,
     arg: naga::Handle<naga::Expression>,
@@ -561,9 +567,10 @@ fn argument_rule_hazard(
             if over(&c) {
                 return count;
             }
+            let bits = if width == Some(2) { 16.0 } else { 32.0 };
             match (o, c) {
                 (ConstArg::Known(o), ConstArg::Known(c))
-                    if o.iter().zip(&c).any(|(a, b)| a + b > 32.0) =>
+                    if o.iter().zip(&c).any(|(a, b)| a + b > bits) =>
                 {
                     offset
                 }

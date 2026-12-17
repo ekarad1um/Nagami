@@ -755,24 +755,7 @@ fn statement_has_result_producer(stmt: &naga::Statement) -> bool {
 
 /// The statement itself produces a result (its nested blocks aside).
 fn produces_result(stmt: &naga::Statement) -> bool {
-    use naga::Statement as S;
-    matches!(
-        stmt,
-        S::Call {
-            result: Some(_),
-            ..
-        } | S::Atomic {
-            result: Some(_),
-            ..
-        } | S::WorkGroupUniformLoad { .. }
-            | S::RayQuery {
-                fun: naga::RayQueryFunction::Proceed { .. },
-                ..
-            }
-            | S::SubgroupBallot { .. }
-            | S::SubgroupGather { .. }
-            | S::SubgroupCollectiveOperation { .. }
-    )
+    super::expr_util::statement_result(stmt).is_some()
 }
 
 /// Fold constant `If` / `Switch` / `break if` conditions and, in the same walk, elide empty
@@ -862,6 +845,9 @@ fn eliminate_dead_branches(
             | naga::Statement::SubgroupBallot { .. }
             | naga::Statement::SubgroupGather { .. }
             | naga::Statement::SubgroupCollectiveOperation { .. }
+            | naga::Statement::SubgroupBallotFindBit { .. }
+            | naga::Statement::HitObject { .. }
+            | naga::Statement::DebugPrintf { .. }
             | naga::Statement::CooperativeStore { .. } => {}
         }
 
@@ -1376,6 +1362,9 @@ fn tint_stmt_behavior(stmt: &naga::Statement) -> TintBehavior {
         | naga::Statement::SubgroupBallot { .. }
         | naga::Statement::SubgroupGather { .. }
         | naga::Statement::SubgroupCollectiveOperation { .. }
+        | naga::Statement::SubgroupBallotFindBit { .. }
+        | naga::Statement::HitObject { .. }
+        | naga::Statement::DebugPrintf { .. }
         | naga::Statement::CooperativeStore { .. } => TintBehavior::NEXT_ONLY,
     }
 }

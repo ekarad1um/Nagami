@@ -80,8 +80,8 @@ impl<'a> Generator<'a> {
                 // `h` renders in a bare constructor slot (a `Compose` component, a `Splat` value).
                 let mut bare_handle: Vec<bool> = vec![false; func.expressions.len()];
 
-                // The width-8 vector-narrowing fold: an `As { convert: Some }` over a single-use
-                // vector `Compose` / `Splat` of width-8 literals spells each component converted,
+                // The width-8 vector-narrowing fold: a conversion over a single-use vector
+                // `Compose` / `Splat` of width-8 literals spells each component converted,
                 // never under its key, so counting them would extract a `const` nothing reads.
                 // `ref_counts == 1` mirrors the emitter's unbound gate; over-matching only forgoes
                 // an extraction.
@@ -91,12 +91,7 @@ impl<'a> Generator<'a> {
                     if !live[ch.index()] {
                         continue;
                     }
-                    let naga::Expression::As {
-                        expr: src,
-                        convert: Some(_),
-                        ..
-                    } = expr
-                    else {
+                    let naga::Expression::As { expr: src, .. } = expr else {
                         continue;
                     };
                     if ref_counts.get(src.index()).copied() != Some(1) {

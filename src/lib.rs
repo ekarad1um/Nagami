@@ -29,8 +29,8 @@ use pipeline::{PassReport, Report};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use text::{
-    cleaned_has_enable_directive, cleaned_references_f16_token, cleaned_references_whole_token,
-    compact_wgsl_text, join_with_newline, normalize_line_endings, requires_entry_spans,
+    cleaned_has_enable_directive, cleaned_references_whole_token, compact_wgsl_text,
+    float_types_referenced, join_with_newline, normalize_line_endings, requires_entry_spans,
     split_directives, strip_wgsl_comments,
 };
 
@@ -119,17 +119,35 @@ pub(crate) fn module_needs_naga_baseline_skip(module: &naga::Module) -> bool {
         || module_has_ray_query(module)
 }
 
+/// What in `module` the generator has no spelling for: naga's experimental wgpu-only hit objects
+/// and invocation reordering, and `debugPrintf`.  Such input ships before any pass, as the passes
+/// would all run only for the fallback ladder to ship naga's text.
+fn unsupported_construct(module: &naga::Module) -> Option<&'static str> {
+    if module.uses_invocation_reorder() {
+        Some("a hit object or `reorderThread`")
+    } else if module.uses_debug_printf() {
+        Some("`debugPrintf`")
+    } else {
+        None
+    }
+}
+
 /// `source` as naga's front end accepts it: lone CRs to LF, the `enable`s naga requires for a
-/// used but undeclared feature (`f16`, `wgpu_binding_array`) prepended, and the `requires` entry
-/// naga refuses blanked.  The output is re-derived from the IR, so no rewrite reaches the caller.
+/// used but undeclared feature (`f16`, `wgpu_f64`, `wgpu_binding_array`) prepended, and the
+/// `requires` entry naga refuses blanked.  The output is re-derived from the IR, so no rewrite
+/// reaches the caller.
 fn preprocess_source_for_naga(source: &str) -> Cow<'_, str> {
     let normalized = normalize_line_endings(source);
 
     // Older toolchains made these directives optional, or the source targets another compiler.
     let cleaned = strip_wgsl_comments(&normalized);
     let mut prefix = String::new();
-    if cleaned_references_f16_token(&cleaned) && !cleaned_has_enable_directive(&cleaned, "f16") {
+    let floats = float_types_referenced(&cleaned);
+    if floats.f16 && !cleaned_has_enable_directive(&cleaned, "f16") {
         prefix.push_str("enable f16;\n");
+    }
+    if floats.f64 && !cleaned_has_enable_directive(&cleaned, "wgpu_f64") {
+        prefix.push_str("enable wgpu_f64;\n");
     }
     if cleaned_references_whole_token(&cleaned, "binding_array")
         && !cleaned_has_enable_directive(&cleaned, "wgpu_binding_array")
@@ -260,17 +278,36 @@ fn strip_front_end_appended_returns(module: &mut naga::Module) {
     ir::visit::for_each_function_mut(&mut module.functions, &mut module.entry_points, &mut strip);
 }
 
+type NagaOnlyEnable = (&'static str, fn(&str) -> bool, bool);
+
 /// Directives naga needs to parse a feature and tint/Dawn reject as unknown, as `(directive,
-/// tokens that mean the output still uses the feature, whether keeping it also needs the input to
-/// have declared it)`: dropping one the body still needs ships text neither compiler accepts.
-/// `wgpu_binding_array`: tint's own `binding_array` (two template arguments, sampled-texture
-/// element) takes the stripped body of a source that never declared the extension, and a wgpu
-/// bindless shader is tint-invalid anyway.  `wgpu_int16`: tint has no `i16`/`u16` either, so it
-/// stays wherever the text names them and goes where it is spurious (a dead `frexp(f16)`'s i16
-/// exponent left in the type arena).
-const NAGA_ONLY_ENABLES: [(&str, &[&str], bool); 2] = [
-    ("enable wgpu_binding_array;", &["binding_array"], true),
-    ("enable wgpu_int16;", &["i16", "u16"], false),
+/// whether the comment-stripped output still uses the feature, whether keeping it also needs the
+/// input to have declared it)`: dropping one the body still needs ships text neither compiler
+/// accepts.  `wgpu_binding_array`: tint's own `binding_array` (two template arguments,
+/// sampled-texture element) takes the stripped body of a source that never declared the
+/// extension, and a wgpu bindless shader is tint-invalid anyway.  `wgpu_int16` and `wgpu_f64`:
+/// tint has no `i16`/`u16` or `f64` either, so each stays wherever the text spells the type (or an
+/// `lf` literal) and goes where it is spurious (a dead `frexp(f16)`'s i16 exponent left in the
+/// type arena, an `lf` literal left in a dead expression).
+const NAGA_ONLY_ENABLES: [NagaOnlyEnable; 3] = [
+    (
+        "enable wgpu_binding_array;",
+        |text| cleaned_references_whole_token(text, "binding_array"),
+        true,
+    ),
+    (
+        "enable wgpu_int16;",
+        |text| {
+            cleaned_references_whole_token(text, "i16")
+                || cleaned_references_whole_token(text, "u16")
+        },
+        false,
+    ),
+    (
+        "enable wgpu_f64;",
+        |text| float_types_referenced(text).f64,
+        false,
+    ),
 ];
 
 /// `text` without the [`NAGA_ONLY_ENABLES`] it no longer needs, each printed at most once and
@@ -282,10 +319,9 @@ fn strip_naga_only_enables(mut text: String, input: &str) -> String {
     let keep = {
         let cleaned = strip_wgsl_comments(&text);
         let declared = strip_wgsl_comments(input);
-        NAGA_ONLY_ENABLES.map(|(directive, tokens, opt_in)| {
-            tokens
-                .iter()
-                .any(|t| cleaned_references_whole_token(&cleaned, t))
+        NAGA_ONLY_ENABLES.map(|(directive, uses, opt_in)| {
+            text.contains(directive)
+                && uses(&cleaned)
                 && (!opt_in
                     || cleaned_has_enable_directive(
                         &declared,
@@ -306,6 +342,10 @@ fn strip_naga_only_enables(mut text: String, input: &str) -> String {
         if text[end..].starts_with('\n') {
             end += 1;
         }
+        // A beautified directive block ends in a blank line, which must not outlive the block.
+        if pos == 0 && text[end..].starts_with('\n') {
+            end += 1;
+        }
         text.replace_range(pos..end, "");
     }
     text
@@ -322,7 +362,7 @@ fn preamble_declares(preamble: &str) -> bool {
 
 /// `directives` minus what `owned` declares (blankspace and comments aside): an `enable` or
 /// `requires` keeps the names `owned` lacks (`enable f16, clip_distances;` owns `enable f16;`),
-/// any other directive ships unless `owned` holds it whole. What a body ships after a
+/// any other directive ships unless `owned` holds it whole.  What a body ships after a
 /// directive-only preamble's.
 fn directives_not_in(directives: &str, owned: &str) -> String {
     let blank = text::is_wgsl_blankspace;
@@ -376,14 +416,16 @@ fn directives_not_in(directives: &str, owned: &str) -> String {
 }
 
 /// An extension `text`'s body needs but `enables` (the preamble's directives, plus the body's own
-/// where they ship) lacks: `f16` for any half-precision token, `wgpu_binding_array` for a binding
-/// array where `source` declared the extension (tint takes it otherwise).  Such a body makes an
-/// invalid [preamble, body] document nagami cannot repair.
+/// where they ship) lacks: `f16` for any half-precision token, `wgpu_f64` for any double-precision
+/// one, `wgpu_binding_array` for a binding array where `source` declared the extension (tint takes
+/// it otherwise).  Such a body makes an invalid [preamble, body] document nagami cannot repair.
 fn missing_preamble_enable(enables: &str, text: &str, source: &str) -> Option<&'static str> {
     let body = strip_wgsl_comments(split_directives(text).1);
     let preamble = strip_wgsl_comments(enables);
+    let floats = float_types_referenced(&body);
     let needs = [
-        (cleaned_references_f16_token(&body), "f16"),
+        (floats.f16, "f16"),
+        (floats.f64, "wgpu_f64"),
         (
             cleaned_references_whole_token(&body, "binding_array")
                 && cleaned_has_enable_directive(&strip_wgsl_comments(source), "wgpu_binding_array"),
@@ -837,7 +879,7 @@ fn splice_preamble<'s>(
 /// Minify `source`: parse it behind [`Config::preamble`], run the IR passes, and print the module
 /// with nagami's generator, falling back to naga's writer ([`Report::fallback`]) and then to the
 /// lexically compacted input ([`Report::bailout`]), which also ships for input naga parses but
-/// rejects.
+/// rejects and for input holding a construct nagami does not minify.
 /// Text printed from the IR ships only after a re-parse, validation and a host-interface check,
 /// and output larger than a valid input ships the input verbatim (except under beautify or a
 /// preamble).  Fails with [`Error::Parse`]; [`Error::Emit`] where the [preamble, body] document
@@ -870,6 +912,10 @@ pub fn run(source: &str, config: &Config) -> Result<Output, Error> {
         }
     };
     let mut report = Report::new(source.len());
+    if let Some(construct) = unsupported_construct(&module) {
+        let reason = format!("nagami does not minify {construct}");
+        return bailout_output(reason, source, effective_preamble, report);
+    }
     // Before any pass drops or renames a constant.
     let dropped_constants = dropped_abstract_constants(&normalized_source, &module, config);
 

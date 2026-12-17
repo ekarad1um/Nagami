@@ -240,19 +240,16 @@ pub(super) fn literal_pair_types_left(
             || float_pair_inexact(op, left, right, precision))
 }
 
-/// Whether a literal operand of `As` keeps its suffix: always for a bitcast (bits), a 16- or 64-bit
-/// literal, or a 16-bit target (`f16(.1)` double-rounds); for a conversion where the bare token
+/// Whether a literal operand of a conversion to `target` keeps its suffix: always for a 16- or
+/// 64-bit literal or a 16-bit target (`f16(.1)` double-rounds), else where the bare token
 /// converts differently: a `u32` above `i32::MAX` into i32 or a negative `i32` into u32 (range
 /// errors where the typed form wraps), a negative `f32` into u32 (`u32(-3)` errors, `u32(-3f)`
 /// saturates), an `f32` at or above 2^24 into an integer (bare, it is an abstract float:
 /// `i32(3e9)` is `i32::MAX` where `i32(3e9f)` saturates to the largest f32 below it, and a large
 /// f32's shortest digits are exact only as an f32).
-pub(super) fn as_operand_keeps_suffix(
-    literal: naga::Literal,
-    kind: naga::ScalarKind,
-    convert: Option<u8>,
-) -> bool {
+pub(super) fn as_operand_keeps_suffix(literal: naga::Literal, target: naga::Scalar) -> bool {
     use naga::ScalarKind as K;
+    let kind = target.kind;
     let differs = match literal {
         naga::Literal::U32(v) => kind == K::Sint && v > i32::MAX as u32,
         naga::Literal::I32(v) => kind == K::Uint && v < 0,
@@ -263,27 +260,25 @@ pub(super) fn as_operand_keeps_suffix(
         naga::Literal::Bool(_) => false,
         _ => true,
     };
-    convert.is_none() || differs || convert == Some(2)
+    differs || target.width == 2
 }
 
-/// Whether a `Compose`/`Splat` operand of a conversion spells its constructor type: with literal
-/// lanes only (any other lane pins the element type) an elided `vecN(..)` is abstract, and a lane
-/// may convert differently as such ([`as_operand_keeps_suffix`]): `vec4u(vec4(37,-7,-7,-7))`.
+/// Whether a `Compose`/`Splat` operand of `cast` (a conversion or a `bitcast`) spells its
+/// constructor type: with literal lanes only (any other lane pins the element type) an elided
+/// `vecN(..)` is abstract, and a lane then reads as a bare operand of the cast would ([`site`]):
+/// `vec4u(vec4(37,-7,-7,-7))`.
 pub(super) fn compose_lane_keeps_suffix(
-    arena: &naga::Arena<naga::Expression>,
+    view: &dyn Positions,
     h: naga::Handle<naga::Expression>,
-    kind: naga::ScalarKind,
-    convert: Option<u8>,
+    cast: &naga::Expression,
 ) -> bool {
-    match &arena[h] {
-        naga::Expression::Literal(lit) => as_operand_keeps_suffix(*lit, kind, convert),
-        naga::Expression::Splat { value, .. } => {
-            compose_lane_keeps_suffix(arena, *value, kind, convert)
-        }
+    match &view.arena()[h] {
+        naga::Expression::Literal(lit) => site(view, cast, 0, *lit) == LiteralSite::Typed,
+        naga::Expression::Splat { value, .. } => compose_lane_keeps_suffix(view, *value, cast),
         naga::Expression::Compose { components, .. } => {
             let all_literal = components.iter().all(|&c| {
                 matches!(
-                    arena[c],
+                    view.arena()[c],
                     naga::Expression::Literal(_)
                         | naga::Expression::Splat { .. }
                         | naga::Expression::Compose { .. }
@@ -292,7 +287,7 @@ pub(super) fn compose_lane_keeps_suffix(
             all_literal
                 && components
                     .iter()
-                    .any(|&c| compose_lane_keeps_suffix(arena, c, kind, convert))
+                    .any(|&c| compose_lane_keeps_suffix(view, c, cast))
         }
         _ => false,
     }
@@ -508,13 +503,15 @@ pub(super) fn site(
                 LiteralSite::Default
             }
         }
-        E::As { kind, convert, .. } => {
-            if as_operand_keeps_suffix(lit, kind, convert) {
+        E::As { target, .. } => {
+            if as_operand_keeps_suffix(lit, target) {
                 LiteralSite::Typed
             } else {
                 LiteralSite::Default
             }
         }
+        // A bare operand would reinterpret the bits of its abstract value's concretization.
+        E::Bitcast { .. } => LiteralSite::Typed,
         E::Access { base, .. } if slot == 1 => {
             if literal_vector_lane(view.inner(base), &view.module().types, lit).is_some() {
                 LiteralSite::Elided
@@ -680,7 +677,7 @@ pub(super) fn for_each_literal_slot(
                 }
             }
         }
-        E::As { expr, .. } => visit(0, expr),
+        E::As { expr, .. } | E::Bitcast { expr, .. } => visit(0, expr),
         E::Access { base, index } => {
             visit(0, base);
             visit(1, index);

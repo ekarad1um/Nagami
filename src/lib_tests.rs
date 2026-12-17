@@ -799,7 +799,7 @@ fn run_keeps_the_binding_array_enable_the_output_still_needs() {
 fn a_directive_naga_cannot_parse_is_a_hard_error() {
     let src = "enable subgroups;\n@compute @workgroup_size(1) fn m() {}";
     let Err(err) = run(src, &Config::default()) else {
-        panic!("naga 30 declines `subgroups`");
+        panic!("naga declines `subgroups`");
     };
     assert!(matches!(err, Error::Parse(_)), "{err:?}");
 }
@@ -3304,4 +3304,392 @@ fn the_compacted_input_needs_the_preamble_to_enable_its_extensions() {
         out.report.bailout,
         out.source
     );
+}
+
+/// naga requires `enable wgpu_f64;`, which sources written for its older versions lack: one
+/// still minifies, and the directive ships wherever the output keeps an f64.
+#[test]
+fn f64_without_the_enable_minifies_and_ships_the_directive() {
+    let src = "@group(0) @binding(0) var<storage, read_write> o: array<f64>;\n\
+               @compute @workgroup_size(1) fn main() { o[0] = o[1] * 2.5lf; }";
+    let output = run(src, &Config::default()).expect("run should succeed");
+    assert!(
+        output.report.bailout.is_none(),
+        "{:?}",
+        output.report.bailout
+    );
+    assert!(
+        output.source.contains("enable wgpu_f64;"),
+        "{}",
+        output.source
+    );
+    io::validate_wgsl_text(&output.source).expect("output must re-parse");
+}
+
+/// An `lf` literal left in a dead expression pins no device feature on text without an f64.
+#[test]
+fn dead_f64_ships_no_f64_enable() {
+    let src = "enable wgpu_f64;\nconst k: f64 = 2.0lf;\n\
+               fn f(x: f64) -> f64 { return x + k; }\n\
+               @compute @workgroup_size(1) fn main() { _ = f(6.0lf); }";
+    let output = run(src, &Config::default()).expect("run should succeed");
+    assert!(!output.source.contains("wgpu_f64"), "{}", output.source);
+    io::validate_wgsl_text(&output.source).expect("output must re-parse");
+}
+
+const RAY_QUERY_HEADER: &str = "enable wgpu_ray_query;\n\
+    @group(0) @binding(0) var acc: acceleration_structure;\n\
+    @group(0) @binding(1) var<storage, read_write> o: array<f32>;\n";
+
+fn resets_a_ray_query(module: &naga::Module) -> bool {
+    ir::visit::all_functions(module).any(|f| {
+        ir::visit::any_statement(&f.body, &mut |s| {
+            matches!(
+                s,
+                naga::Statement::RayQuery {
+                    fun: naga::RayQueryFunction::Begin,
+                    ..
+                }
+            )
+        })
+    })
+}
+
+/// A query declared in a loop resets every iteration, which WGSL spells only as that
+/// declaration: it stays in the loop, where the re-parse reads the reset again.
+#[test]
+fn a_ray_query_declared_in_a_loop_is_declared_there() {
+    let src = format!(
+        "{RAY_QUERY_HEADER}@compute @workgroup_size(1) fn main() {{\n\
+           var total = 0.0;\n\
+           for (var i = 0u; i < 4u; i++) {{\n\
+             var rq: ray_query;\n\
+             rayQueryInitialize(&rq, acc,\n\
+               RayDesc(0u, 255u, 0.1, 9.0, vec3f(f32(i)), vec3f(1.0)));\n\
+             rayQueryProceed(&rq);\n\
+             total += rayQueryGetCommittedIntersection(&rq).t;\n\
+           }}\n\
+           o[0] = total;\n\
+         }}"
+    );
+    let output = run(&src, &Config::default()).expect("run should succeed");
+    assert!(
+        output.report.bailout.is_none(),
+        "{:?}",
+        output.report.bailout
+    );
+    let opened = output.source.find("for(").expect("the loop");
+    let declared = output.source.find(":ray_query;").expect("the query");
+    assert!(opened < declared, "{}", output.source);
+    let reparsed = io::parse_wgsl(&output.source).expect("output must re-parse");
+    assert!(resets_a_ray_query(&reparsed), "{}", output.source);
+}
+
+/// A helper's query, spliced into the caller's loop, resets as naga lowers one declared there,
+/// once: no pass leaves a store naga rejects, nor a second reset beside the helper's own.
+#[test]
+fn a_ray_query_helper_inlines_into_a_loop() {
+    let trace = "var rq: ray_query;\n\
+                 rayQueryInitialize(&rq, acc, RayDesc(0u, 255u, 0.1, 9.0, origin, vec3f(1.0)));\n\
+                 rayQueryProceed(&rq);\n\
+                 t += rayQueryGetCommittedIntersection(&rq).t;";
+    for body in [
+        trace.to_owned(),
+        format!("for (var k = 0u; k < 2u; k++) {{ {trace} }}"),
+    ] {
+        let src = format!(
+            "{RAY_QUERY_HEADER}fn trace(origin: vec3f) -> f32 {{ var t = 0.0; {body} return t; }}\n\
+             @compute @workgroup_size(1) fn main() {{\n\
+               var total = 0.0;\n\
+               for (var i = 0u; i < 4u; i++) {{ total += trace(vec3f(f32(i))); }}\n\
+               o[0] = total;\n\
+             }}"
+        );
+        let output = run(&src, &Config::default()).expect("run should succeed");
+        assert!(
+            output.report.bailout.is_none(),
+            "{:?}",
+            output.report.bailout
+        );
+        assert!(
+            output.report.pass_reports.iter().all(|p| !p.rolled_back),
+            "{:?}",
+            output.report.pass_reports
+        );
+        assert_eq!(output.source.matches("fn ").count(), 1, "{}", output.source);
+        assert_eq!(
+            output.source.matches(":ray_query;").count(),
+            1,
+            "{}",
+            output.source
+        );
+        let reparsed = io::parse_wgsl(&output.source).expect("output must re-parse");
+        assert!(resets_a_ray_query(&reparsed), "{}", output.source);
+    }
+}
+
+/// A reset in a loop's `continuing`, written there or spliced in from a helper the `for` update
+/// calls, declares its query in that block, which holds its every reference.
+#[test]
+fn a_ray_query_reset_in_a_continuing_declares_there() {
+    let trace = "var rq: ray_query;\n\
+                 rayQueryInitialize(&rq, acc, RayDesc(0u, 255u, 0.1, 9.0, origin, vec3f(1.0)));\n\
+                 rayQueryProceed(&rq);";
+    let main = "@compute @workgroup_size(1) fn main() {\n  var i = 0u;\n";
+    for src in [
+        format!(
+            "{RAY_QUERY_HEADER}fn trace(origin: vec3f) -> u32 {{\n\
+               {trace}\n\
+               return u32(rayQueryGetCommittedIntersection(&rq).t);\n\
+             }}\n\
+             {main}\
+               for (; i < 4u; i += trace(vec3f(f32(i))) + 1u) {{ o[i] = 1.0; }}\n\
+             }}"
+        ),
+        format!(
+            "{RAY_QUERY_HEADER}{main}\
+               loop {{\n\
+                 if i >= 4u {{ break; }}\n\
+                 continuing {{\n\
+                   let origin = vec3f(f32(i));\n\
+                   {trace}\n\
+                   o[i] = rayQueryGetCommittedIntersection(&rq).t;\n\
+                   i++;\n\
+                 }}\n\
+               }}\n\
+             }}"
+        ),
+    ] {
+        let output = run(&src, &Config::default()).expect("run should succeed");
+        assert!(
+            output.report.bailout.is_none(),
+            "{:?}",
+            output.report.bailout
+        );
+        assert_eq!(output.source.matches("fn ").count(), 1, "{}", output.source);
+        let continuing = output.source.find("continuing{").expect("the block");
+        let declared = output.source.find(":ray_query;").expect("the query");
+        assert!(continuing < declared, "{}", output.source);
+        let reparsed = io::parse_wgsl(&output.source).expect("output must re-parse");
+        assert!(resets_a_ray_query(&reparsed), "{}", output.source);
+    }
+}
+
+/// A reset whose query the loop's `continuing` also reaches, by a statement or by a read, has no
+/// declaration to defer to: the input ships compacted.
+#[test]
+fn a_ray_query_reset_without_a_declaration_site_ships_the_input() {
+    for continuing in [
+        "rayQueryTerminate(&rq); i++;",
+        "o[0] = rayQueryGetCommittedIntersection(&rq).t; i++;",
+    ] {
+        let src = format!(
+            "{RAY_QUERY_HEADER}@compute @workgroup_size(1) fn main() {{\n\
+               var i = 0u;\n\
+               loop {{\n\
+                 if i >= 4u {{ break; }}\n\
+                 var rq: ray_query;\n\
+                 rayQueryInitialize(&rq, acc,\n\
+                   RayDesc(0u, 255u, 0.1, 9.0, vec3f(f32(i)), vec3f(1.0)));\n\
+                 rayQueryProceed(&rq);\n\
+                 continuing {{ {continuing} }}\n\
+               }}\n\
+             }}"
+        );
+        let output = run(&src, &Config::default()).expect("run should succeed");
+        let reason = output.report.bailout.as_deref().unwrap_or_default();
+        assert!(reason.contains("ray-query reset"), "{reason:?}");
+        io::validate_wgsl_text(&output.source).expect("the compacted input must re-parse");
+    }
+}
+
+/// naga's experimental wgpu-only constructs reach no pass: the input ships compacted, or as it
+/// stands around a `debugPrintf` format, whose blanks and slashes are content.
+#[test]
+fn experimental_wgpu_constructs_ship_the_input() {
+    const REORDER: &str =
+        "enable wgpu_ray_tracing_pipeline;\nenable wgpu_ray_tracing_invocation_reorder;\n";
+    let printf = "enable wgpu_debug_printf;\n@compute @workgroup_size(1) fn main() {\n  \
+                  let x = 1.0; // one\n  debugPrintf(\"x = %f // not a comment\", x);\n}";
+    let cases = [
+        (printf.to_owned(), "debugPrintf", printf),
+        (
+            format!("{REORDER}@ray_generation fn main() {{ var h: hit_object; }}"),
+            "hit object",
+            "var h:hit_object;",
+        ),
+        (
+            format!("{REORDER}@ray_generation fn main() {{ reorderThread(1u, 2u); }}"),
+            "reorderThread",
+            "reorderThread(1u,2u)",
+        ),
+    ];
+    for (src, construct, kept) in cases {
+        let output = run(&src, &Config::default()).expect("run should succeed");
+        let reason = output.report.bailout.as_deref().unwrap_or_default();
+        assert!(reason.contains(construct), "{reason:?}");
+        assert!(output.report.pass_reports.is_empty(), "{reason:?}");
+        assert!(output.source.contains(kept), "{}", output.source);
+        io::validate_wgsl_text(&output.source).expect("the shipped input must re-parse");
+    }
+}
+
+/// naga folds these builtins through a `let`, so a zero one spliced into a divisor slot would
+/// fail the re-parse: the call stays, and the module still minifies.
+#[test]
+fn a_builtin_naga_folds_stays_out_of_a_divisor_slot() {
+    for divisor in [
+        "extractBits(a, 0u, 8u)",
+        "insertBits(a, 0u, 0u, 8u)",
+        "u32(reflect(vec3f(f32(a)), vec3f(0.0, 1.0, 0.0)).x)",
+        "u32(faceForward(vec3f(f32(a)), vec3f(0.0, 1.0, 0.0), vec3f(1.0)).x)",
+        "u32(refract(vec3f(f32(a)), vec3f(0.0, 1.0, 0.0), 0.5).x)",
+    ] {
+        let src = format!(
+            "@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n\
+             fn f(a: u32, x: u32) -> u32 {{ return x / {divisor}; }}\n\
+             @compute @workgroup_size(1) fn main() {{ o[0] = f(0u, o[1]); }}"
+        );
+        let output = run(&src, &Config::default()).expect("run should succeed");
+        assert!(
+            output.report.bailout.is_none(),
+            "{divisor}: {:?}",
+            output.report.bailout
+        );
+        assert_eq!(output.source.matches("fn ").count(), 2, "{}", output.source);
+    }
+}
+
+/// A `bitcast` is the one mention of its target type: the enable that type needs still ships,
+/// from a function body and from an override initializer alike.
+#[test]
+fn a_bitcast_target_ships_its_enable() {
+    let head = "enable f16;\n@group(0) @binding(0) var<storage, read_write> o: array<f32>;\n";
+    for rest in [
+        "@compute @workgroup_size(1) fn main() { \
+         o[0] = f32(bitcast<vec2<f16>>(bitcast<u32>(o[1])).x); }",
+        "override k: u32 = 0x3c003c00u;\noverride p: f32 = f32(bitcast<vec2<f16>>(k).x);\n\
+         @compute @workgroup_size(1) fn main() { o[0] = p; }",
+    ] {
+        let output = run(&format!("{head}{rest}"), &Config::default()).expect("run should succeed");
+        assert!(
+            output.report.bailout.is_none(),
+            "{:?}",
+            output.report.bailout
+        );
+        assert!(
+            output.source.starts_with("enable f16;"),
+            "{}",
+            output.source
+        );
+    }
+}
+
+/// A declaring preamble owns the document's directives: an f64 body needs it to enable the
+/// extension naga requires.
+#[test]
+fn an_f64_body_needs_the_preamble_to_enable_wgpu_f64() {
+    let body = "@group(0) @binding(1) var<storage, read_write> o: array<f64>;\n\
+                @compute @workgroup_size(1) fn main() { o[0] = o[1] * 3.0lf + f64(p.a); }";
+    let pre = "struct P { a: f32 }\n@group(0) @binding(0) var<uniform> p: P;";
+    let config = |preamble: String| Config {
+        preamble: Some(preamble),
+        ..Config::default()
+    };
+    match run(body, &config(pre.to_owned())) {
+        Err(err) => assert!(
+            err.to_string()
+                .contains("the preamble lacks `enable wgpu_f64;`"),
+            "{err}"
+        ),
+        Ok(out) => panic!("an f64 body ships without its enable: {}", out.source),
+    }
+    let out =
+        run(body, &config(format!("enable wgpu_f64;\n{pre}"))).expect("the preamble enables f64");
+    assert!(
+        out.report.bailout.is_none() && !out.source.contains("enable"),
+        "{:?}: {}",
+        out.report.bailout,
+        out.source
+    );
+}
+
+/// naga folds no `bitcast`, so a vector one the evaluator cannot compute crosses into a divisor
+/// slot as a scalar one does: the generator's binding keeps it runtime.
+#[test]
+fn a_vector_bitcast_argument_inlines_into_a_divisor_slot_bound() {
+    let src = "@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n\
+               fn h(d: u32) -> u32 { return o[1] / d + o[2] % d; }\n\
+               @compute @workgroup_size(1) fn main() {\n\
+                 o[0] = h(bitcast<vec2<u32>>(vec2<f32>(1.0, 2.0)).x | 1u);\n\
+               }";
+    let output = run(src, &Config::default()).expect("run should succeed");
+    assert_eq!(output.source.matches("fn ").count(), 1, "{}", output.source);
+    assert!(
+        output.source.contains("=bitcast<vec2u>(vec2f(1,2)).x|1;"),
+        "{}",
+        output.source
+    );
+}
+
+/// naga gives an abstract integer under an unsigned `bitcast` the target's type where tint
+/// reinterprets its i32, and a negative value takes no unsigned type: a signed cone that would
+/// print abstract spells its own type.
+#[test]
+fn an_unsigned_bitcast_takes_no_abstract_integer() {
+    let src = "@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n\
+               fn h(a: vec2i) -> vec2u { return bitcast<vec2u>(-a); }\n\
+               @compute @workgroup_size(1) fn main() { let w = h(vec2i(1, 2)); o[0] = w.x + w.y; }";
+    let output = run(src, &Config::default()).expect("run should succeed");
+    assert!(
+        output.report.fallback.is_none(),
+        "{:?}",
+        output.report.fallback
+    );
+    assert!(
+        output.source.contains("bitcast<vec2u>(vec2i(-vec2(1,2)))"),
+        "{}",
+        output.source
+    );
+}
+
+/// A `debugPrintf` format is no code: a word in it asks the preamble for no extension.
+#[test]
+fn a_format_string_is_not_read_as_code() {
+    let src = "enable wgpu_debug_printf;\n@compute @workgroup_size(1) fn main() { \
+               debugPrintf(\"f16 path took %f at 2h, see a//b\", 1.0); }";
+    let config = Config {
+        preamble: Some("diagnostic(off, derivative_uniformity);".to_owned()),
+        ..Config::default()
+    };
+    let output = run(src, &config).expect("the string enables nothing");
+    assert_eq!(output.source, src);
+}
+
+/// A packing `bitcast` keeps its typed operand: `0x3c003c00u` is two `1h` lanes, not an `f32`.
+#[test]
+fn f16_packing_bitcast_ships_its_operand() {
+    let src = "enable f16;\n@group(0) @binding(0) var<storage, read_write> o: vec2<f16>;\n\
+               @compute @workgroup_size(1) fn main() { o = bitcast<vec2<f16>>(0x3c003c00u); }";
+    let output = run(src, &Config::default()).expect("run should succeed");
+    assert!(
+        output.source.contains("bitcast<vec2h>(1006648320u)"),
+        "{}",
+        output.source
+    );
+    io::validate_wgsl_text(&output.source).expect("output must re-parse");
+}
+
+/// A stripped lone directive takes the blank line that closed the beautified directive block.
+#[test]
+fn stripped_lone_directive_leaves_no_leading_blank_line() {
+    let src = "enable wgpu_f64;\nconst k: f64 = 2.0lf;\n\
+               @compute @workgroup_size(1) fn main() { _ = k; }";
+    let config = Config {
+        beautify: true,
+        ..Config::default()
+    };
+    let output = run(src, &config).expect("run should succeed");
+    assert!(!output.source.contains("wgpu_f64"), "{}", output.source);
+    assert!(!output.source.starts_with('\n'), "{:?}", output.source);
 }
